@@ -1,0 +1,273 @@
+//! lumen - a terminal coding agent with multi-provider model routing.
+
+mod agent;
+mod backup;
+mod config;
+mod desktop;
+mod images;
+mod mcp;
+mod memory;
+mod permissions;
+mod providers;
+mod repl;
+mod router;
+mod server;
+mod session;
+mod skills;
+mod tools;
+mod types;
+mod ui;
+mod webui;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+use config::{Config, PermissionMode};
+use std::io::Read;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, RwLock};
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ModeArg {
+    Ask,
+    AcceptEdits,
+    Bypass,
+}
+
+#[derive(Parser)]
+#[command(name = "lumen", version, about = "Terminal coding agent with multi-provider model routing")]
+struct Cli {
+    /// Run one prompt non-interactively and print the final answer ("-" reads stdin).
+    #[arg(short = 'p', long = "print")]
+    print: Option<String>,
+    /// Model spec: provider/model or alias (overrides config).
+    #[arg(short, long, global = true)]
+    model: Option<String>,
+    /// Working directory (default: current directory).
+    #[arg(short = 'C', long, global = true)]
+    cwd: Option<PathBuf>,
+    /// Extra config file layered on top of the others.
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+    /// Permission mode for edits / shell / network.
+    #[arg(long, value_enum, global = true)]
+    permission_mode: Option<ModeArg>,
+    /// Continue the most recent session in this directory.
+    #[arg(short = 'c', long = "continue")]
+    continue_: bool,
+    /// Resume a session by id.
+    #[arg(short, long)]
+    resume: Option<String>,
+    #[command(subcommand)]
+    command: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Write a starter ~/.lumen/config.toml (if missing) and print its path.
+    Init,
+    /// Run the web UI (http://127.0.0.1:4141) and the OpenAI-compatible gateway (/v1).
+    Serve {
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// Open Lumen as a desktop app (its own window, like Claude Desktop).
+    App {
+        /// Add Lumen to the Start Menu and the desktop instead.
+        #[arg(long)]
+        install: bool,
+    },
+    /// List providers, aliases, fallbacks and live model lists.
+    Models,
+    /// List saved sessions.
+    Sessions,
+}
+
+#[tokio::main]
+async fn main() {
+    ui::init();
+    if let Err(e) = run().await {
+        if std::env::args().nth(1).as_deref() == Some("app") {
+            desktop::report_error(&format!("{e:#}"));
+        }
+        eprintln!("{}error:{} {e:#}", ui::RED, ui::RESET);
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<()> {
+    let cli = Cli::parse();
+    let cwd = match &cli.cwd {
+        Some(p) => std::fs::canonicalize(p).with_context(|| format!("bad --cwd {}", p.display()))?,
+        None => std::env::current_dir()?,
+    };
+    // Strip Windows' \\?\ prefix from canonicalize for nicer display.
+    let cwd = config::plain_path(&cwd);
+
+    if let Some(Cmd::Init) = cli.command {
+        let path = config::init_config()?;
+        println!("config: {}", path.display());
+        println!("Set an API key, e.g.  $env:ANTHROPIC_API_KEY=\"...\"  or OPENROUTER_API_KEY / OPENAI_API_KEY,");
+        println!("or point a provider at a local llama.cpp / Ollama server. Then run `lumen`.");
+        return Ok(());
+    }
+    if let Some(Cmd::App { install: true }) = cli.command {
+        for l in desktop::install_shortcuts()? {
+            println!("created {}", l.display());
+        }
+        return Ok(());
+    }
+    if let Some(Cmd::Sessions) = cli.command {
+        for (id, dir, title) in session::Session::list() {
+            println!("{id}  {dir}  {title}");
+        }
+        return Ok(());
+    }
+
+    let mut cfg = Config::load(&cwd, cli.config.as_deref())?;
+    if let Some(m) = &cli.model {
+        cfg.model = m.clone();
+    }
+    if let Some(m) = cli.permission_mode {
+        cfg.permissions.mode = match m {
+            ModeArg::Ask => PermissionMode::Ask,
+            ModeArg::AcceptEdits => PermissionMode::AcceptEdits,
+            ModeArg::Bypass => PermissionMode::Bypass,
+        };
+    }
+    if let Some(Cmd::Serve { port, host }) = &cli.command {
+        if let Some(p) = port {
+            cfg.serve.port = *p;
+        }
+        if let Some(h) = host {
+            cfg.serve.host = h.clone();
+        }
+    }
+    let router = Arc::new(router::Router::from_config(&cfg)?);
+    // The saved default model can point at a connection that was turned off in
+    // the web UI (or removed). Repair the default instead of refusing to open:
+    // prefer a model of a connection that is on, otherwise ask the connections
+    // what they offer. Saved to webui.toml so later reloads stay usable.
+    if router.canonical(&cfg.model).is_err() {
+        let fallback = match router.first_enabled_model(None) {
+            Some(m) => Some(m),
+            None => router.first_working_model(std::time::Duration::from_secs(12)).await,
+        };
+        if let Some(m) = fallback {
+            cfg.model = m.clone();
+            let saved = config::read_overrides().and_then(|mut t| {
+                t.insert("model".into(), toml::Value::String(m));
+                config::write_overrides(&t)
+            });
+            if let Err(e) = saved {
+                eprintln!("note: could not save the fallback model: {e:#}");
+            }
+        }
+    }
+    // The fast/task model defaults to `model`, but a hard-coded one can be off too.
+    if router.canonical(cfg.fast_model()).is_err() {
+        cfg.fast_model = None;
+    }
+    let cfg = Arc::new(cfg);
+    // The app and the gateway can start without a usable model (Settings →
+    // Connections fixes it); the terminal agent needs one.
+    if !matches!(cli.command, Some(Cmd::App { .. }) | Some(Cmd::Serve { .. }) | Some(Cmd::Models)) {
+        router.canonical(&cfg.model)?;
+    }
+    if !matches!(cli.command, Some(Cmd::Models)) {
+        // Start the MCP servers in ~/.lumen/mcp.json in the background.
+        mcp::sync(&cfg.env);
+    }
+
+    match &cli.command {
+        Some(Cmd::Serve { .. }) => {
+            return server::serve(cfg, router, cwd.clone(), cli.config.clone()).await;
+        }
+        Some(Cmd::App { .. }) => {
+            return desktop::run(cfg, router, cwd.clone(), cli.config.clone()).await;
+        }
+        Some(Cmd::Models) => {
+            println!("default model: {}  (route: {})", cfg.model, router.route(&cfg.model)?.join(" → "));
+            for (from, to) in &cfg.fallbacks {
+                println!("fallback: {from} → {}", to.join(" → "));
+            }
+            let ctx = make_ctx(&cwd, &cfg, &router, false);
+            let agent = agent::Agent::new(ctx, cfg.model.clone(), false, agent::terminal_sink());
+            // Reuse the REPL's /models output.
+            repl_models(&agent).await;
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let interactive = cli.print.is_none();
+    let ctx = make_ctx(&cwd, &cfg, &router, interactive);
+    let mut agent = agent::Agent::new(ctx.clone(), cfg.model.clone(), false, agent::terminal_sink());
+
+    let mut session_id = session::new_id();
+    let resumed = if let Some(id) = &cli.resume {
+        Some(session::Session::load(id)?)
+    } else if cli.continue_ {
+        session::Session::latest_for(&cwd.display().to_string())
+    } else {
+        None
+    };
+    if let Some(s) = resumed {
+        session_id = s.id;
+        agent.messages = s.messages;
+        agent.usage = s.usage;
+        if cli.model.is_none() {
+            agent.set_model(s.model);
+        }
+    }
+
+    repl::install_ctrl_c(ctx.cancel.clone());
+
+    if let Some(prompt) = cli.print {
+        let prompt = if prompt == "-" {
+            let mut s = String::new();
+            std::io::stdin().read_to_string(&mut s)?;
+            s
+        } else {
+            prompt
+        };
+        repl::BUSY.store(true, std::sync::atomic::Ordering::Relaxed);
+        let ok = repl::run_turn_reporting(&mut agent, prompt).await;
+        let s = session::Session {
+            id: session_id,
+            cwd: cwd.display().to_string(),
+            model: agent.model.clone(),
+            updated: chrono::Local::now().to_rfc3339(),
+            usage: agent.usage,
+            messages: agent.messages.clone(),
+        };
+        let _ = s.save();
+        if !ok {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    repl::repl(agent, session_id).await
+}
+
+fn make_ctx(cwd: &std::path::Path, cfg: &Arc<Config>, router: &Arc<router::Router>, interactive: bool) -> Arc<tools::ToolCtx> {
+    Arc::new(tools::ToolCtx {
+        cwd: cwd.to_path_buf(),
+        config: cfg.clone(),
+        router: Arc::new(RwLock::new(router.clone())),
+        perms: Arc::new(permissions::Permissions::new(
+            &cfg.permissions,
+            if interactive { permissions::Approver::Terminal } else { permissions::Approver::Deny },
+        )),
+        cancel: Arc::new(AtomicBool::new(false)),
+        read_files: Mutex::new(Default::default()),
+        todos: Mutex::new(Vec::new()),
+    })
+}
+
+async fn repl_models(agent: &agent::Agent) {
+    repl::print_models(agent).await;
+}

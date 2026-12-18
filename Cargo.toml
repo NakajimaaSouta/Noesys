@@ -1,0 +1,50 @@
+[package]
+name = "lumen"
+version = "0.1.2"
+edition = "2021"
+description = "A terminal coding agent with multi-provider model routing (OpenAI-compatible + Anthropic)"
+license = "MIT"
+
+[[bin]]
+name = "lumen"
+path = "src/main.rs"
+
+# Windows: starts `lumen app` without a console window (Start Menu / desktop shortcut target).
+[[bin]]
+name = "lumen-desktop"
+path = "src/desktop_launcher.rs"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.7", default-features = false, features = ["http1", "json", "tokio", "query"] }
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+clap = { version = "4", features = ["derive"] }
+dirs = "5"
+enable-ansi-support = "0.2"
+futures-util = "0.3"
+globset = "0.4"
+ignore = "0.4"
+regex = "1"
+# native-tls uses SChannel on Windows: no C compiler or OpenSSL needed.
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "native-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+toml = "0.8"
+# Backups (Settings → Account): pure-Rust deflate, no C compiler needed.
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+# The desktop app (`lumen app`): a native window around the web UI, on WebView2.
+[target.'cfg(windows)'.dependencies]
+tao = "0.34"
+wry = "0.53"
+
+[build-dependencies]
+embed-resource = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

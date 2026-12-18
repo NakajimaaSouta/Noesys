@@ -1,0 +1,285 @@
+# Lumen
+
+A terminal coding agent written in Rust. It reads, searches and edits code, runs
+shell commands, keeps a task list, delegates research to sub-agents, and talks to
+**any** model through a router: Anthropic, OpenAI, OpenRouter, Groq, vLLM, LM Studio,
+Ollama, or a local llama.cpp server, with aliases, retries and fallback chains.
+`lumen serve` adds a **web UI** in the style of Open WebUI (chat history, model
+picker, Markdown, connections and settings) with an Agent mode that does the coding
+work in the browser, plus an **OpenAI-compatible gateway** so Open WebUI (or
+anything else) can use the same routing table as one connection.
+
+## Where it comes from
+
+`../reference/desktop-0.1.4` is the Open WebUI Desktop source (from the zip in this
+folder; `open-webui-x64-setup.exe` is the packaged build of the same app). Reading
+it shows Desktop is an Electron launcher, not the chat app itself:
+
+| Open WebUI Desktop (Electron/TS) | Lumen (Rust) |
+|---|---|
+| `utils/index.ts` installs Python + `uv`, `pip install open-webui`, runs `open-webui serve` | no Python: one static binary |
+| `utils/llamacpp.ts` runs `llama-server` on port 18881 (OpenAI-compatible) | `llamacpp` provider preset pointing at the same port |
+| `huggingface.ts` downloads GGUF models | use llama.cpp / Ollama for local models |
+| Connections UI: OpenAI-compatible endpoints + keys | `[providers.*]` in `config.toml` |
+| `AppConfig` JSON (port, env vars, llama.cpp options) | layered TOML config (`~/.lumen` + project `.lumen`) |
+| `ManagedService` (start/stop/readiness of child processes) | `Bash` tool with timeouts and kill-on-drop |
+| Chat UI (Open WebUI, Svelte + Python) | built-in web UI served by the same binary, plus a terminal REPL |
+| — | `lumen serve`: routing gateway Open WebUI can connect to |
+
+Nothing is copied from Open WebUI's AGPL code; Lumen is a new implementation.
+
+## Build (Windows)
+
+Requires Rust (`rustup`, GNU toolchain) and MinGW-w64 at `~/winlibs` (WinLibs):
+
+```powershell
+.\build.ps1 -Release        # -> .\bin\lumen.exe
+.\build.ps1 -Test           # unit tests + debug build
+```
+
+With Visual Studio Build Tools installed you can instead use the MSVC toolchain and
+plain `cargo build --release`. On macOS/Linux: `cargo build --release`.
+
+## Installer (Windows)
+
+```powershell
+winget install JRSoftware.InnoSetup      # once
+.\installer.ps1                          # -> .\dist\Lumen-0.1.2-Setup.exe
+```
+
+`installer.ps1` runs the release build and then compiles
+[installer/lumen.iss](installer/lumen.iss) with Inno Setup. The setup installs per
+user into `%LOCALAPPDATA%\Programs\Lumen` (no admin prompt; an all-users install is
+offered in the dialog), adds Start Menu and optional desktop shortcuts, and
+registers an uninstaller that can also delete `~/.lumen`. It warns when the
+WebView2 Runtime is missing. The current packaged build is version 0.1.2.
+
+## Configure
+
+```powershell
+.\bin\lumen.exe init          # writes ~/.lumen/config.toml
+$env:ANTHROPIC_API_KEY = "..." # or OPENROUTER_API_KEY / OPENAI_API_KEY
+```
+
+Model specs are `provider/model` (everything after the first `/` goes to the
+provider unchanged, so `openrouter/anthropic/claude-opus-5.5` works) or an alias.
+
+```toml
+model = "anthropic/claude-opus-5-5"
+fast_model = "anthropic/claude-haiku-5-5"   # sub-agents + compaction
+
+[aliases]
+local = "llamacpp/default"
+
+[fallbacks]   # tried in order after retries fail (429 / 5xx / network)
+"anthropic/claude-opus-5-5" = ["openrouter/anthropic/claude-opus-5.5", "local"]
+
+[providers.groq]
+kind = "openai"
+base_url = "https://api.groq.com/openai/v1"
+api_key_env = "GROQ_API_KEY"
+```
+
+Provider options: `kind` (`openai` | `anthropic`), `enabled` (default true), `base_url`, `api_key_env` /
+`api_key`, `headers`, `extra_body` (merged into each request), `models` (advertised
+by the gateway), `max_tokens_field`, `timeout_secs`; Anthropic only: `thinking`,
+`effort`, `api_version`, `server_fallbacks`.
+
+Put project-specific instructions in `LUMEN.md` or `AGENTS.md` (also reads
+`CLAUDE.md`, and the older `ORION.md` name) at the repo root; they are added to
+the system prompt.
+
+## Use
+
+```powershell
+lumen                                   # interactive
+lumen -m local                          # pick a model / alias
+lumen -p "why does the build fail?"     # one-shot, prints the answer
+lumen -c                                # continue the last session here
+lumen --permission-mode accept-edits    # ask only for shell / network
+lumen models                            # providers, routes, live model lists
+lumen serve                             # web UI + gateway on http://127.0.0.1:4141
+```
+
+### Web UI
+
+`lumen serve` (optionally `-C <folder>` for the default working folder, `--port`,
+`--host`) and open http://127.0.0.1:4141/.
+
+- **Sidebar**: new chat, search, chats grouped by date with pinned chats first;
+  per-chat menu to rename, pin, export as Markdown, archive or delete.
+- **Header**: a searchable model picker (every connection's live model list plus
+  your aliases; type any `provider/model` to use it as is, arrow keys and Enter
+  work) with **Set as default**, the **Agent / Chat** switch, and token usage.
+- **Message box**: **+** opens attachments and image generation. In Agent mode the
+  folder chip changes the working folder and the shield chip sets when the agent
+  asks first. A new chat shows the model name and the message box in the middle of
+  the page, with suggestions below, as in Open WebUI.
+- **Projects** (sidebar → Projects, as in Claude): group chats under a name and
+  description. Each project has **instructions** and **knowledge** (text files, up
+  to 1 MB each and 200k characters in total), both sent with every message of its
+  chats, and default mode, model and folder for its new chats. The list page has
+  search, sort, pin, archive and delete (deleting removes the project's chats
+  too). A chat's ⋯ menu adds it to a project or moves it out; chats in a project
+  show its name in the header. Stored in `~/.lumen/webui/projects/<id>/`.
+- **Local profile, no account**: on first start Lumen asks only for a name (and an
+  optional photo); change both any time in *Settings → Account*. Nothing leaves this computer.
+- **Backup & restore** (*Settings → Account → Backup*): one `.zip` with chats and their
+  images, generated images, projects, profile and settings, memory, skills, MCP servers,
+  connections and terminal sessions. API keys and tokens are left out unless you tick
+  *Include API keys and tokens*; restoring such a backup keeps the keys already on the
+  computer. Restore replaces files with the same name and first saves the current data
+  to `~/.lumen/backups/before-restore-<time>.zip`. The welcome screen can restore too.
+- **Desktop app** (like Claude Desktop): `lumen app`, or `bin\lumen-desktop.exe` without a
+  console, opens Lumen in its own window (WebView2, built into Windows 11) with the
+  server running inside the app on 127.0.0.1:4142. Closing the window quits it; size
+  and position are remembered; links to other sites open in your browser.
+  `lumen app --install` adds Lumen to the Start Menu and the desktop. Keep
+  `WebView2Loader.dll` next to `lumen.exe` (`build.ps1` copies it to `bin`).
+- **MCP servers** (Model Context Protocol, as in Claude Desktop and Claude Code):
+  connect local servers (stdio: a command such as `npx -y @modelcontextprotocol/server-github`)
+  or remote ones (Streamable HTTP, with headers such as `Authorization`), and their
+  tools join the agent's as `mcp__<server>__<tool>`. *Settings → MCP* adds, edits,
+  reconnects, turns off and removes servers, shows each server's status, error and
+  tools, turns single tools off, and takes a pasted `mcpServers` JSON from Claude
+  Desktop, Cursor or a README. MCP tools ask before running (they can do anything)
+  unless the server marks them read-only. Stored in `~/.lumen/mcp.json`; in the
+  terminal, `/mcp` lists servers and `/mcp reload` re-reads the file. Agent mode only.
+- **Memory** (as in ChatGPT and Claude): Lumen remembers short facts about you
+  (preferences, background, ongoing work) across chats. Say *remember that…* in a
+  chat and it saves one with its `Memory` tool (a small *Memory updated* line shows
+  it); it also updates or forgets them when you ask. Memories go into the system
+  prompt of every chat, so they are capped (500 characters each, 8,000 in total).
+  *Settings → Personalization* turns memory or self-saving off and lists, adds,
+  edits and deletes memories. In Chat mode a model without tool support still gets
+  the memories, just not the tool. Stored in `~/.lumen/memory.json`.
+- **Skills** (as in Claude): a skill is a folder with a `SKILL.md` (front matter with
+  `name` and `description`, then instructions; the folder may hold scripts and
+  references). Type `/` in the message box to pick one, or `/name arguments` to run
+  it (`$ARGUMENTS` in the instructions is replaced). The agent also sees every
+  skill's name and description and loads one with the `Skill` tool when your request
+  matches; `disable-model-invocation: true` leaves a skill to you alone.
+  *Settings → Skills* creates, edits, turns off and deletes skills, and also loads
+  the ones in `~/.claude/skills` (on by default; turn it off in that tab). Yours live in `~/.lumen/skills/<name>/`; a project
+  can add its own in `.lumen/skills` (or `.claude/skills`) in its folder.
+- **Agent mode** runs the full tool loop in the chosen folder. Tool calls stream in
+  as collapsible cards (Edit shows a diff); actions that need approval show an
+  inline card: Allow, Always allow (for this chat), or Deny with an instruction
+  for the model. The task list appears above the composer.
+- **Chat mode** is a plain conversation with no tools.
+- Edit a past message to rewind and resend from there, regenerate the last reply,
+  stop a running reply (Esc), attach text files, copy messages or code blocks.
+- **Images in**: attach, paste or drop PNG, JPEG, GIF or WebP images (up to 10 per
+  message) for vision models (Claude, GPT-4o and later, Gemini, Llama 3.2 Vision,
+  Qwen-VL…). Images larger than 2048 px or 4.5 MB are scaled down in the browser
+  first. Click a picture to open it full size. Editing a message keeps its images.
+- **Images out**: with image generation set up (*Settings → Images*), the **Image**
+  button in the composer turns the next message into a prompt. The picture appears
+  in the chat and is saved in `~/.lumen/webui/images/`. In Agent mode the agent
+  also gets a `GenerateImage` tool that saves an image into the project, such as
+  an icon or placeholder art; it asks first, like a file write.
+- **Settings** (from the account button at the bottom of the sidebar), laid out like
+  Open WebUI's, with a search box over the tabs:
+  - *General*: theme (dark, OLED dark, light, system), notifications when a reply
+    finishes in a background tab, a system prompt for every chat, **Advanced
+    Parameters** (reasoning effort, seed, stop sequence, temperature, top K/P,
+    min P, frequency/presence penalty, max tokens; each Default or Custom), and the
+    default approval mode for agent chats.
+  - *Interface*: chat bubble UI, widescreen, chat direction, UI scale, username
+    instead of "You", prompt suggestions, token usage (header counts plus the
+    reply's tokens-per-second line), title auto-generation,
+    expanded details, auto-scroll, Enter or Ctrl+Enter to send.
+  - *Connections*: OpenAI API and Anthropic API sections; turn each connection or a
+    whole section on and off; add or configure one (URL with a verify button, key,
+    name, type, model IDs; presets for OpenAI, Anthropic, OpenRouter, Groq, Ollama,
+    llama.cpp, LM Studio). Turning off the connection your default model lives on
+    moves the default (and task model) to one that is still on, so the app starts.
+  - *Models*: default model, task model (titles, sub-agents, summaries), and a
+    searchable list to hide models from the selector.
+  - *Images*: turn image generation on and pick an OpenAI-compatible connection,
+    an image model (`gpt-image-1`, `dall-e-3`, or whatever your server offers),
+    the size and the quality. It uses the `/images/generations` endpoint, so OpenAI,
+    Azure OpenAI, LocalAI and Stable Diffusion servers with an OpenAI-compatible API
+    all work. Claude reads images but does not create them.
+  - *Chats*: import and export all chats (one JSON file, including attached
+    images; generated images stay in `~/.lumen/webui/images/`), archived chats,
+    archive all, delete all.
+  - *Account*: your name and avatar, the gateway endpoint, sign out (when a key is set).
+  - *About*: version, file locations, keyboard shortcuts.
+
+Advanced Parameters go to OpenAI-compatible servers as given. Anthropic connections
+receive only reasoning effort, stop sequences and max tokens, because current Claude
+models reject temperature, top_p and top_k.
+
+Model and connection settings made in the UI are written to `~/.lumen/webui.toml`,
+which sits above `~/.lumen/config.toml` and below a project's `.lumen/config.toml`
+(turning off a connection from `config.toml` writes only `enabled = false` there).
+Everything else from the Settings dialog is in `~/.lumen/webui/settings.json`. API
+keys entered in the UI are stored in plain text on this computer; `api_key_env` in
+`config.toml` keeps them out of files. Chats are saved in `~/.lumen/webui/chats/`.
+
+The server listens on 127.0.0.1 by default and rejects requests whose `Host` is not
+local (blocks DNS rebinding) and requests sent by pages of other sites. `LUMEN_HOME`
+moves the data folder (`~/.lumen`) elsewhere. If you bind it to another interface, set
+`serve.api_key`: the UI then asks for it once and every `/api` and `/v1` request
+must carry it. Anyone who can reach the UI can run commands in Agent mode.
+
+REPL commands: `/model`, `/models`, `/clear`, `/compact`, `/cost`, `/todos`,
+`/permissions`, `/init`, `/sessions`, `/skills`, `/<skill> [args]`, `/memory`, `/remember`, `/mcp`, `/help`, `/exit`. End a line with `\` for
+multi-line input; Ctrl+C interrupts a running turn.
+
+### Tools
+
+| Tool | What it does | Approval |
+|---|---|---|
+| Read | numbered lines, offset/limit | only outside the workspace |
+| Write / Edit | create, overwrite (after Read), exact-string replace (CRLF-aware) | yes (or `accept-edits`) |
+| Glob / Grep / LS | `.gitignore`-aware search | only outside the workspace |
+| Bash | PowerShell on Windows, bash elsewhere; timeout, output capped | yes |
+| WebFetch | GET + HTML to text | yes |
+| TodoWrite | task list | no |
+| Agent | sub-agent with its own context, returns a report | no (its tools still ask) |
+| GenerateImage | image from a prompt, saved to a file (only when *Settings → Images* is on) | yes (or `accept-edits`) |
+
+Allow-list rules skip the prompt: `allow = ["Bash(cargo *)", "Edit"]`; `deny` rules
+always block.
+
+- A `*` in a `Bash` allow rule stays within one command: `Bash(cargo *)` covers
+  `cargo test`, but `cargo test; del x` (also `&`, `|`, `>`, `$(…)`, a second line)
+  asks. `deny` rules look at every command of such a chain.
+- Path rules (`Edit(src/*)`) match the path relative to the workspace or the whole
+  path, after `..` and links are resolved, with `/` or `\`.
+- The workspace is the chat's folder. File tools ask before touching anything
+  outside it, also with `accept-edits`, unless a rule names that path; so do the
+  folder with Lumen's own settings and keys, and edits to a project's
+  `.lumen/config.toml`. Skills that are turned on can be read.
+- *Always allow* counts for that one chat until Lumen restarts; for a path outside
+  the workspace it covers that folder only.
+- A shell command can reach any file, so `Bash` can't be held to the workspace: it
+  asks every time unless a rule, *Always allow* or bypass mode covers it.
+
+### Open WebUI + Lumen
+
+Run `lumen serve`, then in Open WebUI: **Settings → Connections → OpenAI API**, URL
+`http://127.0.0.1:4141/v1` (key = `serve.api_key` if you set one). Aliases and each
+provider's `models` list show up as models; requests follow the same fallback chains.
+The gateway serves chat (text, streaming, and images sent as `image_url` data URLs);
+for tool use, use Lumen's own UI or REPL.
+
+## Layout
+
+```
+src/
+  main.rs            CLI
+  config.rs          layered TOML config + sample
+  router.rs          aliases, retries with backoff, fallback chains
+  providers/         openai.rs, anthropic.rs (streaming SSE adapters)
+  agent.rs           agent loop, system prompt, compaction, sub-agents
+  tools/             fs.rs, shell.rs, web.rs, mod.rs (specs + dispatch)
+  permissions.rs     ask / accept-edits / bypass + allow/deny rules
+  repl.rs            interactive loop and slash commands
+  server.rs          HTTP server, auth/host guard, OpenAI-compatible gateway
+  webui.rs           web UI API: chats, streaming turns, approvals, connections
+  webui/             index.html, app.js, app.css, icon.svg (embedded in the binary)
+  session.rs         ~/.lumen/sessions persistence
+```

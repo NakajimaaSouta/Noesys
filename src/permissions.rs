@@ -1,0 +1,706 @@
+//! Permission gate for side-effecting tools.
+//!
+//! Rules look like `Tool` or `Tool(pattern)` where `pattern` is a `*`
+//! wildcard matched against the tool's primary argument (command, path, url).
+//!
+//! File tools are scoped to the workspace: a path that really lies outside it
+//! (after `..`, symlinks and junctions) needs the user's approval in every mode
+//! but `bypass`, reads included.
+
+use crate::agent::{AgentEvent, Sink};
+use crate::config::{plain_path, PermissionMode, PermissionsConfig};
+use crate::ui;
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    ReadOnly,
+    Edit,
+    Exec,
+}
+
+pub fn class_of(tool: &str) -> Class {
+    match tool {
+        "Write" | "Edit" | "GenerateImage" => Class::Edit,
+        "Bash" | "WebFetch" => Class::Exec,
+        // MCP tools can do anything, unless the server marks them read-only.
+        t if t.starts_with("mcp__") => {
+            if crate::mcp::is_read_only(t) {
+                Class::ReadOnly
+            } else {
+                Class::Exec
+            }
+        }
+        _ => Class::ReadOnly,
+    }
+}
+
+pub enum Decision {
+    Allow,
+    Deny(String),
+}
+
+/// The user's reply to an approval request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Allow,
+    /// Allow, and don't ask again for the same thing in this chat.
+    Always,
+    /// Deny, optionally telling the model what to do instead.
+    Deny(Option<String>),
+}
+
+impl Answer {
+    /// Only an explicit yes allows: an empty or unknown answer is a no.
+    pub fn parse(answer: &str, feedback: Option<&str>) -> Answer {
+        let said = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());
+        match answer.trim().to_lowercase().as_str() {
+            "y" | "yes" => Answer::Allow,
+            "a" | "always" => Answer::Always,
+            "n" | "no" | "" => Answer::Deny(feedback.and_then(said)),
+            _ => Answer::Deny(said(answer)),
+        }
+    }
+}
+
+/// Pending web approvals: id -> channel the HTTP handler answers on.
+pub type PendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<Answer>>>>;
+
+pub enum Approver {
+    /// Prompt on stdin.
+    Terminal,
+    /// Nobody to ask: deny.
+    Deny,
+    /// Emit a Permission event and wait for POST /api/approvals/:id.
+    Web(PendingMap),
+}
+
+const WEB_APPROVAL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// One tool call, as the gate sees it.
+pub struct Action<'a> {
+    pub tool: &'a str,
+    /// What rules match against: the command, URL or path as the model wrote it.
+    pub subject: &'a str,
+    /// One line for the transcript.
+    pub summary: &'a str,
+    /// Everything the user is asked to approve (the whole command, the change...).
+    pub detail: &'a str,
+    /// The file or folder a file tool touches, resolved against `cwd`.
+    pub path: Option<&'a Path>,
+    pub cwd: &'a Path,
+}
+
+/// Something the user allowed with "always", for this chat only.
+#[derive(Clone, PartialEq, Eq)]
+enum Grant {
+    /// A tool, inside the workspace.
+    Tool(String),
+    /// A tool in one folder outside the workspace.
+    Folder { tool: String, dir: PathBuf },
+}
+
+pub struct Permissions {
+    pub mode: Mutex<PermissionMode>,
+    /// Rules from the config file; never mutated.
+    allow: Vec<String>,
+    deny: Vec<String>,
+    grants: Arc<Mutex<Vec<Grant>>>,
+    approver: Approver,
+}
+
+// ---------------------------------------------------------------- rules
+
+/// Characters that end a command and start another one (or redirect it). An
+/// allow rule's `*` never matches them, so `Bash(git diff*)` doesn't also allow
+/// `git diff; Remove-Item ...`.
+fn is_shell_control(c: char) -> bool {
+    matches!(c, ';' | '&' | '|' | '<' | '>' | '(' | ')' | '{' | '}' | '`' | '\n' | '\r')
+}
+
+/// Simple glob: '*' matches any run of characters that `star_ok` accepts.
+fn wildcard(pattern: &str, text: &str, fold_case: bool, star_ok: impl Fn(char) -> bool) -> bool {
+    let fold = |s: &str| if fold_case { s.to_lowercase() } else { s.to_string() };
+    let p: Vec<char> = fold(pattern).chars().collect();
+    let t: Vec<char> = fold(text).chars().collect();
+    // reach[i]: the pattern so far matches the first i characters of the text.
+    let mut reach = vec![false; t.len() + 1];
+    reach[0] = true;
+    for pc in p {
+        if pc == '*' {
+            for i in 1..=t.len() {
+                reach[i] = reach[i] || (reach[i - 1] && star_ok(t[i - 1]));
+            }
+        } else {
+            for i in (1..=t.len()).rev() {
+                reach[i] = reach[i - 1] && t[i - 1] == pc;
+            }
+            reach[0] = false;
+        }
+    }
+    reach[t.len()]
+}
+
+/// `Tool(pattern)` -> (tool, Some(pattern)); `Tool` -> (tool, None).
+fn split_rule(rule: &str) -> (&str, Option<&str>) {
+    match rule.trim().split_once('(') {
+        Some((name, rest)) => (name.trim(), Some(rest.strip_suffix(')').unwrap_or(rest))),
+        None => (rule.trim(), None),
+    }
+}
+
+fn is_path_tool(tool: &str) -> bool {
+    matches!(tool, "Read" | "Write" | "Edit" | "GenerateImage" | "Glob" | "Grep" | "LS")
+}
+
+fn slashes(p: &Path) -> String {
+    plain_path(p).to_string_lossy().replace('\\', "/")
+}
+
+/// Windows paths and PowerShell commands don't care about case.
+const FOLD_CASE: bool = cfg!(windows);
+
+fn command_allowed(pattern: &str, command: &str) -> bool {
+    let command = command.trim();
+    if !wildcard(pattern, command, FOLD_CASE, |c| !is_shell_control(c)) {
+        return false;
+    }
+    let Some((head, _)) = pattern.split_once('*') else { return true };
+    // `git diff*` means the command `git diff`, not `git difftool`.
+    let next = command.chars().nth(head.chars().count());
+    if head.ends_with(|c: char| c.is_alphanumeric()) && next.is_some_and(|c| c.is_alphanumeric()) {
+        return false;
+    }
+    // git's --output writes a file from otherwise read-only commands.
+    let bare: String = command.to_lowercase().chars().filter(|c| !matches!(c, '"' | '\'')).collect();
+    !(bare.starts_with("git ") && bare.contains("--out") && !pattern.contains("--out"))
+}
+
+/// The paths a rule may be written against, for one target.
+struct Target {
+    /// Inside the workspace: relative to it.
+    rel: Option<String>,
+    abs: Vec<String>,
+}
+
+fn target(path: &Path, cwd: &Path) -> Target {
+    let (real, root) = (real_path(path), real_path(cwd));
+    let rel = real.strip_prefix(&root).ok().map(slashes);
+    let mut abs = vec![slashes(&real)];
+    // Also as the workspace is written, when it is reached through a link.
+    if let Some(r) = &rel {
+        abs.push(slashes(&cwd.join(r)));
+    }
+    Target { rel, abs }
+}
+
+fn path_pattern(pattern: &str) -> String {
+    let p = pattern.replace('\\', "/");
+    p.strip_prefix("./").map(str::to_string).unwrap_or(p)
+}
+
+fn allow_hits(rule: &str, a: &Action) -> bool {
+    let (name, pattern) = split_rule(rule);
+    if name != a.tool {
+        return false;
+    }
+    let Some(pattern) = pattern else { return true };
+    match (a.tool, a.path) {
+        ("Bash", _) => command_allowed(pattern, a.subject),
+        (_, Some(path)) => {
+            let (p, t) = (path_pattern(pattern), target(path, a.cwd));
+            t.rel.iter().chain(&t.abs).any(|s| wildcard(&p, s, FOLD_CASE, |_| true))
+        }
+        _ => wildcard(pattern, a.subject, false, |_| true),
+    }
+}
+
+/// Does an allow rule name a path outside the workspace? A bare `Edit` or a
+/// relative pattern only speaks about the workspace itself.
+fn allow_hits_outside(rule: &str, a: &Action) -> bool {
+    split_rule(rule).1.is_some() && allow_hits(rule, a)
+}
+
+/// Deny rules match in every way the target can be written, and each command of
+/// a chain on its own.
+fn deny_hits(rule: &str, a: &Action) -> bool {
+    let (name, pattern) = split_rule(rule);
+    if name != a.tool {
+        return false;
+    }
+    let Some(pattern) = pattern else { return true };
+    let any = |p: &str, s: &str| wildcard(p, s, FOLD_CASE, |_| true);
+    match (a.tool, a.path) {
+        ("Bash", _) => any(pattern, a.subject) || a.subject.split(is_shell_control).any(|part| any(pattern, part.trim())),
+        (_, Some(path)) => {
+            let (p, t) = (path_pattern(pattern), target(path, a.cwd));
+            let written = path_pattern(a.subject);
+            let hit = t.rel.iter().chain(&t.abs).chain([&written]).any(|s| any(&p, s));
+            hit
+        }
+        _ => any(pattern, a.subject),
+    }
+}
+
+// ---------------------------------------------------------------- workspace
+
+/// Where `p` really points: `..` removed, links followed, and the part that
+/// doesn't exist yet kept as written.
+pub fn real_path(p: &Path) -> PathBuf {
+    fn walk(p: &Path, depth: u8) -> PathBuf {
+        // On Windows this is what the OS does with the path before opening it.
+        let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+        let mut real = PathBuf::new();
+        for c in abs.components() {
+            match c {
+                Component::ParentDir => {
+                    real.pop();
+                }
+                Component::CurDir => {}
+                Component::Prefix(_) | Component::RootDir => real.push(c),
+                Component::Normal(_) => {
+                    let parent = real.clone();
+                    real.push(c);
+                    if let Ok(r) = std::fs::canonicalize(&real) {
+                        real = r;
+                    } else if let (Ok(to), true) = (std::fs::read_link(&real), depth > 0) {
+                        // A dangling link: writing to it creates its target.
+                        real = walk(&parent.join(to), depth - 1);
+                    }
+                }
+            }
+        }
+        std::fs::canonicalize(&real).unwrap_or(real)
+    }
+    walk(p, 8)
+}
+
+/// Why a path needs approval of its own, if it does.
+#[derive(Debug, PartialEq, Eq)]
+enum Guarded {
+    /// Not in the workspace, or in Lumen's own data folder (keys, MCP servers).
+    Outside(PathBuf),
+    /// The project's Lumen settings, which hold the permission rules.
+    Settings,
+}
+
+fn guarded(path: &Path, cwd: &Path, edit: bool) -> Option<Guarded> {
+    let (real, root) = (real_path(path), real_path(cwd));
+    let home = real_path(&crate::config::home_dir());
+    let inside = real.starts_with(&root) && (!real.starts_with(&home) || root.starts_with(&home));
+    if !inside {
+        // Skills the user turned on may be read: their instructions point at files next to them.
+        if !edit && crate::skills::list(cwd).iter().any(|s| s.enabled && real.starts_with(real_path(&s.dir))) {
+            return None;
+        }
+        return Some(Guarded::Outside(real));
+    }
+    let is = |p: Option<&Path>, names: &[&str]| p.and_then(|p| p.file_name()).and_then(|n| n.to_str()).is_some_and(|n| names.iter().any(|x| n.eq_ignore_ascii_case(x)));
+    if edit && is(Some(&real), &["config.toml"]) && is(real.parent(), &[".lumen", ".orion"]) {
+        return Some(Guarded::Settings);
+    }
+    None
+}
+
+/// The folder an "always" outside the workspace covers.
+fn grant_folder(tool: &str, real: &Path) -> PathBuf {
+    if matches!(tool, "Glob" | "Grep" | "LS") {
+        real.to_path_buf()
+    } else {
+        real.parent().unwrap_or(real).to_path_buf()
+    }
+}
+
+// ---------------------------------------------------------------- the gate
+
+pub fn parse_mode(s: &str) -> Option<PermissionMode> {
+    match s {
+        "ask" => Some(PermissionMode::Ask),
+        "accept-edits" => Some(PermissionMode::AcceptEdits),
+        "bypass" => Some(PermissionMode::Bypass),
+        _ => None,
+    }
+}
+
+pub fn mode_name(m: &PermissionMode) -> &'static str {
+    match m {
+        PermissionMode::Ask => "ask",
+        PermissionMode::AcceptEdits => "accept-edits",
+        PermissionMode::Bypass => "bypass",
+    }
+}
+
+/// Takes a web request off the pending list and tells every open page it is
+/// over, also when the turn is stopped and the wait is simply dropped.
+struct PendingRequest<'a> {
+    id: String,
+    pending: &'a PendingMap,
+    sink: &'a Sink,
+    allowed: bool,
+}
+
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+        (self.sink)(AgentEvent::PermissionResolved { id: self.id.clone(), allowed: self.allowed });
+    }
+}
+
+impl Permissions {
+    pub fn new(cfg: &PermissionsConfig, approver: Approver) -> Self {
+        Permissions {
+            mode: Mutex::new(cfg.mode.clone()),
+            allow: cfg.allow.clone(),
+            deny: cfg.deny.clone(),
+            grants: Arc::new(Mutex::new(Vec::new())),
+            approver,
+        }
+    }
+
+    /// The same chat after the config file changed: new rules, same mode and grants.
+    pub fn with_rules(&self, cfg: &PermissionsConfig, approver: Approver) -> Self {
+        let mut p = Permissions::new(cfg, approver);
+        p.mode = Mutex::new(self.mode.lock().unwrap().clone());
+        p.grants = self.grants.clone();
+        p
+    }
+
+    pub fn set_mode(&self, m: PermissionMode) {
+        *self.mode.lock().unwrap() = m;
+    }
+
+    fn granted(&self, tool: &str, guard: &Option<Guarded>) -> bool {
+        let grants = self.grants.lock().unwrap();
+        match guard {
+            None => grants.contains(&Grant::Tool(tool.to_string())),
+            Some(Guarded::Outside(real)) => {
+                let want = grant_folder(tool, real);
+                grants.iter().any(|g| match g {
+                    Grant::Folder { tool: t, dir } if t == tool => {
+                        if matches!(tool, "Glob" | "Grep" | "LS") { want.starts_with(dir) } else { want == *dir }
+                    }
+                    _ => false,
+                })
+            }
+            Some(Guarded::Settings) => false,
+        }
+    }
+
+    fn apply(&self, tool: &str, guard: &Option<Guarded>, answer: Answer) -> Decision {
+        match answer {
+            Answer::Allow => Decision::Allow,
+            Answer::Always => {
+                let grant = match guard {
+                    None => Some(Grant::Tool(tool.to_string())),
+                    Some(Guarded::Outside(real)) => Some(Grant::Folder { tool: tool.to_string(), dir: grant_folder(tool, real) }),
+                    Some(Guarded::Settings) => None, // asked every time
+                };
+                let mut list = self.grants.lock().unwrap();
+                if let Some(g) = grant.filter(|g| !list.contains(g)) {
+                    list.push(g);
+                }
+                Decision::Allow
+            }
+            Answer::Deny(None) => Decision::Deny("The user denied this action.".into()),
+            Answer::Deny(Some(why)) => Decision::Deny(format!("The user denied this action and said: {why}")),
+        }
+    }
+
+    pub async fn check(&self, a: &Action<'_>, sink: &Sink, cancel: &AtomicBool) -> Decision {
+        let tool = a.tool;
+        if self.deny.iter().any(|r| deny_hits(r, a)) {
+            return Decision::Deny(format!("{tool} is denied by a permissions.deny rule"));
+        }
+        let class = class_of(tool);
+        let mode = self.mode.lock().unwrap().clone();
+        if mode == PermissionMode::Bypass {
+            return Decision::Allow;
+        }
+        let guard = a.path.filter(|_| is_path_tool(tool)).and_then(|p| guarded(p, a.cwd, class == Class::Edit));
+        if guard.is_none() && (class == Class::ReadOnly || (mode == PermissionMode::AcceptEdits && class == Class::Edit)) {
+            return Decision::Allow;
+        }
+        let by_rule = match &guard {
+            None => self.allow.iter().any(|r| allow_hits(r, a)),
+            Some(Guarded::Outside(_)) => self.allow.iter().any(|r| allow_hits_outside(r, a)),
+            Some(Guarded::Settings) => false,
+        };
+        if by_rule || self.granted(tool, &guard) {
+            return Decision::Allow;
+        }
+        let note = match &guard {
+            None => None,
+            Some(Guarded::Outside(real)) => Some(format!("Outside the workspace: {}", plain_path(real).display())),
+            Some(Guarded::Settings) => Some("This file holds Lumen's permission settings for the project.".to_string()),
+        };
+        let scope = match &guard {
+            None => Some(tool.to_string()),
+            Some(Guarded::Outside(real)) => Some(format!("{tool} in {}", plain_path(&grant_folder(tool, real)).display())),
+            Some(Guarded::Settings) => None,
+        };
+        match &self.approver {
+            Approver::Deny => Decision::Deny(format!(
+                "{tool} needs approval but lumen is running non-interactively{}; \
+                 allow it with --permission-mode or a permissions.allow rule",
+                note.map(|n| format!(" ({n})")).unwrap_or_default()
+            )),
+            Approver::Terminal => {
+                println!("\n{}{}Permission needed{} {}", ui::BOLD, ui::YELLOW, ui::RESET, a.summary);
+                if let Some(n) = &note {
+                    println!("  {}{n}{}", ui::YELLOW, ui::RESET);
+                }
+                if a.detail != a.subject || a.detail.lines().nth(1).is_some() || a.detail.chars().count() > 120 {
+                    println!("{}", ui::indent(a.detail, "  | ", "  | "));
+                }
+                let always = scope.as_ref().map(|s| format!("  [a]lways allow {s} this session")).unwrap_or_default();
+                let answer = loop {
+                    match ui::read_line(format!("  {}[y]es{always}  [n]o (or type feedback){} > ", ui::DIM, ui::RESET)).await {
+                        None => break Answer::Deny(None), // end of input
+                        // A stray Enter decides nothing.
+                        Some(s) if s.trim().is_empty() && !cancel.load(Ordering::Relaxed) => continue,
+                        Some(s) => break Answer::parse(&s, None),
+                    }
+                };
+                self.apply(tool, &guard, answer)
+            }
+            Approver::Web(pending) => {
+                let id = crate::providers::new_id("perm");
+                let (tx, mut rx) = oneshot::channel::<Answer>();
+                pending.lock().unwrap().insert(id.clone(), tx);
+                let mut request = PendingRequest { id: id.clone(), pending, sink, allowed: false };
+                sink(AgentEvent::Permission {
+                    id,
+                    tool: tool.to_string(),
+                    summary: a.summary.to_string(),
+                    detail: a.detail.to_string(),
+                    note,
+                    scope,
+                });
+                let deadline = Instant::now() + WEB_APPROVAL_TIMEOUT;
+                let answer = loop {
+                    tokio::select! {
+                        r = &mut rx => break r.unwrap_or(Answer::Deny(None)),
+                        _ = tokio::time::sleep(Duration::from_millis(300)) => {
+                            if cancel.load(Ordering::Relaxed) || Instant::now() > deadline {
+                                break Answer::Deny(None);
+                            }
+                        }
+                    }
+                };
+                let decision = self.apply(tool, &guard, answer);
+                request.allowed = matches!(decision, Decision::Allow);
+                decision
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn act<'a>(tool: &'a str, subject: &'a str, path: Option<&'a Path>, cwd: &'a Path) -> Action<'a> {
+        Action { tool, subject, summary: subject, detail: subject, path, cwd }
+    }
+
+    fn bash(rule: &str, cmd: &str) -> bool {
+        allow_hits(rule, &act("Bash", cmd, None, Path::new(".")))
+    }
+
+    fn file(hit: fn(&str, &Action) -> bool, rule: &str, tool: &str, p: &str, cwd: &Path) -> bool {
+        let abs = cwd.join(p);
+        hit(rule, &act(tool, p, Some(&abs), cwd))
+    }
+
+    /// A fresh folder with `ws/src` and `other` in it.
+    fn dirs(name: &str) -> (PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!("lumen-perm-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("ws").join("src")).unwrap();
+        std::fs::create_dir_all(base.join("other")).unwrap();
+        (base.join("ws"), base.join("other"))
+    }
+
+    fn decide(p: &Permissions, tool: &str, subject: &str, cwd: &Path) -> bool {
+        let sink: Sink = Arc::new(|_| {});
+        let path = cwd.join(subject);
+        let a = act(tool, subject, is_path_tool(tool).then_some(path.as_path()), cwd);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        matches!(rt.block_on(p.check(&a, &sink, &AtomicBool::new(false))), Decision::Allow)
+    }
+
+    fn perms(mode: PermissionMode, allow: &[&str], deny: &[&str]) -> Permissions {
+        let v = |l: &[&str]| l.iter().map(|s| s.to_string()).collect();
+        Permissions::new(&PermissionsConfig { mode, allow: v(allow), deny: v(deny) }, Approver::Deny)
+    }
+
+    #[test]
+    fn wildcard_works() {
+        let w = |p, t| wildcard(p, t, false, |_| true);
+        assert!(w("git status*", "git status --short"));
+        assert!(w("*", "anything"));
+        assert!(w("", ""));
+        assert!(!w("git log*", "git push"));
+        assert!(w("a*b*c", "a1b2b3c"));
+        // A literal star in the text is ordinary text.
+        assert!(w("rm *", "rm *.txt"));
+        assert!(w("*x", "*yx"));
+    }
+
+    #[test]
+    fn allow_rules_do_not_cover_command_chains() {
+        assert!(bash("Bash(git diff*)", "git diff HEAD~1 -- src/a.rs"));
+        assert!(bash("Bash(git diff*)", "git diff"));
+        for cmd in [
+            "git diff; Remove-Item -Recurse .",
+            "git diff && rm -rf .",
+            "git diff | Out-File x",
+            "git diff > x",
+            "git diff\nrm x",
+            "git diff $(rm x)",
+            "git diff `rm x`",
+            "git difftool -y -x evil",
+            "git diff --output=src/main.rs",
+            "git diff --o\"ut\"put=src/main.rs",
+        ] {
+            assert!(!bash("Bash(git diff*)", cmd), "{cmd}");
+        }
+        // A chain the rule spells out is what the user meant.
+        assert!(bash("Bash(cd web && npm test*)", "cd web && npm test -- --ci"));
+        assert!(bash("Bash(npm run test*)", "npm run test:unit"));
+        assert!(bash("Bash", "anything; at all"));
+        assert!(!bash("Edit", "x"));
+    }
+
+    #[test]
+    fn deny_rules_see_every_command_of_a_chain() {
+        let hit = |rule, cmd| deny_hits(rule, &act("Bash", cmd, None, Path::new(".")));
+        assert!(hit("Bash(rm *)", "rm *.txt"));
+        assert!(hit("Bash(rm *)", "cd x; rm a"));
+        assert!(hit("Bash(git push*)", "git add . && git push"));
+        assert!(!hit("Bash(rm *)", "npm run format"));
+    }
+
+    #[test]
+    fn path_rules_match_however_the_path_is_written() {
+        let (ws, other) = dirs("rules");
+        let abs = ws.join("src").join("lib.rs");
+        let abs = abs.to_string_lossy();
+        assert!(file(allow_hits, "Edit(src/*)", "Edit", &abs, &ws));
+        assert!(file(allow_hits, &format!("Edit({}/*)", ws.join("src").display()), "Edit", "src/lib.rs", &ws));
+        assert!(file(allow_hits, "Edit(./src/*)", "Edit", "src/lib.rs", &ws));
+        assert!(!file(allow_hits, "Edit(src/*)", "Edit", "src/../../other/x", &ws));
+        assert!(!file(allow_hits, "Edit(src/*)", "Edit", "src/../x", &ws));
+        assert!(!file(allow_hits, "Edit(src/*)", "Edit", &other.join("src").join("x").to_string_lossy(), &ws));
+        assert!(!file(allow_hits, "Edit(src/*)", "Write", "src/lib.rs", &ws));
+        assert!(file(deny_hits, "Read(secrets/*)", "Read", "src/../secrets/key", &ws));
+        if cfg!(windows) {
+            assert!(file(allow_hits, "Edit(src\\*)", "Edit", "src\\lib.rs", &ws));
+            assert!(file(deny_hits, "Read(secrets/*)", "Read", "Secrets\\key", &ws));
+        }
+        let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+    }
+
+    #[test]
+    fn files_outside_the_workspace_need_approval() {
+        let (ws, other) = dirs("scope");
+        let out = other.join("x.txt");
+        let out = out.to_string_lossy();
+        let ask = perms(PermissionMode::Ask, &["Edit"], &[]);
+        for p in ["src/a", "./a", "new/dir/a", "src/../a"] {
+            assert!(decide(&ask, "Read", p, &ws), "{p}");
+            assert!(decide(&ask, "Edit", p, &ws), "{p}");
+            assert!(!decide(&ask, "Write", p, &ws), "{p}");
+        }
+        for p in ["../other/x", "src/../../other/x", &*out, ".."] {
+            for tool in ["Read", "LS", "Grep", "Glob", "Edit"] {
+                assert!(!decide(&ask, tool, p, &ws), "{tool} {p}");
+            }
+        }
+        // A folder whose name merely starts like the workspace's is outside it.
+        assert!(!decide(&ask, "Read", "../ws2/x", &ws));
+
+        let edits = perms(PermissionMode::AcceptEdits, &[], &[]);
+        assert!(decide(&edits, "Write", "src/a", &ws));
+        assert!(!decide(&edits, "Write", &out, &ws));
+        assert!(!decide(&edits, "Write", ".lumen/config.toml", &ws));
+        assert!(!decide(&edits, "Bash", "echo hi", &ws));
+
+        let rule = format!("Read({}/*)", other.display());
+        let allowed = perms(PermissionMode::Ask, &[&rule], &[]);
+        assert!(decide(&allowed, "Read", &out, &ws));
+        assert!(!decide(&allowed, "Write", &out, &ws));
+
+        let bypass = perms(PermissionMode::Bypass, &[], &["Read(../other/*)"]);
+        assert!(decide(&bypass, "Write", &out, &ws));
+        assert!(!decide(&bypass, "Read", "../other/x.txt", &ws));
+        let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+    }
+
+    #[test]
+    fn links_out_of_the_workspace_are_outside() {
+        let (ws, other) = dirs("links");
+        let link = ws.join("link");
+        #[cfg(windows)]
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&other)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&other, &link).is_ok();
+        assert!(made, "could not create a link");
+        let edits = perms(PermissionMode::AcceptEdits, &[], &[]);
+        assert!(!decide(&edits, "Write", "link/x.txt", &ws));
+        assert!(!decide(&edits, "Read", "link/x.txt", &ws));
+        // Remove the link itself first, not what it points at.
+        let _ = std::fs::remove_dir(&link).or_else(|_| std::fs::remove_file(&link));
+        let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+    }
+
+    #[test]
+    fn only_an_explicit_yes_allows() {
+        assert_eq!(Answer::parse("y", None), Answer::Allow);
+        assert_eq!(Answer::parse(" Always ", None), Answer::Always);
+        assert_eq!(Answer::parse("", None), Answer::Deny(None));
+        assert_eq!(Answer::parse("n", Some("yes")), Answer::Deny(Some("yes".into())));
+        assert_eq!(Answer::parse("use rg", None), Answer::Deny(Some("use rg".into())));
+    }
+
+    #[test]
+    fn always_is_limited_to_what_was_asked() {
+        let (ws, other) = dirs("always");
+        let p = perms(PermissionMode::Ask, &[], &[]);
+        let outside = Some(Guarded::Outside(real_path(&other.join("x.txt"))));
+        assert!(matches!(p.apply("Write", &None, Answer::Always), Decision::Allow));
+        assert!(decide(&p, "Write", "src/a", &ws));
+        assert!(!decide(&p, "Edit", "src/a", &ws));
+        assert!(!decide(&p, "Write", "../other/x.txt", &ws));
+        assert!(!decide(&p, "Write", ".lumen/config.toml", &ws));
+        assert!(matches!(p.apply("Write", &outside, Answer::Always), Decision::Allow));
+        assert!(decide(&p, "Write", "../other/y.txt", &ws));
+        assert!(!decide(&p, "Write", "../other/deep/y.txt", &ws));
+        let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_dropped_web_request_is_withdrawn() {
+        let pending: PendingMap = Default::default();
+        let p = Permissions::new(&PermissionsConfig::default(), Approver::Web(pending.clone()));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let seen = events.clone();
+        let sink: Sink = Arc::new(move |e| seen.lock().unwrap().push(e));
+        let cancel = AtomicBool::new(false);
+        let a = act("Bash", "echo hi", None, Path::new("."));
+        let r = tokio::time::timeout(Duration::from_millis(50), p.check(&a, &sink, &cancel)).await;
+        assert!(r.is_err());
+        assert!(pending.lock().unwrap().is_empty());
+        assert!(matches!(events.lock().unwrap().last(), Some(AgentEvent::PermissionResolved { allowed: false, .. })));
+    }
+}

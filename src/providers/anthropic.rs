@@ -1,0 +1,294 @@
+//! Anthropic Messages API adapter (raw HTTP + SSE).
+//!
+//! - Streams text, thinking summaries and tool input (eager_input_streaming).
+//! - Replays thinking blocks unchanged to the same provider (stored as Opaque).
+//! - Handles `stop_reason: "refusal"` and opts into server-side fallbacks on
+//!   models that support them.
+
+use super::{classify_status, merge_extra, parse_tool_input, sse, Provider, ProviderError};
+use crate::types::{Block, Completion, Event, Message, OnEvent, Request, Role, StopReason, Usage};
+use serde_json::{json, Value};
+use std::sync::atomic::AtomicBool;
+
+const DEFAULT_VERSION: &str = "2026-10-21";
+const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
+
+fn supports_server_fallback(model: &str) -> bool {
+    matches!(
+        model,
+        "claude-fable-5-2"
+            | "claude-fable-5-1"
+            | "claude-mythos-5-2"
+            | "claude-mythos-5-1"
+            | "claude-opus-5-5"
+            | "claude-opus-5"
+            | "claude-sonnet-5-5"
+    )
+}
+
+fn to_wire_messages(provider: &str, messages: &[Message]) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    for m in messages {
+        let mut content = Vec::new();
+        // tool_result blocks must come first in a user message.
+        let mut ordered: Vec<&Block> = m.content.iter().filter(|b| matches!(b, Block::ToolResult { .. })).collect();
+        ordered.extend(m.content.iter().filter(|b| !matches!(b, Block::ToolResult { .. })));
+        for b in ordered {
+            match b {
+                Block::Text { text } if !text.trim().is_empty() => content.push(json!({"type": "text", "text": text})),
+                Block::Text { .. } => {}
+                Block::ToolUse { id, name, input } => {
+                    content.push(json!({"type": "tool_use", "id": id, "name": name, "input": input}))
+                }
+                Block::ToolResult { tool_use_id, content: c, is_error } => content.push(json!({
+                    "type": "tool_result", "tool_use_id": tool_use_id,
+                    "content": if c.is_empty() { "(no output)" } else { c.as_str() },
+                    "is_error": is_error})),
+                Block::Image { media_type, data } => content.push(json!({
+                    "type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}})),
+                Block::Opaque { provider: p, value } if p == provider => content.push(value.clone()),
+                Block::Opaque { .. } => {}
+            }
+        }
+        if content.is_empty() {
+            content.push(json!({"type": "text", "text": "(empty)"}));
+        }
+        let role = match m.role {
+            Role::User => "user",
+            Role::Assistant => "assistant",
+        };
+        out.push(json!({"role": role, "content": content}));
+    }
+    out
+}
+
+/// More content blocks than any reply has.
+const MAX_BLOCKS: usize = 10_000;
+
+enum Partial {
+    Text(String),
+    Thinking { thinking: String, signature: String },
+    Redacted(Value),
+    ToolUse { id: String, name: String, json: String },
+    Other,
+}
+
+fn auth(p: &Provider, rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    let rb = match p.cfg.resolve_key() {
+        Some(key) => rb.header("x-api-key", key),
+        None => rb,
+    };
+    rb.header("anthropic-version", p.cfg.api_version.as_deref().unwrap_or(DEFAULT_VERSION))
+}
+
+pub async fn complete(
+    p: &Provider,
+    model: &str,
+    req: &Request<'_>,
+    on: &mut OnEvent<'_>,
+    cancel: &AtomicBool,
+) -> Result<Completion, ProviderError> {
+    // Sampling parameters (temperature, top_p, top_k) are rejected by current
+    // Claude models and this API version, so only these two are passed on.
+    let params = req.params.cloned().unwrap_or_default();
+    let mut body = json!({
+        "model": model,
+        "max_tokens": params.max_tokens.unwrap_or(req.max_tokens),
+        "messages": to_wire_messages(&p.name, req.messages),
+        "stream": true,
+    });
+    if !req.system.is_empty() {
+        // Cache the (stable) system prompt + tools prefix.
+        body["system"] = json!([{"type": "text", "text": req.system, "cache_control": {"type": "ephemeral"}}]);
+    }
+    if !req.tools.is_empty() {
+        body["tools"] = Value::Array(
+            req.tools
+                .iter()
+                .map(|t| json!({"name": t.name, "description": t.description,
+                                "input_schema": t.input_schema, "eager_input_streaming": true}))
+                .collect(),
+        );
+    }
+    if let Some(th) = &p.cfg.thinking {
+        body["thinking"] = th.clone();
+    }
+    if let Some(effort) = params.reasoning_effort.as_ref().filter(|e| !e.is_empty()).or(p.cfg.effort.as_ref()) {
+        body["output_config"] = json!({"effort": effort});
+    }
+    if !params.stop.is_empty() {
+        body["stop_sequences"] = json!(params.stop);
+    }
+    let use_fallback = p.cfg.server_fallbacks.unwrap_or(true) && supports_server_fallback(model);
+    if use_fallback {
+        body["fallbacks"] = json!("default");
+    }
+    merge_extra(&mut body, &p.cfg.extra_body);
+
+    let url = format!("{}/v1/messages", p.cfg.base_url.trim_end_matches('/'));
+    let mut rb = auth(p, p.http.post(&url)).json(&body);
+    if use_fallback {
+        rb = rb.header("anthropic-beta", FALLBACK_BETA);
+    }
+    let resp = p.apply_headers(rb).send().await?;
+    let status = resp.status().as_u16();
+    if status >= 400 {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(classify_status(status, &text));
+    }
+
+    let mut parts: Vec<Partial> = Vec::new();
+    let mut usage = Usage::default();
+    let mut stop_reason: Option<String> = None;
+    let mut refusal_category = String::new();
+    let mut served_model = model.to_string();
+
+    sse::for_each_event(resp, cancel, |ev| {
+        let v: Value = match serde_json::from_str(&ev.data) {
+            Ok(v) => v,
+            Err(_) => return Ok(true),
+        };
+        let kind = v["type"].as_str().unwrap_or(ev.event.as_deref().unwrap_or(""));
+        match kind {
+            "message_start" => {
+                let m = &v["message"];
+                if let Some(id) = m["model"].as_str() {
+                    served_model = id.to_string();
+                }
+                usage.input_tokens = m["usage"]["input_tokens"].as_u64().unwrap_or(0)
+                    + m["usage"]["cache_creation_input_tokens"].as_u64().unwrap_or(0)
+                    + m["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+                usage.cache_read_tokens = m["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+            }
+            "content_block_start" => {
+                let idx = v["index"].as_u64().unwrap_or(parts.len() as u64) as usize;
+                if idx > MAX_BLOCKS {
+                    return Ok(true); // not a real index; don't allocate up to it
+                }
+                let cb = &v["content_block"];
+                let part = match cb["type"].as_str().unwrap_or("") {
+                    "text" => Partial::Text(cb["text"].as_str().unwrap_or("").to_string()),
+                    "thinking" => Partial::Thinking {
+                        thinking: cb["thinking"].as_str().unwrap_or("").to_string(),
+                        signature: cb["signature"].as_str().unwrap_or("").to_string(),
+                    },
+                    "redacted_thinking" => Partial::Redacted(cb.clone()),
+                    "tool_use" => {
+                        let name = cb["name"].as_str().unwrap_or("").to_string();
+                        on(Event::ToolStart(&name));
+                        Partial::ToolUse { id: cb["id"].as_str().unwrap_or("").to_string(), name, json: String::new() }
+                    }
+                    _ => Partial::Other,
+                };
+                while parts.len() < idx {
+                    parts.push(Partial::Other);
+                }
+                if parts.len() == idx {
+                    parts.push(part);
+                } else {
+                    parts[idx] = part;
+                }
+            }
+            "content_block_delta" => {
+                let idx = v["index"].as_u64().unwrap_or(0) as usize;
+                let d = &v["delta"];
+                if let Some(part) = parts.get_mut(idx) {
+                    match (d["type"].as_str().unwrap_or(""), part) {
+                        ("text_delta", Partial::Text(t)) => {
+                            let s = d["text"].as_str().unwrap_or("");
+                            t.push_str(s);
+                            on(Event::Text(s));
+                        }
+                        ("thinking_delta", Partial::Thinking { thinking, .. }) => {
+                            let s = d["thinking"].as_str().unwrap_or("");
+                            thinking.push_str(s);
+                            on(Event::Thinking(s));
+                        }
+                        ("signature_delta", Partial::Thinking { signature, .. }) => {
+                            signature.push_str(d["signature"].as_str().unwrap_or(""));
+                        }
+                        ("input_json_delta", Partial::ToolUse { json, .. }) => {
+                            json.push_str(d["partial_json"].as_str().unwrap_or(""));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "message_delta" => {
+                if let Some(s) = v["delta"]["stop_reason"].as_str() {
+                    stop_reason = Some(s.to_string());
+                }
+                if let Some(c) = v["delta"]["stop_details"]["category"].as_str() {
+                    refusal_category = c.to_string();
+                }
+                if let Some(o) = v["usage"]["output_tokens"].as_u64() {
+                    usage.output_tokens = o;
+                }
+            }
+            "message_stop" => return Ok(false),
+            "error" => {
+                let et = v["error"]["type"].as_str().unwrap_or("");
+                let msg = format!("{et}: {}", v["error"]["message"].as_str().unwrap_or(""));
+                return Err(match et {
+                    "overloaded_error" | "api_error" | "rate_limit_error" => ProviderError::Retryable(msg),
+                    _ => ProviderError::Fatal(msg),
+                });
+            }
+            _ => {}
+        }
+        Ok(true)
+    })
+    .await?;
+
+    let mut blocks = Vec::new();
+    for part in parts {
+        match part {
+            Partial::Text(t) if !t.is_empty() => blocks.push(Block::Text { text: t }),
+            Partial::Thinking { thinking, signature } => blocks.push(Block::Opaque {
+                provider: p.name.clone(),
+                value: json!({"type": "thinking", "thinking": thinking, "signature": signature}),
+            }),
+            Partial::Redacted(v) => blocks.push(Block::Opaque { provider: p.name.clone(), value: v }),
+            Partial::ToolUse { id, name, json } => {
+                // With eager input streaming the API does not validate the JSON.
+                blocks.push(Block::ToolUse { id, name, input: parse_tool_input(&json) });
+            }
+            _ => {}
+        }
+    }
+    let stop = match stop_reason.as_deref() {
+        Some("tool_use") => StopReason::ToolUse,
+        Some("end_turn") | Some("stop_sequence") | None => StopReason::EndTurn,
+        Some("max_tokens") => StopReason::MaxTokens,
+        Some("refusal") => StopReason::Refusal(refusal_category),
+        Some(other) => StopReason::Other(other.to_string()),
+    };
+    Ok(Completion { blocks, stop, usage, served_by: format!("{}/{}", p.name, served_model) })
+}
+
+/// Cheap one-token request to see whether the account may use `model` at all.
+pub async fn probe(p: &Provider, model: &str) -> Result<bool, ProviderError> {
+    let body = json!({"model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}]});
+    let url = format!("{}/v1/messages", p.cfg.base_url.trim_end_matches('/'));
+    let resp = p.apply_headers(auth(p, p.http.post(&url).json(&body))).send().await?;
+    let status = resp.status().as_u16();
+    if status >= 400 {
+        return Ok(matches!(classify_status(status, ""), ProviderError::Retryable(_)));
+    }
+    Ok(true)
+}
+
+pub async fn list_models(p: &Provider) -> Result<Vec<String>, ProviderError> {
+    let url = format!("{}/v1/models?limit=100", p.cfg.base_url.trim_end_matches('/'));
+    let resp = p.apply_headers(auth(p, p.http.get(&url))).send().await?;
+    let status = resp.status().as_u16();
+    let text = resp.text().await.unwrap_or_default();
+    if status >= 400 {
+        return Err(classify_status(status, &text));
+    }
+    let v: Value = serde_json::from_str(&text).map_err(|e| ProviderError::Fatal(e.to_string()))?;
+    Ok(v["data"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect())
+        .unwrap_or_default())
+}

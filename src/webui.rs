@@ -1,0 +1,1640 @@
+//! Web UI backend: static assets plus a JSON/SSE API for chats, agent turns,
+//! tool approvals, connections and settings. Chats live in
+//! ~/.lumen/webui/chats/<id>.json; UI-edited settings in ~/.lumen/webui.toml.
+
+use crate::agent::{Agent, AgentEvent, Sink, COMPACT_MARKER};
+use crate::config;
+use crate::permissions::{self, Answer, Approver, Permissions};
+use crate::router::Router;
+use crate::server::{err, AppState, Shared};
+use crate::tools::{self, ToolCtx};
+use crate::types::{Block, Message, Request, Role, Usage};
+use axum::extract::{Path as UrlPath, Query, State};
+use axum::http::{header, StatusCode};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Json;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::convert::Infallible;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio_stream::StreamExt;
+
+const INDEX_HTML: &str = include_str!("webui/index.html");
+const APP_JS: &str = include_str!("webui/app.js");
+const APP_CSS: &str = include_str!("webui/app.css");
+const ICON_PNG: &[u8] = include_bytes!("webui/icon.png");
+
+/// Only the app's own script runs, whatever ends up in the page's HTML.
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; \
+                   connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'";
+
+const NEW_TITLE: &str = "New chat";
+
+macro_rules! tri {
+    ($e:expr) => {
+        match $e {
+            Ok(v) => v,
+            Err(r) => return r,
+        }
+    };
+}
+
+mod projects;
+mod skills;
+mod memory;
+mod mcp;
+mod backup;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ChatMeta {
+    pub id: String,
+    pub title: String,
+    pub model: String,
+    /// "agent" (tools) or "chat" (plain conversation).
+    pub mode: String,
+    pub cwd: String,
+    pub permission_mode: String,
+    pub created: i64,
+    pub updated: i64,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub archived: bool,
+    /// The project the chat belongs to, if any (see projects.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ChatFile {
+    #[serde(flatten)]
+    meta: ChatMeta,
+    #[serde(default)]
+    usage: Usage,
+    /// Decode speed of the last turn (tokens/s), shown as tok/s.
+    #[serde(default)]
+    tps: Option<f64>,
+    #[serde(default)]
+    messages: Vec<Message>,
+}
+
+pub struct ChatHandle {
+    agent: tokio::sync::Mutex<Agent>,
+    meta: Mutex<ChatMeta>,
+    cancel: Arc<AtomicBool>,
+    busy: AtomicBool,
+    /// Deleted while a turn was running: the turn must not save it back.
+    deleted: AtomicBool,
+    /// The running turn's events, so a page opened (or reloaded) mid-turn can
+    /// replay them and follow the rest, approval requests included.
+    live: Mutex<Option<LiveTurn>>,
+    /// Held while the chat's file is read and rewritten.
+    file: Mutex<()>,
+}
+
+#[derive(Default)]
+struct LiveTurn {
+    events: Vec<Value>,
+    subscribers: Vec<tokio::sync::mpsc::UnboundedSender<Value>>,
+}
+
+impl ChatHandle {
+    fn new(agent: Agent, meta: ChatMeta, cancel: Arc<AtomicBool>) -> Arc<Self> {
+        Arc::new(ChatHandle {
+            agent: tokio::sync::Mutex::new(agent),
+            meta: Mutex::new(meta),
+            cancel,
+            busy: AtomicBool::new(false),
+            deleted: AtomicBool::new(false),
+            live: Mutex::new(None),
+            file: Mutex::new(()),
+        })
+    }
+
+    /// Save the chat: everything from `agent`, or only the meta while a turn
+    /// has the agent locked. A deleted chat stays deleted.
+    fn persist(&self, agent: Option<&Agent>) -> anyhow::Result<()> {
+        let _file = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_deleted() {
+            return Ok(());
+        }
+        let meta = self.meta.lock().unwrap().clone();
+        match agent {
+            Some(a) => save_chat(&meta, a),
+            None => rewrite_meta(&meta),
+        }
+    }
+
+    /// Delete the chat's file for good, also if a turn is about to save it.
+    fn erase(&self, id: &str) {
+        self.deleted.store(true, Ordering::SeqCst);
+        self.cancel.store(true, Ordering::Relaxed);
+        let _file = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = std::fs::remove_file(chat_path(id));
+    }
+
+    fn is_deleted(&self) -> bool {
+        self.deleted.load(Ordering::SeqCst)
+    }
+
+    /// Record an event of the running turn and pass it to every open stream.
+    fn emit(&self, v: Value) {
+        if let Some(live) = self.live.lock().unwrap().as_mut() {
+            live.subscribers.retain(|s| s.send(v.clone()).is_ok());
+            live.events.push(v);
+        }
+    }
+
+    /// A stream of the running turn from its start, or None when idle.
+    fn subscribe(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<Value>> {
+        let mut guard = self.live.lock().unwrap();
+        let live = guard.as_mut()?;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        for e in &live.events {
+            let _ = tx.send(e.clone());
+        }
+        live.subscribers.push(tx);
+        Some(rx)
+    }
+}
+
+fn sse(rx: tokio::sync::mpsc::UnboundedReceiver<Value>) -> Response {
+    let stream = UnboundedReceiverStream::new(rx).map(|v| Ok::<_, Infallible>(SseEvent::default().data(v.to_string())));
+    Sse::new(stream).keep_alive(KeepAlive::default()).into_response()
+}
+
+/// Clears `busy` (and ends the live turn) when the turn's task ends - by
+/// returning, by failing, or by panicking - so a chat can never stay stuck
+/// "answering" with no way to send again.
+struct TurnGuard {
+    chat: Arc<ChatHandle>,
+    live: bool,
+}
+
+impl TurnGuard {
+    fn new(chat: Arc<ChatHandle>, live: bool) -> Self {
+        TurnGuard { chat, live }
+    }
+}
+
+impl Drop for TurnGuard {
+    fn drop(&mut self) {
+        if self.live {
+            *self.chat.live.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        self.chat.busy.store(false, Ordering::SeqCst);
+    }
+}
+
+fn asset(content_type: &'static str, body: &'static str) -> Response {
+    ([(header::CONTENT_TYPE, content_type), (header::CACHE_CONTROL, "no-cache")], body).into_response()
+}
+
+fn asset_png(content_type: &'static str, body: &'static [u8]) -> Response {
+    ([(header::CONTENT_TYPE, content_type), (header::CACHE_CONTROL, "no-cache")], body).into_response()
+}
+
+pub fn routes() -> axum::Router<Shared> {
+    axum::Router::new()
+        // no-cache: the browser revalidates, so a new lumen build shows its new UI at once.
+        .route("/", get(|| async { ([(header::CONTENT_SECURITY_POLICY, CSP), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], asset("text/html; charset=utf-8", INDEX_HTML)) }))
+        .route("/assets/app.js", get(|| async { asset("text/javascript; charset=utf-8", APP_JS) }))
+        .route("/assets/app.css", get(|| async { asset("text/css; charset=utf-8", APP_CSS) }))
+        .route("/assets/icon.png", get(|| async { asset_png("image/png", ICON_PNG) }))
+        .route("/api/info", get(info))
+        .route("/api/models", get(models))
+        .route("/api/workspace", get(workspace_info))
+        .route("/api/chats", get(list_chats).post(create_chat))
+        .route("/api/chats/:id", get(get_chat_view).patch(patch_chat).delete(delete_chat))
+        // Attached images make these bodies large (up to 10 × 5 MB, base64).
+        .route("/api/chats/:id/send", post(send).layer(axum::extract::DefaultBodyLimit::max(80 * 1024 * 1024)))
+        .route("/api/chats/:id/image", post(generate_image))
+        .route("/api/images/:file", get(get_image))
+        .route("/api/chats/:id/stop", post(stop))
+        .route("/api/chats/:id/live", get(live))
+        .route("/api/chats/:id/export", get(export))
+        .route("/api/approvals/:id", post(approve))
+        .route("/api/connections", get(list_connections))
+        .route("/api/connections/:name", axum::routing::put(put_connection).delete(delete_connection))
+        .route("/api/connections/:name/test", get(test_connection))
+        .route("/api/connections/:name/enabled", post(set_connection_enabled))
+        .route("/api/connections-verify", post(verify_connection))
+        .route("/api/settings", get(get_settings).put(put_settings))
+        .route("/api/ui-settings", get(get_ui_settings).put(put_ui_settings))
+        .route("/api/chats-export", get(export_all))
+        .route("/api/chats-import", post(import_chats).layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)))
+        .route("/api/chats-bulk", post(bulk_chats))
+        .merge(projects::routes())
+        .merge(skills::routes())
+        .merge(memory::routes())
+        .merge(mcp::routes())
+        .merge(backup::routes())
+}
+
+// ---------------------------------------------------------------- UI settings
+
+/// Preferences from the Settings dialog (theme, interface switches, system
+/// prompt, generation parameters...). The browser owns the shape; the server
+/// reads `system`, `params` and `title_generation`.
+use config::{read_ui_settings, ui_settings_path};
+
+struct TurnSettings {
+    system: String,
+    params: crate::types::Params,
+    title_generation: bool,
+}
+
+fn turn_settings() -> TurnSettings {
+    let s = read_ui_settings();
+    TurnSettings {
+        system: s["system"].as_str().unwrap_or("").to_string(),
+        params: serde_json::from_value(s["params"].clone()).unwrap_or_default(),
+        title_generation: s["title_generation"].as_bool().unwrap_or(true),
+    }
+}
+
+async fn get_ui_settings() -> Response {
+    Json(read_ui_settings()).into_response()
+}
+
+async fn put_ui_settings(Json(v): Json<Value>) -> Response {
+    if !v.is_object() {
+        return err(StatusCode::BAD_REQUEST, "settings must be a JSON object");
+    }
+    if let Some(p) = v.get("params").filter(|p| !p.is_null()) {
+        if let Err(e) = serde_json::from_value::<crate::types::Params>(p.clone()) {
+            return err(StatusCode::BAD_REQUEST, format!("advanced parameters: {e}"));
+        }
+    }
+    let data = v.to_string();
+    if data.len() > 512 * 1024 {
+        return err(StatusCode::PAYLOAD_TOO_LARGE, "settings are too large");
+    }
+    let path = ui_settings_path();
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let write = || -> anyhow::Result<()> {
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, &data)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    };
+    if let Err(e) = write() {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    Json(v).into_response()
+}
+
+// ---------------------------------------------------------------- storage
+
+fn chats_dir() -> PathBuf {
+    config::home_dir().join("webui").join("chats")
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn chat_path(id: &str) -> PathBuf {
+    chats_dir().join(format!("{id}.json"))
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+fn save_chat(meta: &ChatMeta, agent: &Agent) -> anyhow::Result<()> {
+    std::fs::create_dir_all(chats_dir())?;
+    write_chat(&ChatFile { meta: meta.clone(), usage: agent.usage, tps: agent.last_tps, messages: agent.messages.clone() })
+}
+
+fn write_chat(file: &ChatFile) -> anyhow::Result<()> {
+    let path = chat_path(&file.meta.id);
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec(file)?)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+/// Replace the meta in a chat's file and keep its messages.
+fn rewrite_meta(meta: &ChatMeta) -> anyhow::Result<()> {
+    let mut file: ChatFile = serde_json::from_slice(&std::fs::read(chat_path(&meta.id))?)?;
+    file.meta = meta.clone();
+    write_chat(&file)
+}
+
+fn noop_sink() -> Sink {
+    Arc::new(|_| {})
+}
+
+fn make_ctx(st: &AppState, meta: &ChatMeta, cancel: Arc<AtomicBool>) -> Arc<ToolCtx> {
+    let cfg = st.config();
+    let perms = Permissions::new(&cfg.permissions, Approver::Web(st.pending.clone()));
+    if let Some(m) = permissions::parse_mode(&meta.permission_mode) {
+        perms.set_mode(m);
+    }
+    Arc::new(ToolCtx {
+        cwd: PathBuf::from(&meta.cwd),
+        config: cfg,
+        router: st.router.clone(),
+        perms: Arc::new(perms),
+        cancel,
+        read_files: Mutex::new(Default::default()),
+        todos: Mutex::new(Vec::new()),
+    })
+}
+
+/// Give a chat that is already loaded the settings and permission rules saved
+/// since; its mode, "always" grants, files read and tasks stay.
+fn refresh_config(st: &AppState, agent: &mut Agent) {
+    let config = st.config();
+    let old = agent.ctx.clone();
+    if Arc::ptr_eq(&old.config, &config) {
+        return;
+    }
+    let read_files = std::mem::take(&mut *old.read_files.lock().unwrap());
+    let todos = std::mem::take(&mut *old.todos.lock().unwrap());
+    agent.ctx = Arc::new(ToolCtx {
+        cwd: old.cwd.clone(),
+        perms: Arc::new(old.perms.with_rules(&config.permissions, Approver::Web(st.pending.clone()))),
+        config,
+        router: old.router.clone(),
+        cancel: old.cancel.clone(),
+        read_files: Mutex::new(read_files),
+        todos: Mutex::new(todos),
+    });
+}
+
+fn build_agent(st: &AppState, meta: &ChatMeta, cancel: Arc<AtomicBool>, messages: Vec<Message>, usage: Usage) -> Agent {
+    let ctx = make_ctx(st, meta, cancel);
+    let mut a = Agent::new(ctx, meta.model.clone(), false, noop_sink());
+    a.messages = messages;
+    a.usage = usage;
+    a.set_chat_mode(meta.mode == "chat");
+    a
+}
+
+async fn get_chat(st: &Shared, id: &str) -> Result<Arc<ChatHandle>, Response> {
+    if !valid_id(id) {
+        return Err(err(StatusCode::BAD_REQUEST, "bad chat id"));
+    }
+    let mut chats = st.chats.lock().await;
+    if let Some(h) = chats.get(id) {
+        return Ok(h.clone());
+    }
+    let data = std::fs::read(chat_path(id)).map_err(|_| err(StatusCode::NOT_FOUND, "chat not found"))?;
+    let f: ChatFile = serde_json::from_slice(&data).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("corrupt chat: {e}")))?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut agent = build_agent(st, &f.meta, cancel.clone(), f.messages, f.usage);
+    agent.last_tps = f.tps;
+    let h = ChatHandle::new(agent, f.meta, cancel);
+    chats.insert(id.to_string(), h.clone());
+    Ok(h)
+}
+
+/// `~` and `~/x` in a folder the user typed.
+fn expand_home(p: &str) -> PathBuf {
+    match p.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+            dirs::home_dir().unwrap_or_default().join(rest.trim_start_matches(['/', '\\']))
+        }
+        _ => PathBuf::from(p),
+    }
+}
+
+/// Canonical directory path, without Windows' \\?\ prefix.
+fn check_dir(p: &str) -> Result<String, Response> {
+    let path = std::fs::canonicalize(expand_home(p.trim())).map_err(|_| err(StatusCode::BAD_REQUEST, format!("folder not found: {p}")))?;
+    if !path.is_dir() {
+        return Err(err(StatusCode::BAD_REQUEST, format!("not a folder: {p}")));
+    }
+    Ok(config::plain_path(&path).display().to_string())
+}
+
+// ---------------------------------------------------------------- transcript
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Part {
+    Text { text: String },
+    Tool { id: String, name: String, summary: String, input: Value, result: Option<String>, is_error: bool },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "role", rename_all = "snake_case")]
+enum Item {
+    /// `index` is the message index, used to edit/regenerate from here.
+    User {
+        text: String,
+        index: usize,
+        /// Attached images as data: URLs.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        images: Vec<String>,
+        /// Skill the user ran with /name in this message.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        skill: Option<String>,
+    },
+    Assistant { parts: Vec<Part> },
+    Notice { text: String },
+}
+
+fn transcript(messages: &[Message]) -> Vec<Item> {
+    let mut items: Vec<Item> = Vec::new();
+    for (i, m) in messages.iter().enumerate() {
+        match m.role {
+            Role::User => {
+                for b in &m.content {
+                    if let Block::ToolResult { tool_use_id, content, is_error } = b {
+                        if let Some(Item::Assistant { parts }) = items.last_mut() {
+                            // Some servers reuse ids ("call_0"): fill the first call still open.
+                            let open = parts.iter_mut().find_map(|p| match p {
+                                Part::Tool { id, result, is_error, .. } if id == tool_use_id && result.is_none() => Some((result, is_error)),
+                                _ => None,
+                            });
+                            if let Some((result, e)) = open {
+                                *result = Some(content.clone());
+                                *e = *is_error;
+                            }
+                        }
+                    }
+                }
+                // A skill run with /name travels as its own text block; show only its name.
+                let mut skill = None;
+                let text = m
+                    .content
+                    .iter()
+                    .filter_map(|b| match b {
+                        Block::Text { text } => match crate::skills::marker_name(text) {
+                            Some(n) => {
+                                skill = Some(n.to_string());
+                                None
+                            }
+                            None => Some(text.as_str()),
+                        },
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let images: Vec<String> = m.images().into_iter().map(|(mt, d)| format!("data:{mt};base64,{d}")).collect();
+                if (text.trim().is_empty() && images.is_empty()) || text == "Continue the task where you left off." {
+                    continue;
+                }
+                if text.starts_with(COMPACT_MARKER) {
+                    items.push(Item::Notice { text: "Earlier messages were summarised to save context.".into() });
+                } else {
+                    items.push(Item::User { text, index: i, images, skill });
+                }
+            }
+            Role::Assistant => {
+                if matches!(items.last(), Some(Item::Notice { .. })) && i == 1 {
+                    continue; // the "Understood" acknowledgement after compaction
+                }
+                let parts: Vec<Part> = m
+                    .content
+                    .iter()
+                    .filter_map(|b| match b {
+                        Block::Text { text } if !text.is_empty() => Some(Part::Text { text: text.clone() }),
+                        Block::ToolUse { id, name, input } => Some(Part::Tool {
+                            id: id.clone(),
+                            name: name.clone(),
+                            summary: tools::summarize(name, input),
+                            input: input.clone(),
+                            result: None,
+                            is_error: false,
+                        }),
+                        _ => None,
+                    })
+                    .collect();
+                match items.last_mut() {
+                    Some(Item::Assistant { parts: p }) => p.extend(parts),
+                    _ => items.push(Item::Assistant { parts }),
+                }
+            }
+        }
+    }
+    items
+}
+
+// ---------------------------------------------------------------- handlers
+
+async fn info(State(st): State<Shared>) -> Response {
+    let cfg = st.config();
+    Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "default_model": cfg.model,
+        "fast_model": cfg.fast_model(),
+        "cwd": st.cwd.display().to_string(),
+        "auth_required": cfg.serve.api_key.is_some(),
+        "permission_mode": permissions::mode_name(&cfg.permissions.mode),
+        "platform": std::env::consts::OS,
+    }))
+    .into_response()
+}
+
+async fn models(State(st): State<Shared>) -> Response {
+    let router = st.router();
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (alias, target) in &router.aliases {
+        if router.canonical(alias).is_ok() {
+            out.push(json!({"id": alias, "provider": target.split('/').next().unwrap_or(""), "label": format!("{alias} → {target}"), "kind": "alias"}));
+        }
+    }
+    let lookups = router.providers.iter().filter(|(_, p)| p.cfg.enabled).map(|(name, p)| {
+        let p = p.clone();
+        let name = name.clone();
+        async move {
+            let live = if p.cfg.resolve_key().is_some() || p.cfg.base_url.contains("127.0.0.1") || p.cfg.base_url.contains("localhost") {
+                tokio::time::timeout(Duration::from_secs(4), p.list_models()).await.ok().and_then(|r| r.ok()).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            (name, p.cfg.models.clone(), live)
+        }
+    });
+    for (name, configured, live) in futures_util::future::join_all(lookups).await {
+        for m in configured.into_iter().chain(live) {
+            let id = format!("{name}/{m}");
+            if seen.insert(id.clone()) {
+                out.push(json!({"id": id, "provider": name, "label": id, "kind": "model"}));
+            }
+        }
+    }
+    Json(out).into_response()
+}
+
+#[derive(Deserialize)]
+struct WorkspaceQuery {
+    /// Folder to describe; empty means the server's working folder.
+    #[serde(default)]
+    path: String,
+}
+
+/// The sidebar's Active Workspace card: folder name, a short display path and
+/// the checked-out Git branch when the folder lives in a repository.
+async fn workspace_info(State(st): State<Shared>, Query(q): Query<WorkspaceQuery>) -> Response {
+    let home = dirs::home_dir().unwrap_or_default();
+    let raw = q.path.trim();
+    let cwd = if raw.is_empty() {
+        st.cwd.clone()
+    } else {
+        let p = expand_home(raw);
+        if p.is_absolute() {
+            p
+        } else {
+            st.cwd.join(p)
+        }
+    };
+    let name = cwd
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| cwd.display().to_string());
+    let display = match cwd.strip_prefix(&home) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Ok(rest) => format!("~/{}", rest.to_string_lossy().replace('\\', "/")),
+        Err(_) => cwd.to_string_lossy().replace('\\', "/"),
+    };
+    let exists = cwd.is_dir();
+    let branch = if exists { git_branch(&cwd) } else { None };
+    Json(json!({
+        "path": cwd.display().to_string(),
+        "name": name,
+        "display": display,
+        "exists": exists,
+        "git_branch": branch,
+    }))
+    .into_response()
+}
+
+/// The branch checked out at `dir` (or the short commit when HEAD is detached),
+/// found by walking up to the nearest `.git` directory or gitfile (worktrees).
+fn git_branch(dir: &std::path::Path) -> Option<String> {
+    for anc in dir.ancestors() {
+        let dot = anc.join(".git");
+        let git_dir = if dot.is_dir() {
+            dot
+        } else if dot.is_file() {
+            let text = std::fs::read_to_string(&dot).ok()?;
+            let target = text.lines().find_map(|l| l.trim().strip_prefix("gitdir:"))?.trim().to_string();
+            let p = PathBuf::from(target);
+            if p.is_absolute() {
+                p
+            } else {
+                anc.join(p)
+            }
+        } else {
+            continue;
+        };
+        let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+        let head = head.trim();
+        if let Some(r) = head.strip_prefix("ref:") {
+            let r = r.trim();
+            return Some(r.strip_prefix("refs/heads/").unwrap_or(r).to_string());
+        }
+        return (head.len() >= 7).then(|| head.chars().take(7).collect());
+    }
+    None
+}
+
+#[derive(Deserialize)]
+struct ListQuery {
+    #[serde(default)]
+    q: String,
+    /// true: only archived chats; false (default): only active ones.
+    #[serde(default)]
+    archived: bool,
+    /// Only the chats of this project.
+    #[serde(default)]
+    project: Option<String>,
+}
+
+/// Every saved chat file, parsed with `T` (ChatMeta skips the messages).
+fn each_chat_file(mut f: impl FnMut(&std::path::Path, &[u8])) {
+    if let Ok(rd) = std::fs::read_dir(chats_dir()) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(data) = std::fs::read(&p) {
+                f(&p, &data);
+            }
+        }
+    }
+}
+
+/// Is `needle` (lower case) in the chat's title or in what was said? The raw
+/// file would also match field names, image data and escaped characters.
+fn mentions(f: &ChatFile, needle: &str) -> bool {
+    f.meta.title.to_lowercase().contains(needle)
+        || f.messages.iter().flat_map(|m| &m.content).any(|b| match b {
+            Block::Text { text } => crate::skills::marker_name(text).is_none() && text.to_lowercase().contains(needle),
+            _ => false,
+        })
+}
+
+async fn list_chats(Query(q): Query<ListQuery>) -> Response {
+    let needle = q.q.trim().to_lowercase();
+    let mut metas: Vec<ChatMeta> = Vec::new();
+    each_chat_file(|_, data| {
+        if !needle.is_empty() && !serde_json::from_slice::<ChatFile>(data).is_ok_and(|f| mentions(&f, &needle)) {
+            return;
+        }
+        if let Ok(m) = serde_json::from_slice::<ChatMeta>(data) {
+            if m.archived == q.archived && (q.project.is_none() || m.project == q.project) {
+                metas.push(m);
+            }
+        }
+    });
+    metas.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.updated.cmp(&a.updated)));
+    Json(metas).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct CreateBody {
+    model: Option<String>,
+    mode: Option<String>,
+    cwd: Option<String>,
+    permission_mode: Option<String>,
+    project: Option<String>,
+}
+
+async fn create_chat(State(st): State<Shared>, Json(b): Json<CreateBody>) -> Response {
+    let cfg = st.config();
+    // A chat started in a project takes the project's defaults for anything not given.
+    let project = match b.project.filter(|p| !p.is_empty()) {
+        Some(id) => Some(tri!(projects::load(&id).ok_or_else(|| err(StatusCode::BAD_REQUEST, "project not found")))),
+        None => None,
+    };
+    let pdef = |f: fn(&projects::Project) -> &String| project.as_ref().map(f).filter(|s| !s.is_empty()).cloned();
+    let model = b.model.filter(|m| !m.is_empty()).or_else(|| pdef(|p| &p.model)).unwrap_or_else(|| cfg.model.clone());
+    if let Err(e) = st.router().canonical(&model) {
+        return err(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    let cwd = match b.cwd.filter(|c| !c.trim().is_empty()).or_else(|| pdef(|p| &p.cwd)) {
+        Some(c) => tri!(check_dir(&c)),
+        None => st.cwd.display().to_string(),
+    };
+    let mode = match b.mode.or_else(|| pdef(|p| &p.mode)).as_deref() {
+        Some("chat") => "chat",
+        _ => "agent",
+    };
+    let pm = b
+        .permission_mode
+        .filter(|p| permissions::parse_mode(p).is_some())
+        .unwrap_or_else(|| permissions::mode_name(&cfg.permissions.mode).to_string());
+    let now = now_ms();
+    let meta = ChatMeta {
+        id: crate::providers::new_id("c"),
+        title: NEW_TITLE.into(),
+        model,
+        mode: mode.into(),
+        cwd,
+        permission_mode: pm,
+        created: now,
+        updated: now,
+        pinned: false,
+        archived: false,
+        project: project.map(|p| p.id),
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let agent = build_agent(&st, &meta, cancel.clone(), Vec::new(), Usage::default());
+    if let Err(e) = save_chat(&meta, &agent) {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    let h = ChatHandle::new(agent, meta.clone(), cancel);
+    st.chats.lock().await.insert(meta.id.clone(), h);
+    Json(meta).into_response()
+}
+
+async fn get_chat_view(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -> Response {
+    let h = tri!(get_chat(&st, &id).await);
+    let busy = h.busy.load(Ordering::SeqCst);
+    // Busy without a live turn: an image is being generated.
+    let live = h.live.lock().unwrap().is_some();
+    let meta = h.meta.lock().unwrap().clone();
+    // While a turn runs the agent is locked; show the last saved copy.
+    let (items, usage, tps, todos) = match h.agent.try_lock() {
+        Ok(a) => (transcript(&a.messages), a.usage, a.last_tps, a.ctx.todos.lock().unwrap().clone()),
+        Err(_) => match std::fs::read(chat_path(&id)).ok().and_then(|d| serde_json::from_slice::<ChatFile>(&d).ok()) {
+            Some(f) => (transcript(&f.messages), f.usage, f.tps, Vec::new()),
+            None => (Vec::new(), Usage::default(), None, Vec::new()),
+        },
+    };
+    Json(json!({"meta": meta, "items": items, "usage": usage, "tps": tps, "busy": busy, "live": live, "todos": todos})).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct PatchBody {
+    title: Option<String>,
+    pinned: Option<bool>,
+    archived: Option<bool>,
+    model: Option<String>,
+    mode: Option<String>,
+    cwd: Option<String>,
+    permission_mode: Option<String>,
+    /// Move the chat into a project; "" takes it out.
+    project: Option<String>,
+}
+
+async fn patch_chat(State(st): State<Shared>, UrlPath(id): UrlPath<String>, Json(b): Json<PatchBody>) -> Response {
+    let h = tri!(get_chat(&st, &id).await);
+    let needs_agent = b.model.is_some() || b.mode.is_some() || b.cwd.is_some() || b.permission_mode.is_some();
+    if needs_agent && h.busy.load(Ordering::Relaxed) {
+        return err(StatusCode::CONFLICT, "wait for the current reply to finish");
+    }
+    if let Some(m) = &b.model {
+        if let Err(e) = st.router().canonical(m) {
+            return err(StatusCode::BAD_REQUEST, e.to_string());
+        }
+    }
+    let cwd = match &b.cwd {
+        Some(c) => Some(tri!(check_dir(c))),
+        None => None,
+    };
+    if let Some(p) = &b.permission_mode {
+        if permissions::parse_mode(p).is_none() {
+            return err(StatusCode::BAD_REQUEST, "permission_mode must be ask, accept-edits or bypass");
+        }
+    }
+    if let Some(p) = b.project.as_deref().filter(|p| !p.is_empty()) {
+        if projects::load(p).is_none() {
+            return err(StatusCode::BAD_REQUEST, "project not found");
+        }
+    }
+    // A running turn keeps the agent; title, pin, archive and project don't need it.
+    let mut agent = h.agent.try_lock().ok();
+    if needs_agent && agent.is_none() {
+        return err(StatusCode::CONFLICT, "wait for the current reply to finish");
+    }
+    let meta = {
+        let mut meta = h.meta.lock().unwrap();
+        if let Some(t) = b.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            meta.title = clip_chars(t, 120);
+        }
+        if let Some(p) = b.pinned {
+            meta.pinned = p;
+        }
+        if let Some(a) = b.archived {
+            meta.archived = a;
+        }
+        if let Some(p) = b.project {
+            meta.project = Some(p).filter(|p| !p.is_empty());
+        }
+        if let Some(agent) = agent.as_deref_mut() {
+            if let Some(m) = b.model {
+                meta.model = m.clone();
+                agent.set_model(m);
+            }
+            if let Some(mode) = b.mode {
+                meta.mode = if mode == "chat" { "chat".into() } else { "agent".into() };
+                agent.set_chat_mode(meta.mode == "chat");
+            }
+            if let Some(p) = b.permission_mode {
+                if let Some(m) = permissions::parse_mode(&p) {
+                    agent.ctx.perms.set_mode(m);
+                }
+                meta.permission_mode = p;
+            }
+            if let Some(c) = cwd {
+                // A new context: "always" grants were given for the old folder.
+                meta.cwd = c;
+                let (messages, usage, tps) = (std::mem::take(&mut agent.messages), agent.usage, agent.last_tps);
+                *agent = build_agent(&st, &meta, h.cancel.clone(), messages, usage);
+                agent.last_tps = tps;
+            }
+        }
+        meta.updated = now_ms();
+        meta.clone()
+    };
+    if let Err(e) = h.persist(agent.as_deref()) {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    Json(meta).into_response()
+}
+
+async fn delete_chat(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -> Response {
+    if !valid_id(&id) {
+        return err(StatusCode::BAD_REQUEST, "bad chat id");
+    }
+    let mut images = Vec::new();
+    // The lock is held until the file is gone, so nothing loads the chat again meanwhile.
+    let mut chats = st.chats.lock().await;
+    images.extend(std::fs::read(chat_path(&id)).map(|d| crate::images::referenced(&String::from_utf8_lossy(&d))).unwrap_or_default());
+    match chats.remove(&id) {
+        Some(h) => {
+            // The in-memory turn may be ahead of the file; take its image refs too.
+            if let Ok(a) = h.agent.try_lock() {
+                images.extend(crate::images::referenced(&serde_json::to_string(&a.messages).unwrap_or_default()));
+            }
+            h.erase(&id);
+        }
+        None => {
+            let _ = std::fs::remove_file(chat_path(&id));
+        }
+    }
+    drop(chats);
+    delete_unused_images(images);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// Delete generated images no remaining chat refers to (imported copies share files).
+fn delete_unused_images(names: Vec<String>) {
+    if names.is_empty() {
+        return;
+    }
+    let mut still_used = std::collections::HashSet::new();
+    each_chat_file(|_, data| still_used.extend(crate::images::referenced(&String::from_utf8_lossy(data))));
+    for n in names {
+        if !still_used.contains(&n) {
+            let _ = std::fs::remove_file(crate::images::images_dir().join(&n));
+        }
+    }
+}
+
+// ---------------------------------------------------------------- image generation
+
+#[derive(Deserialize)]
+struct ImageBody {
+    prompt: String,
+    #[serde(default)]
+    size: Option<String>,
+    /// Message index to regenerate from (the UI sends this when it edits).
+    #[serde(default)]
+    rewind_to: Option<usize>,
+}
+
+/// Generate an image from a prompt and add it to the chat as a user request
+/// plus an assistant reply that shows the image.
+async fn generate_image(State(st): State<Shared>, UrlPath(id): UrlPath<String>, Json(b): Json<ImageBody>) -> Response {
+    let prompt = b.prompt.trim().to_string();
+    if prompt.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "describe the image to generate");
+    }
+    let settings = crate::images::GenSettings::load();
+    if let Err(e) = settings.ready() {
+        return err(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    let h = tri!(get_chat(&st, &id).await);
+    if h.busy.swap(true, Ordering::SeqCst) {
+        return err(StatusCode::CONFLICT, "this chat is already answering");
+    }
+    // Clears `busy` on every exit path, including a dropped request.
+    let _turn = TurnGuard::new(h.clone(), false);
+    tri!(check_rewind(&h, b.rewind_to).await);
+    let result = crate::images::generate(&st.router(), &settings, &prompt, b.size.as_deref()).await;
+    let resp = async {
+        let g = result.map_err(|e| err(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+        let name = crate::images::save(&g).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("could not save the image: {e}")))?;
+        let mut agent = h.agent.lock().await;
+        agent.repair_after_interrupt();
+        // Regenerating replaces the old image instead of appending a duplicate.
+        if let Some(idx) = b.rewind_to {
+            rewind(&mut agent, idx);
+        }
+        let request = Block::Text { text: format!("Generate an image: {prompt}") };
+        match agent.messages.last_mut() {
+            Some(m) if m.role == Role::User => m.content.push(request),
+            _ => agent.messages.push(Message { role: Role::User, content: vec![request] }),
+        }
+        let alt: String = prompt.chars().map(|c| if matches!(c, '[' | ']' | '\n' | '\r') { ' ' } else { c }).take(200).collect();
+        let mut reply = format!("![{alt}](/api/images/{name})");
+        if let Some(r) = g.revised_prompt.filter(|r| r.trim() != prompt) {
+            reply.push_str(&format!("\n\n*Prompt used: {}*", r.trim()));
+        }
+        agent.messages.push(Message::assistant_text(reply));
+        let meta = {
+            let mut meta = h.meta.lock().unwrap();
+            if meta.title == NEW_TITLE {
+                meta.title = clip_chars(prompt.lines().next().unwrap_or("Image"), 60);
+            }
+            meta.updated = now_ms();
+            meta.clone()
+        };
+        h.persist(Some(&agent)).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        Ok::<_, Response>(Json(json!({"ok": true, "file": name, "url": format!("/api/images/{name}"), "meta": meta})).into_response())
+    }
+    .await;
+    resp.unwrap_or_else(|r| r)
+}
+
+async fn get_image(UrlPath(name): UrlPath<String>) -> Response {
+    if !crate::images::valid_file_name(&name) {
+        return err(StatusCode::NOT_FOUND, "no such image");
+    }
+    let Ok(bytes) = std::fs::read(crate::images::images_dir().join(&name)) else {
+        return err(StatusCode::NOT_FOUND, "no such image");
+    };
+    let ct = crate::images::sniff(&bytes).unwrap_or("application/octet-stream");
+    (
+        [
+            (header::CONTENT_TYPE, ct),
+            (header::CACHE_CONTROL, "private, max-age=31536000, immutable"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+async fn stop(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -> Response {
+    let h = tri!(get_chat(&st, &id).await);
+    h.cancel.store(true, Ordering::Relaxed);
+    Json(json!({"ok": true})).into_response()
+}
+
+#[derive(Deserialize)]
+struct ApproveBody {
+    /// "y", "a" (always, in this chat) or "n"; anything else is a no.
+    answer: String,
+    /// With "n": what the model should do instead.
+    #[serde(default)]
+    feedback: Option<String>,
+}
+
+async fn approve(State(st): State<Shared>, UrlPath(id): UrlPath<String>, Json(b): Json<ApproveBody>) -> Response {
+    match st.pending.lock().unwrap().remove(&id) {
+        Some(tx) => {
+            let _ = tx.send(Answer::parse(&b.answer, b.feedback.as_deref()));
+            Json(json!({"ok": true})).into_response()
+        }
+        None => err(StatusCode::NOT_FOUND, "this request is no longer pending"),
+    }
+}
+
+#[derive(Deserialize)]
+struct ImageIn {
+    media_type: String,
+    /// Base64, without the data: prefix.
+    data: String,
+}
+
+#[derive(Deserialize)]
+struct SendBody {
+    #[serde(default)]
+    text: String,
+    /// Message index of a user message to edit/regenerate from.
+    #[serde(default)]
+    rewind_to: Option<usize>,
+    #[serde(default)]
+    images: Vec<ImageIn>,
+}
+
+const MAX_IMAGES_PER_MESSAGE: usize = 10;
+
+/// A rewind drops everything after the message, so it must really be one the
+/// user wrote: the page may show an older state of the chat.
+async fn check_rewind(h: &ChatHandle, idx: Option<usize>) -> Result<(), Response> {
+    let Some(idx) = idx else { return Ok(()) };
+    let agent = h.agent.lock().await;
+    let ok = agent.messages.get(idx).is_some_and(|m| m.role == Role::User && m.content.iter().any(|b| !matches!(b, Block::ToolResult { .. })));
+    if ok {
+        Ok(())
+    } else {
+        Err(err(StatusCode::CONFLICT, "the chat has changed since; reload it and try again"))
+    }
+}
+
+fn rewind(agent: &mut Agent, idx: usize) {
+    if idx >= agent.messages.len() {
+        return;
+    }
+    agent.messages.truncate(idx + 1);
+    if let Some(last) = agent.messages.last_mut() {
+        // Keep only results of earlier tool calls; the edited text and images are resent.
+        last.content.retain(|b| matches!(b, Block::ToolResult { .. }));
+        if last.content.is_empty() {
+            agent.messages.pop();
+        }
+    }
+    agent.repair_after_interrupt();
+}
+
+fn clip_chars(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+async fn generate_title(router: Arc<Router>, model: &str, user: &str, answer: &str, cancel: &AtomicBool) -> Option<String> {
+    let msgs = vec![Message::user_text(format!(
+        "Write a short title (3-6 words, no quotes, no final punctuation) for a conversation that starts like this.\n\nUser: {}\n\nAssistant: {}",
+        clip_chars(user, 1200),
+        clip_chars(answer, 1200)
+    ))];
+    let req = Request { system: "You write concise chat titles. Reply with the title only.", messages: &msgs, tools: &[], max_tokens: 2000, params: None };
+    let c = tokio::time::timeout(Duration::from_secs(20), router.complete(model, &req, &mut |_| {}, cancel))
+        .await
+        .ok()?
+        .ok()?;
+    let text = Message { role: Role::Assistant, content: c.blocks }.text();
+    let t = text.lines().find(|l| !l.trim().is_empty())?.trim().trim_matches(|c| c == '"' || c == '*' || c == '#').trim().to_string();
+    if t.is_empty() {
+        None
+    } else {
+        Some(clip_chars(&t, 80))
+    }
+}
+
+async fn send(State(st): State<Shared>, UrlPath(id): UrlPath<String>, Json(b): Json<SendBody>) -> Response {
+    if b.text.trim().is_empty() && b.images.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "empty message");
+    }
+    if b.images.len() > MAX_IMAGES_PER_MESSAGE {
+        return err(StatusCode::BAD_REQUEST, format!("attach at most {MAX_IMAGES_PER_MESSAGE} images per message"));
+    }
+    let mut images = Vec::new();
+    for im in &b.images {
+        if let Err(e) = crate::images::check_image(&im.media_type, &im.data) {
+            return err(StatusCode::BAD_REQUEST, e.to_string());
+        }
+        images.push(Block::Image { media_type: im.media_type.clone(), data: im.data.clone() });
+    }
+    let h = tri!(get_chat(&st, &id).await);
+    if h.busy.swap(true, Ordering::SeqCst) {
+        return err(StatusCode::CONFLICT, "this chat is already answering");
+    }
+    // Ends the live turn and clears `busy` on every exit path, a panic included.
+    let turn = TurnGuard::new(h.clone(), true);
+    // From here on a Stop belongs to this turn.
+    h.cancel.store(false, Ordering::SeqCst);
+    if h.is_deleted() {
+        return err(StatusCode::NOT_FOUND, "chat not found");
+    }
+    tri!(check_rewind(&h, b.rewind_to).await);
+    // The turn's events go to this request's stream and to any page that opens the chat meanwhile.
+    let cwd = PathBuf::from(&h.meta.lock().unwrap().cwd);
+    let skill = crate::skills::invoked(&cwd, &b.text);
+    *h.live.lock().unwrap() = Some(LiveTurn::default());
+    h.emit(json!({"type": "user", "text": b.text, "rewind_to": b.rewind_to, "skill": skill,
+        "images": b.images.iter().map(|i| format!("data:{};base64,{}", i.media_type, i.data)).collect::<Vec<_>>()}));
+    let rx = h.subscribe().expect("live turn");
+    let sink: Sink = {
+        let h = h.clone();
+        Arc::new(move |ev: AgentEvent| h.emit(serde_json::to_value(&ev).unwrap_or(Value::Null)))
+    };
+    let st2 = st.clone();
+    tokio::spawn(async move {
+        let _turn = turn;
+        let mut agent = h.agent.lock().await;
+        refresh_config(&st2, &mut agent);
+        agent.sink = sink;
+        let settings = turn_settings();
+        agent.params = settings.params;
+        // The user's system prompt, then the project's instructions and knowledge.
+        let mut system = settings.system.clone();
+        let project = h.meta.lock().unwrap().project.clone();
+        if let Some(ctx) = project.as_deref().and_then(projects::context) {
+            if !system.trim().is_empty() {
+                system.push_str("\n\n");
+            }
+            system.push_str(&ctx);
+        }
+        agent.set_user_system(&system);
+        if let Some(idx) = b.rewind_to {
+            rewind(&mut agent, idx);
+        }
+        let result = agent.run_turn_with(b.text.clone(), images).await;
+        let answer = match &result {
+            Ok(t) => t.clone(),
+            Err(e) => {
+                agent.repair_after_interrupt();
+                let msg = format!("{e:#}");
+                let msg = if msg == "interrupted" { "Stopped.".to_string() } else { msg };
+                h.emit(json!({"type": "error", "message": msg}));
+                String::new()
+            }
+        };
+        // The meta is changed in place: the chat can be renamed, pinned or moved
+        // while the turn runs.
+        let first = b.text.lines().find(|l| !l.trim().is_empty()).unwrap_or("Image").trim();
+        let stand_in = clip_chars(first, 60);
+        let untitled = {
+            let mut meta = h.meta.lock().unwrap();
+            let untitled = meta.title == NEW_TITLE;
+            if untitled {
+                meta.title = stand_in.clone();
+            }
+            meta.updated = now_ms();
+            meta.model = agent.model.clone();
+            untitled
+        };
+        // Before the title, which can take a while: the reply is safe from here on.
+        let mut saved = h.persist(Some(&agent));
+        if untitled && result.is_ok() && settings.title_generation {
+            let cfg = st2.config();
+            if let Some(t) = generate_title(st2.router(), cfg.fast_model(), &b.text, &answer, &h.cancel).await {
+                let renamed = {
+                    let mut meta = h.meta.lock().unwrap();
+                    let ours = meta.title == stand_in;
+                    if ours {
+                        meta.title = t;
+                    }
+                    ours
+                };
+                if renamed {
+                    saved = h.persist(Some(&agent));
+                }
+            }
+        }
+        if let Err(e) = saved {
+            h.emit(json!({"type": "error", "message": format!("could not save chat: {e}")}));
+        }
+        let title = h.meta.lock().unwrap().title.clone();
+        let todos = agent.ctx.todos.lock().unwrap().clone();
+        let usage = agent.usage;
+        let tps = agent.last_tps;
+        agent.sink = noop_sink();
+        drop(agent);
+        h.emit(json!({"type": "done", "usage": usage, "tps": tps, "title": title, "todos": todos}));
+    });
+    sse(rx)
+}
+
+/// Follow the running turn (from its start), e.g. after the page was reloaded.
+/// When the chat is idle the stream says so and ends.
+async fn live(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -> Response {
+    let h = tri!(get_chat(&st, &id).await);
+    match h.subscribe() {
+        Some(rx) => sse(rx),
+        None => {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let _ = tx.send(json!({"type": "idle"}));
+            sse(rx)
+        }
+    }
+}
+
+/// A code fence longer than any run of backticks in `text`.
+fn fence_for(text: &str) -> String {
+    let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    "`".repeat(longest.max(2) + 1)
+}
+
+async fn export(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -> Response {
+    let h = tri!(get_chat(&st, &id).await);
+    let meta = h.meta.lock().unwrap().clone();
+    let messages = match h.agent.try_lock() {
+        Ok(a) => a.messages.clone(),
+        Err(_) => return err(StatusCode::CONFLICT, "wait for the current reply to finish"),
+    };
+    let mut md = format!("# {}\n\n_Model: {} · Folder: {}_\n\n", meta.title, meta.model, meta.cwd);
+    for item in transcript(&messages) {
+        match item {
+            Item::User { text, images, .. } => {
+                md.push_str(&format!("## User\n\n{text}\n\n"));
+                if !images.is_empty() {
+                    md.push_str(&format!("_({} image{} attached)_\n\n", images.len(), if images.len() == 1 { "" } else { "s" }));
+                }
+            }
+            Item::Notice { text } => md.push_str(&format!("> {text}\n\n")),
+            Item::Assistant { parts } => {
+                md.push_str("## Assistant\n\n");
+                for p in parts {
+                    match p {
+                        Part::Text { text } => md.push_str(&format!("{text}\n\n")),
+                        Part::Tool { summary, result, is_error, .. } => {
+                            md.push_str(&format!("**{}** `{}`\n\n", if is_error { "✗" } else { "●" }, summary));
+                            if let Some(r) = result {
+                                let r = clip_chars(&r, 4000);
+                                let fence = fence_for(&r);
+                                md.push_str(&format!("{fence}\n{r}\n{fence}\n\n"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let fname: String = meta.title.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    (
+        [
+            (header::CONTENT_TYPE, "text/markdown; charset=utf-8".to_string()),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{fname}.md\"")),
+        ],
+        md,
+    )
+        .into_response()
+}
+
+// ---------------------------------------------------------------- connections & settings
+
+/// Held while webui.toml is changed, so two changes at once both count.
+static SETTINGS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// webui.toml, to change and write back. A file that can't be read is an error:
+/// starting from an empty one would throw away every saved connection.
+fn overrides() -> Result<toml::Table, Response> {
+    config::read_overrides().map_err(|e| err(StatusCode::CONFLICT, format!("{e:#}")))
+}
+
+fn valid_name(n: &str) -> bool {
+    !n.is_empty() && n.len() <= 40 && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+async fn list_connections(State(st): State<Shared>) -> Response {
+    let router = st.router();
+    let overrides = config::read_overrides().unwrap_or_default();
+    let ui_defined = overrides.get("providers").and_then(|p| p.as_table()).cloned().unwrap_or_default();
+    let out: Vec<Value> = router
+        .providers
+        .iter()
+        .map(|(name, p)| {
+            json!({
+                "name": name,
+                "kind": match p.cfg.kind { config::ProviderKind::Openai => "openai", config::ProviderKind::Anthropic => "anthropic" },
+                "base_url": p.cfg.base_url,
+                "key_set": p.cfg.resolve_key().is_some(),
+                "key_env": p.cfg.api_key_env,
+                "models": p.cfg.models,
+                "enabled": p.cfg.enabled,
+                "edited_in_ui": ui_defined.contains_key(name),
+            })
+        })
+        .collect();
+    Json(out).into_response()
+}
+
+#[derive(Deserialize)]
+struct ConnectionBody {
+    kind: String,
+    base_url: String,
+    /// New key; omitted or empty keeps the current one.
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    models: Option<Vec<String>>,
+}
+
+async fn put_connection(State(st): State<Shared>, UrlPath(name): UrlPath<String>, Json(b): Json<ConnectionBody>) -> Response {
+    if !valid_name(&name) {
+        return err(StatusCode::BAD_REQUEST, "name: letters, digits, - and _ only");
+    }
+    if b.kind != "openai" && b.kind != "anthropic" {
+        return err(StatusCode::BAD_REQUEST, "kind must be openai or anthropic");
+    }
+    let url = b.base_url.trim().trim_end_matches('/');
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return err(StatusCode::BAD_REQUEST, "base URL must start with http:// or https://");
+    }
+    let _g = SETTINGS.lock().await;
+    let mut t = tri!(overrides());
+    let providers = t.entry("providers").or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    let Some(providers) = providers.as_table_mut() else {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "webui.toml: providers is not a table");
+    };
+    let entry = providers.entry(name.clone()).or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    let Some(entry) = entry.as_table_mut() else {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "webui.toml: provider is not a table");
+    };
+    entry.insert("kind".into(), toml::Value::String(b.kind));
+    entry.insert("base_url".into(), toml::Value::String(url.to_string()));
+    if let Some(k) = b.api_key.filter(|k| !k.trim().is_empty()) {
+        entry.insert("api_key".into(), toml::Value::String(k.trim().to_string()));
+    }
+    if let Some(models) = b.models {
+        let list: Vec<toml::Value> = models.into_iter().map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).map(toml::Value::String).collect();
+        entry.insert("models".into(), toml::Value::Array(list));
+    }
+    if let Err(e) = config::write_overrides(&t) {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    if let Err(e) = st.reload().await {
+        return err(StatusCode::BAD_REQUEST, format!("saved, but the configuration is invalid: {e:#}"));
+    }
+    Json(json!({"ok": true})).into_response()
+}
+
+async fn delete_connection(State(st): State<Shared>, UrlPath(name): UrlPath<String>) -> Response {
+    let _g = SETTINGS.lock().await;
+    let mut t = tri!(overrides());
+    let removed = t.get_mut("providers").and_then(|p| p.as_table_mut()).and_then(|p| p.remove(&name)).is_some();
+    if !removed {
+        return err(StatusCode::NOT_FOUND, "only connections added or edited in the web UI can be removed here");
+    }
+    if t.get("providers").and_then(|p| p.as_table()).is_some_and(|p| p.is_empty()) {
+        t.remove("providers");
+    }
+    if let Err(e) = config::write_overrides(&t) {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    if let Err(e) = st.reload().await {
+        return err(StatusCode::BAD_REQUEST, format!("{e:#}"));
+    }
+    Json(json!({"ok": true})).into_response()
+}
+
+async fn test_connection(State(st): State<Shared>, UrlPath(name): UrlPath<String>) -> Response {
+    let router = st.router();
+    let Some(p) = router.providers.get(&name).cloned() else {
+        return err(StatusCode::NOT_FOUND, "no such connection");
+    };
+    match tokio::time::timeout(Duration::from_secs(10), p.list_models()).await {
+        Ok(Ok(models)) => Json(json!({"ok": true, "models": models})).into_response(),
+        Ok(Err(e)) => Json(json!({"ok": false, "error": e.to_string()})).into_response(),
+        Err(_) => Json(json!({"ok": false, "error": "timed out"})).into_response(),
+    }
+}
+
+async fn get_settings(State(st): State<Shared>) -> Response {
+    let cfg = st.config();
+    Json(json!({"model": cfg.model, "fast_model": cfg.fast_model(),
+                "permission_mode": permissions::mode_name(&cfg.permissions.mode)}))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct SettingsBody {
+    model: Option<String>,
+    fast_model: Option<String>,
+    permission_mode: Option<String>,
+}
+
+async fn put_settings(State(st): State<Shared>, Json(b): Json<SettingsBody>) -> Response {
+    let router = st.router();
+    let _g = SETTINGS.lock().await;
+    let mut t = tri!(overrides());
+    for (key, val) in [("model", &b.model), ("fast_model", &b.fast_model)] {
+        if let Some(v) = val {
+            if let Err(e) = router.canonical(v) {
+                return err(StatusCode::BAD_REQUEST, e.to_string());
+            }
+            t.insert(key.into(), toml::Value::String(v.clone()));
+        }
+    }
+    if let Some(p) = &b.permission_mode {
+        if permissions::parse_mode(p).is_none() {
+            return err(StatusCode::BAD_REQUEST, "permission_mode must be ask, accept-edits or bypass");
+        }
+        let perms = t.entry("permissions").or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let Some(perms) = perms.as_table_mut() {
+            perms.insert("mode".into(), toml::Value::String(p.clone()));
+        }
+    }
+    if let Err(e) = config::write_overrides(&t) {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    if let Err(e) = st.reload().await {
+        return err(StatusCode::BAD_REQUEST, format!("{e:#}"));
+    }
+    get_settings(State(st)).await
+}
+
+#[derive(Deserialize)]
+struct EnabledBody {
+    enabled: bool,
+}
+
+/// Turn a connection on or off. Works for connections from config.toml too: the
+/// override only sets `enabled` in webui.toml and the layers are merged.
+async fn set_connection_enabled(State(st): State<Shared>, UrlPath(name): UrlPath<String>, Json(b): Json<EnabledBody>) -> Response {
+    if !st.router().providers.contains_key(&name) {
+        return err(StatusCode::NOT_FOUND, "no such connection");
+    }
+    let _g = SETTINGS.lock().await;
+    let mut t = tri!(overrides());
+    let providers = t.entry("providers").or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    let Some(entry) = providers
+        .as_table_mut()
+        .map(|p| p.entry(name.clone()).or_insert_with(|| toml::Value::Table(toml::Table::new())))
+        .and_then(|e| e.as_table_mut())
+    else {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "webui.toml: unexpected layout");
+    };
+    if b.enabled {
+        entry.remove("enabled");
+    } else {
+        entry.insert("enabled".into(), toml::Value::Boolean(false));
+    }
+    // Drop an override that no longer says anything.
+    if entry.is_empty() {
+        if let Some(p) = t.get_mut("providers").and_then(|p| p.as_table_mut()) {
+            p.remove(&name);
+            if p.is_empty() {
+                t.remove("providers");
+            }
+        }
+    }
+    if let Err(e) = config::write_overrides(&t) {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    if let Err(e) = st.reload().await {
+        return err(StatusCode::BAD_REQUEST, format!("{e:#}"));
+    }
+    Json(json!({"ok": true})).into_response()
+}
+
+#[derive(Deserialize)]
+struct VerifyBody {
+    /// Existing connection to start from (keeps its key and headers).
+    #[serde(default)]
+    name: Option<String>,
+    kind: String,
+    base_url: String,
+    #[serde(default)]
+    api_key: Option<String>,
+}
+
+/// Check a URL and key before saving, by listing the server's models.
+async fn verify_connection(State(st): State<Shared>, Json(b): Json<VerifyBody>) -> Response {
+    let url = b.base_url.trim().trim_end_matches('/').to_string();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return err(StatusCode::BAD_REQUEST, "base URL must start with http:// or https://");
+    }
+    let router = st.router();
+    let existing = b.name.as_deref().and_then(|n| router.providers.get(n)).map(|p| p.cfg.clone());
+    let fresh = json!({"kind": b.kind, "base_url": url});
+    let mut cfg: config::ProviderConfig = match existing {
+        Some(c) => c,
+        None => match serde_json::from_value(fresh.clone()) {
+            Ok(c) => c,
+            Err(_) => return err(StatusCode::BAD_REQUEST, "kind must be openai or anthropic"),
+        },
+    };
+    let Ok(kind) = serde_json::from_value::<config::ProviderKind>(fresh["kind"].clone()) else {
+        return err(StatusCode::BAD_REQUEST, "kind must be openai or anthropic");
+    };
+    cfg.kind = kind;
+    cfg.base_url = url;
+    if let Some(k) = b.api_key.filter(|k| !k.trim().is_empty()) {
+        cfg.api_key = Some(k.trim().to_string());
+    }
+    let name = b.name.unwrap_or_else(|| "verify".into());
+    let p = match crate::providers::Provider::new(&name, cfg) {
+        Ok(p) => p,
+        Err(e) => return err(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    };
+    match tokio::time::timeout(Duration::from_secs(10), p.list_models()).await {
+        Ok(Ok(models)) => Json(json!({"ok": true, "models": models})).into_response(),
+        Ok(Err(e)) => Json(json!({"ok": false, "error": e.to_string()})).into_response(),
+        Err(_) => Json(json!({"ok": false, "error": "timed out"})).into_response(),
+    }
+}
+
+// ---------------------------------------------------------------- bulk chat actions
+
+/// All chats (archived included) as one JSON array, in the format import takes.
+async fn export_all() -> Response {
+    let mut chats: Vec<Value> = Vec::new();
+    each_chat_file(|_, data| {
+        if let Ok(v) = serde_json::from_slice::<Value>(data) {
+            chats.push(v);
+        }
+    });
+    let name = format!("lumen-chats-{}.json", chrono::Local::now().format("%Y-%m-%d"));
+    (
+        [
+            (header::CONTENT_TYPE, "application/json".to_string()),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\"")),
+        ],
+        Value::Array(chats).to_string(),
+    )
+        .into_response()
+}
+
+/// Import chats exported by lumen (an array, or {"chats": [...]}). Each gets a
+/// new id, so importing twice makes copies rather than overwriting.
+async fn import_chats(State(st): State<Shared>, Json(v): Json<Value>) -> Response {
+    let list = match v {
+        Value::Array(a) => a,
+        Value::Object(mut o) => match o.remove("chats") {
+            Some(Value::Array(a)) => a,
+            _ => return err(StatusCode::BAD_REQUEST, "expected a list of chats"),
+        },
+        _ => return err(StatusCode::BAD_REQUEST, "expected a list of chats"),
+    };
+    let cfg = st.config();
+    let (mut imported, mut skipped) = (0usize, 0usize);
+    for item in list {
+        let Ok(mut f) = serde_json::from_value::<ChatFile>(item) else {
+            skipped += 1;
+            continue;
+        };
+        f.meta.id = crate::providers::new_id("c");
+        f.meta.title = clip_chars(f.meta.title.trim(), 120);
+        if f.meta.title.is_empty() {
+            f.meta.title = "Imported chat".into();
+        }
+        if f.meta.mode != "chat" {
+            f.meta.mode = "agent".into();
+        }
+        // An imported file must not bring "never ask" along.
+        if matches!(permissions::parse_mode(&f.meta.permission_mode), None | Some(config::PermissionMode::Bypass)) {
+            f.meta.permission_mode = permissions::mode_name(&cfg.permissions.mode).to_string();
+        }
+        if !std::path::Path::new(&f.meta.cwd).is_dir() {
+            f.meta.cwd = st.cwd.display().to_string();
+        }
+        if f.meta.project.as_deref().is_some_and(|p| projects::load(p).is_none()) {
+            f.meta.project = None;
+        }
+        let write = || -> anyhow::Result<()> {
+            std::fs::create_dir_all(chats_dir())?;
+            std::fs::write(chat_path(&f.meta.id), serde_json::to_vec(&f)?)?;
+            Ok(())
+        };
+        match write() {
+            Ok(()) => imported += 1,
+            Err(_) => skipped += 1,
+        }
+    }
+    Json(json!({"imported": imported, "skipped": skipped})).into_response()
+}
+
+#[derive(Deserialize)]
+struct BulkBody {
+    /// "archive_all", "unarchive_all" or "delete_all".
+    action: String,
+}
+
+async fn bulk_chats(State(st): State<Shared>, Json(b): Json<BulkBody>) -> Response {
+    let archive = match b.action.as_str() {
+        "archive_all" => Some(true),
+        "unarchive_all" => Some(false),
+        "delete_all" => None,
+        _ => return err(StatusCode::BAD_REQUEST, "action must be archive_all, unarchive_all or delete_all"),
+    };
+    let mut chats = st.chats.lock().await;
+    let mut count = 0usize;
+    match archive {
+        None => {
+            let loaded: Vec<_> = chats.drain().collect();
+            each_chat_file(|_, _| count += 1);
+            for (id, h) in loaded {
+                h.erase(&id);
+            }
+            each_chat_file(|p, _| {
+                let _ = std::fs::remove_file(p);
+            });
+            let _ = std::fs::remove_dir_all(crate::images::images_dir());
+        }
+        Some(flag) => {
+            // Loaded chats save their in-memory meta later, so update it too.
+            for h in chats.values() {
+                h.meta.lock().unwrap().archived = flag;
+            }
+            each_chat_file(|p, data| {
+                let Ok(mut f) = serde_json::from_slice::<ChatFile>(data) else { return };
+                if f.meta.archived == flag {
+                    return;
+                }
+                f.meta.archived = flag;
+                let saved = match chats.get(&f.meta.id) {
+                    // Loaded: a turn may be saving it right now.
+                    Some(h) => h.persist(None).is_ok(),
+                    None => serde_json::to_vec(&f).ok().and_then(|d| std::fs::write(p, d).ok()).is_some(),
+                };
+                if saved {
+                    count += 1;
+                }
+            });
+        }
+    }
+    Json(json!({"ok": true, "count": count})).into_response()
+}
