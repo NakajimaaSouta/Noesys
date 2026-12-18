@@ -3,6 +3,7 @@
 //! ~/.lumen/webui/chats/<id>.json; UI-edited settings in ~/.lumen/webui.toml.
 
 use crate::agent::{Agent, AgentEvent, Sink, COMPACT_MARKER};
+use crate::changes::{self, TurnMark};
 use crate::config;
 use crate::permissions::{self, Answer, Approver, Permissions};
 use crate::router::Router;
@@ -82,6 +83,9 @@ struct ChatFile {
     tps: Option<f64>,
     #[serde(default)]
     messages: Vec<Message>,
+    /// Replies that changed files; what they changed is kept by changes.rs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    turns: Vec<TurnMark>,
 }
 
 pub struct ChatHandle {
@@ -137,6 +141,7 @@ impl ChatHandle {
         self.cancel.store(true, Ordering::Relaxed);
         let _file = self.file.lock().unwrap_or_else(|e| e.into_inner());
         let _ = std::fs::remove_file(chat_path(id));
+        changes::forget(id);
     }
 
     fn is_deleted(&self) -> bool {
@@ -219,6 +224,7 @@ pub fn routes() -> axum::Router<Shared> {
         .route("/api/chats/:id/stop", post(stop))
         .route("/api/chats/:id/live", get(live))
         .route("/api/chats/:id/export", get(export))
+        .route("/api/chats/:id/changes/:turn", get(preview_revert).post(revert))
         .route("/api/approvals/:id", post(approve))
         .route("/api/connections", get(list_connections))
         .route("/api/connections/:name", axum::routing::put(put_connection).delete(delete_connection))
@@ -312,7 +318,7 @@ fn now_ms() -> i64 {
 
 fn save_chat(meta: &ChatMeta, agent: &Agent) -> anyhow::Result<()> {
     std::fs::create_dir_all(chats_dir())?;
-    write_chat(&ChatFile { meta: meta.clone(), usage: agent.usage, tps: agent.last_tps, messages: agent.messages.clone() })
+    write_chat(&ChatFile { meta: meta.clone(), usage: agent.usage, tps: agent.last_tps, messages: agent.messages.clone(), turns: agent.turns.clone() })
 }
 
 fn write_chat(file: &ChatFile) -> anyhow::Result<()> {
@@ -348,6 +354,7 @@ fn make_ctx(st: &AppState, meta: &ChatMeta, cancel: Arc<AtomicBool>) -> Arc<Tool
         cancel,
         read_files: Mutex::new(Default::default()),
         todos: Mutex::new(Vec::new()),
+        changes: Default::default(),
     })
 }
 
@@ -369,6 +376,7 @@ fn refresh_config(st: &AppState, agent: &mut Agent) {
         cancel: old.cancel.clone(),
         read_files: Mutex::new(read_files),
         todos: Mutex::new(todos),
+        changes: Default::default(),
     });
 }
 
@@ -394,6 +402,7 @@ async fn get_chat(st: &Shared, id: &str) -> Result<Arc<ChatHandle>, Response> {
     let cancel = Arc::new(AtomicBool::new(false));
     let mut agent = build_agent(st, &f.meta, cancel.clone(), f.messages, f.usage);
     agent.last_tps = f.tps;
+    agent.turns = f.turns;
     let h = ChatHandle::new(agent, f.meta, cancel);
     chats.insert(id.to_string(), h.clone());
     Ok(h)
@@ -441,85 +450,116 @@ enum Item {
         #[serde(skip_serializing_if = "Option::is_none")]
         skill: Option<String>,
     },
-    Assistant { parts: Vec<Part> },
+    Assistant {
+        parts: Vec<Part>,
+        /// The files the reply changed. A list: a message whose first reply
+        /// failed can have two.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        changes: Vec<changes::View>,
+    },
     Notice { text: String },
 }
 
-fn transcript(messages: &[Message]) -> Vec<Item> {
+/// The file changes of a chat's replies, for `transcript`.
+fn change_views(id: &str, turns: &[TurnMark], cwd: &str) -> Vec<(TurnMark, changes::View)> {
+    let dir = changes::chat_dir(id);
+    turns.iter().filter_map(|t| Some((t.clone(), changes::view(&dir, &t.id, cwd.as_ref())?))).collect()
+}
+
+fn transcript(messages: &[Message], mut turns: Vec<(TurnMark, changes::View)>) -> Vec<Item> {
     let mut items: Vec<Item> = Vec::new();
+    // Show the changes of the replies that end at message `i` under the reply.
+    let mut attach = |items: &mut Vec<Item>, i: usize, earlier_only: bool| {
+        while let Some(k) = turns.iter().position(|(t, _)| t.end == i && (!earlier_only || t.start < i)) {
+            let view = turns.remove(k).1;
+            match items.last_mut() {
+                Some(Item::Assistant { changes, .. }) => changes.push(view),
+                _ => items.push(Item::Assistant { parts: Vec::new(), changes: vec![view] }),
+            }
+        }
+    };
     for (i, m) in messages.iter().enumerate() {
-        match m.role {
-            Role::User => {
-                for b in &m.content {
-                    if let Block::ToolResult { tool_use_id, content, is_error } = b {
-                        if let Some(Item::Assistant { parts }) = items.last_mut() {
-                            // Some servers reuse ids ("call_0"): fill the first call still open.
-                            let open = parts.iter_mut().find_map(|p| match p {
-                                Part::Tool { id, result, is_error, .. } if id == tool_use_id && result.is_none() => Some((result, is_error)),
-                                _ => None,
-                            });
-                            if let Some((result, e)) = open {
-                                *result = Some(content.clone());
-                                *e = *is_error;
-                            }
+        if m.role == Role::User {
+            // The results of a stopped reply and the next question share a message.
+            attach(&mut items, i, true);
+        }
+        add_message(&mut items, i, m);
+        attach(&mut items, i, false);
+    }
+    items
+}
+
+fn add_message(items: &mut Vec<Item>, i: usize, m: &Message) {
+    match m.role {
+        Role::User => {
+            for b in &m.content {
+                if let Block::ToolResult { tool_use_id, content, is_error } = b {
+                    if let Some(Item::Assistant { parts, .. }) = items.last_mut() {
+                        // Some servers reuse ids ("call_0"): fill the first call still open.
+                        let open = parts.iter_mut().find_map(|p| match p {
+                            Part::Tool { id, result, is_error, .. } if id == tool_use_id && result.is_none() => Some((result, is_error)),
+                            _ => None,
+                        });
+                        if let Some((result, e)) = open {
+                            *result = Some(content.clone());
+                            *e = *is_error;
                         }
                     }
                 }
-                // A skill run with /name travels as its own text block; show only its name.
-                let mut skill = None;
-                let text = m
-                    .content
-                    .iter()
-                    .filter_map(|b| match b {
-                        Block::Text { text } => match crate::skills::marker_name(text) {
-                            Some(n) => {
-                                skill = Some(n.to_string());
-                                None
-                            }
-                            None => Some(text.as_str()),
-                        },
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let images: Vec<String> = m.images().into_iter().map(|(mt, d)| format!("data:{mt};base64,{d}")).collect();
-                if (text.trim().is_empty() && images.is_empty()) || text == "Continue the task where you left off." {
-                    continue;
-                }
-                if text.starts_with(COMPACT_MARKER) {
-                    items.push(Item::Notice { text: "Earlier messages were summarised to save context.".into() });
-                } else {
-                    items.push(Item::User { text, index: i, images, skill });
-                }
             }
-            Role::Assistant => {
-                if matches!(items.last(), Some(Item::Notice { .. })) && i == 1 {
-                    continue; // the "Understood" acknowledgement after compaction
-                }
-                let parts: Vec<Part> = m
-                    .content
-                    .iter()
-                    .filter_map(|b| match b {
-                        Block::Text { text } if !text.is_empty() => Some(Part::Text { text: text.clone() }),
-                        Block::ToolUse { id, name, input } => Some(Part::Tool {
-                            id: id.clone(),
-                            name: name.clone(),
-                            summary: tools::summarize(name, input),
-                            input: input.clone(),
-                            result: None,
-                            is_error: false,
-                        }),
-                        _ => None,
-                    })
-                    .collect();
-                match items.last_mut() {
-                    Some(Item::Assistant { parts: p }) => p.extend(parts),
-                    _ => items.push(Item::Assistant { parts }),
-                }
+            // A skill run with /name travels as its own text block; show only its name.
+            let mut skill = None;
+            let text = m
+                .content
+                .iter()
+                .filter_map(|b| match b {
+                    Block::Text { text } => match crate::skills::marker_name(text) {
+                        Some(n) => {
+                            skill = Some(n.to_string());
+                            None
+                        }
+                        None => Some(text.as_str()),
+                    },
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let images: Vec<String> = m.images().into_iter().map(|(mt, d)| format!("data:{mt};base64,{d}")).collect();
+            if (text.trim().is_empty() && images.is_empty()) || text == "Continue the task where you left off." {
+                return;
+            }
+            if text.starts_with(COMPACT_MARKER) {
+                items.push(Item::Notice { text: "Earlier messages were summarised to save context.".into() });
+            } else {
+                items.push(Item::User { text, index: i, images, skill });
+            }
+        }
+        Role::Assistant => {
+            if matches!(items.last(), Some(Item::Notice { .. })) && i == 1 {
+                return; // the "Understood" acknowledgement after compaction
+            }
+            let parts: Vec<Part> = m
+                .content
+                .iter()
+                .filter_map(|b| match b {
+                    Block::Text { text } if !text.is_empty() => Some(Part::Text { text: text.clone() }),
+                    Block::ToolUse { id, name, input } => Some(Part::Tool {
+                        id: id.clone(),
+                        name: name.clone(),
+                        summary: tools::summarize(name, input),
+                        input: input.clone(),
+                        result: None,
+                        is_error: false,
+                    }),
+                    _ => None,
+                })
+                .collect();
+            match items.last_mut() {
+                Some(Item::Assistant { parts: p, .. }) => p.extend(parts),
+                _ => items.push(Item::Assistant { parts, changes: Vec::new() }),
             }
         }
     }
-    items
 }
 
 // ---------------------------------------------------------------- handlers
@@ -763,9 +803,9 @@ async fn get_chat_view(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -
     let meta = h.meta.lock().unwrap().clone();
     // While a turn runs the agent is locked; show the last saved copy.
     let (items, usage, tps, todos) = match h.agent.try_lock() {
-        Ok(a) => (transcript(&a.messages), a.usage, a.last_tps, a.ctx.todos.lock().unwrap().clone()),
+        Ok(a) => (transcript(&a.messages, change_views(&id, &a.turns, &meta.cwd)), a.usage, a.last_tps, a.ctx.todos.lock().unwrap().clone()),
         Err(_) => match std::fs::read(chat_path(&id)).ok().and_then(|d| serde_json::from_slice::<ChatFile>(&d).ok()) {
-            Some(f) => (transcript(&f.messages), f.usage, f.tps, Vec::new()),
+            Some(f) => (transcript(&f.messages, change_views(&id, &f.turns, &meta.cwd)), f.usage, f.tps, Vec::new()),
             None => (Vec::new(), Usage::default(), None, Vec::new()),
         },
     };
@@ -848,8 +888,10 @@ async fn patch_chat(State(st): State<Shared>, UrlPath(id): UrlPath<String>, Json
                 // A new context: "always" grants were given for the old folder.
                 meta.cwd = c;
                 let (messages, usage, tps) = (std::mem::take(&mut agent.messages), agent.usage, agent.last_tps);
+                let turns = std::mem::take(&mut agent.turns);
                 *agent = build_agent(&st, &meta, h.cancel.clone(), messages, usage);
                 agent.last_tps = tps;
+                agent.turns = turns;
             }
         }
         meta.updated = now_ms();
@@ -879,6 +921,7 @@ async fn delete_chat(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -> 
         }
         None => {
             let _ = std::fs::remove_file(chat_path(&id));
+            changes::forget(&id);
         }
     }
     drop(chats);
@@ -937,20 +980,21 @@ async fn generate_image(State(st): State<Shared>, UrlPath(id): UrlPath<String>, 
         let mut agent = h.agent.lock().await;
         agent.repair_after_interrupt();
         // Regenerating replaces the old image instead of appending a duplicate.
-        if let Some(idx) = b.rewind_to {
-            rewind(&mut agent, idx);
-        }
+        let dropped = b.rewind_to.map(|idx| rewind(&mut agent, idx)).unwrap_or_default();
+        start_recording(&h, &agent, &id, &dropped);
         let request = Block::Text { text: format!("Generate an image: {prompt}") };
         match agent.messages.last_mut() {
             Some(m) if m.role == Role::User => m.content.push(request),
             _ => agent.messages.push(Message { role: Role::User, content: vec![request] }),
         }
+        agent.turn_start = agent.messages.len() - 1;
         let alt: String = prompt.chars().map(|c| if matches!(c, '[' | ']' | '\n' | '\r') { ' ' } else { c }).take(200).collect();
         let mut reply = format!("![{alt}](/api/images/{name})");
         if let Some(r) = g.revised_prompt.filter(|r| r.trim() != prompt) {
             reply.push_str(&format!("\n\n*Prompt used: {}*", r.trim()));
         }
         agent.messages.push(Message::assistant_text(reply));
+        stop_recording(&h, &mut agent);
         let meta = {
             let mut meta = h.meta.lock().unwrap();
             if meta.title == NEW_TITLE {
@@ -1043,10 +1087,14 @@ async fn check_rewind(h: &ChatHandle, idx: Option<usize>) -> Result<(), Response
     }
 }
 
-fn rewind(agent: &mut Agent, idx: usize) {
+/// Drop message `idx` and everything after it. Returns the dropped replies that
+/// changed files, oldest first.
+fn rewind(agent: &mut Agent, idx: usize) -> Vec<String> {
     if idx >= agent.messages.len() {
-        return;
+        return Vec::new();
     }
+    let (kept, dropped): (Vec<_>, Vec<_>) = std::mem::take(&mut agent.turns).into_iter().partition(|t| t.start < idx);
+    agent.turns = kept;
     agent.messages.truncate(idx + 1);
     if let Some(last) = agent.messages.last_mut() {
         // Keep only results of earlier tool calls; the edited text and images are resent.
@@ -1056,6 +1104,72 @@ fn rewind(agent: &mut Agent, idx: usize) {
         }
     }
     agent.repair_after_interrupt();
+    dropped.into_iter().map(|t| t.id).collect()
+}
+
+/// Keep copies of the files the next reply changes. It takes over the changes of
+/// the replies it replaces.
+fn start_recording(h: &ChatHandle, agent: &Agent, id: &str, replaces: &[String]) {
+    let dir = changes::chat_dir(id);
+    let mut r = changes::Recorder::new(&dir);
+    if let Err(e) = r.take_over(&dir, replaces) {
+        h.emit(json!({"type": "notice", "text": format!("the file changes of the replaced reply can't be reverted any more: {e:#}")}));
+    }
+    *agent.ctx.changes.lock().unwrap() = Some(r);
+}
+
+/// The reply is complete: note in the chat which files it changed.
+fn stop_recording(h: &ChatHandle, agent: &mut Agent) {
+    let Some(r) = agent.ctx.changes.lock().unwrap().take() else { return };
+    let (turn, problems) = r.finish();
+    for p in problems {
+        h.emit(json!({"type": "notice", "text": p}));
+    }
+    if let Some(id) = turn {
+        let end = agent.messages.len().saturating_sub(1);
+        agent.turns.push(TurnMark { id, start: agent.turn_start, end });
+    }
+}
+
+#[derive(Deserialize)]
+struct RevertQuery {
+    /// Bring reverted changes back instead.
+    #[serde(default)]
+    undo: bool,
+}
+
+/// What a revert would do to each file.
+async fn preview_revert(State(st): State<Shared>, UrlPath((id, turn)): UrlPath<(String, String)>, Query(q): Query<RevertQuery>) -> Response {
+    run_revert(&st, &id, &turn, q.undo, true).await
+}
+
+/// Put the files a reply changed back, or (`undo`) bring the changes back.
+async fn revert(State(st): State<Shared>, UrlPath((id, turn)): UrlPath<(String, String)>, Json(b): Json<RevertQuery>) -> Response {
+    run_revert(&st, &id, &turn, b.undo, false).await
+}
+
+async fn run_revert(st: &Shared, id: &str, turn: &str, undo: bool, dry: bool) -> Response {
+    let h = tri!(get_chat(st, id).await);
+    // Held until the files are in place: no reply may start meanwhile.
+    let agent = match h.agent.try_lock() {
+        Ok(a) if !h.busy.load(Ordering::SeqCst) => a,
+        _ => return err(StatusCode::CONFLICT, "wait for the current reply to finish"),
+    };
+    if !agent.turns.iter().any(|t| t.id == turn) {
+        return err(StatusCode::NOT_FOUND, "the chat has changed since; reload it and try again");
+    }
+    let dir = changes::chat_dir(id);
+    let cwd = agent.ctx.cwd.clone();
+    let steps = match changes::revert(&dir, turn, &cwd, undo, dry) {
+        Ok(s) => s,
+        Err(e) => return err(StatusCode::CONFLICT, format!("{e:#}")),
+    };
+    if !dry {
+        // The model must look at these files again before it edits them.
+        let paths = changes::paths(&dir, turn);
+        agent.ctx.read_files.lock().unwrap().retain(|p| !paths.contains(&permissions::real_path(p)));
+    }
+    Json(json!({"steps": steps, "changes": changes::view(&dir, turn, &cwd)})).into_response()
 }
 
 fn clip_chars(s: &str, n: usize) -> String {
@@ -1136,10 +1250,16 @@ async fn send(State(st): State<Shared>, UrlPath(id): UrlPath<String>, Json(b): J
             }
             system.push_str(&ctx);
         }
-        agent.set_user_system(&system);
-        if let Some(idx) = b.rewind_to {
-            rewind(&mut agent, idx);
+        let dropped = b.rewind_to.map(|idx| rewind(&mut agent, idx)).unwrap_or_default();
+        let reverted = changes::note(&changes::chat_dir(&id), &agent.turns, &agent.ctx.cwd);
+        if !reverted.is_empty() {
+            if !system.trim().is_empty() {
+                system.push_str("\n\n");
+            }
+            system.push_str(&reverted);
         }
+        agent.set_user_system(&system);
+        start_recording(&h, &agent, &id, &dropped);
         let result = agent.run_turn_with(b.text.clone(), images).await;
         let answer = match &result {
             Ok(t) => t.clone(),
@@ -1151,6 +1271,7 @@ async fn send(State(st): State<Shared>, UrlPath(id): UrlPath<String>, Json(b): J
                 String::new()
             }
         };
+        stop_recording(&h, &mut agent);
         // The meta is changed in place: the chat can be renamed, pinned or moved
         // while the turn runs.
         let first = b.text.lines().find(|l| !l.trim().is_empty()).unwrap_or("Image").trim();
@@ -1182,6 +1303,9 @@ async fn send(State(st): State<Shared>, UrlPath(id): UrlPath<String>, Json(b): J
                     saved = h.persist(Some(&agent));
                 }
             }
+        }
+        if h.is_deleted() {
+            changes::forget(&id);
         }
         if let Err(e) = saved {
             h.emit(json!({"type": "error", "message": format!("could not save chat: {e}")}));
@@ -1225,7 +1349,7 @@ async fn export(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -> Respo
         Err(_) => return err(StatusCode::CONFLICT, "wait for the current reply to finish"),
     };
     let mut md = format!("# {}\n\n_Model: {} · Folder: {}_\n\n", meta.title, meta.model, meta.cwd);
-    for item in transcript(&messages) {
+    for item in transcript(&messages, Vec::new()) {
         match item {
             Item::User { text, images, .. } => {
                 md.push_str(&format!("## User\n\n{text}\n\n"));
@@ -1234,7 +1358,7 @@ async fn export(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -> Respo
                 }
             }
             Item::Notice { text } => md.push_str(&format!("> {text}\n\n")),
-            Item::Assistant { parts } => {
+            Item::Assistant { parts, .. } => {
                 md.push_str("## Assistant\n\n");
                 for p in parts {
                     match p {
@@ -1557,6 +1681,7 @@ async fn import_chats(State(st): State<Shared>, Json(v): Json<Value>) -> Respons
             continue;
         };
         f.meta.id = crate::providers::new_id("c");
+        f.turns.clear(); // the copies behind them belong to the original chat
         f.meta.title = clip_chars(f.meta.title.trim(), 120);
         if f.meta.title.is_empty() {
             f.meta.title = "Imported chat".into();
@@ -1613,6 +1738,7 @@ async fn bulk_chats(State(st): State<Shared>, Json(b): Json<BulkBody>) -> Respon
                 let _ = std::fs::remove_file(p);
             });
             let _ = std::fs::remove_dir_all(crate::images::images_dir());
+            changes::forget_all();
         }
         Some(flag) => {
             // Loaded chats save their in-memory meta later, so update it too.

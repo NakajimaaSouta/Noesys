@@ -61,6 +61,7 @@ const ICON = {
   clip: '<svg viewBox="0 0 24 24"><path d="m21 11-8.5 8.5a5 5 0 0 1-7-7L14 4a3.5 3.5 0 0 1 5 5l-8.5 8.5a2 2 0 0 1-3-3L15 7"/></svg>',
   folder: '<svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
   branch: '<svg viewBox="0 0 24 24"><circle cx="6" cy="5" r="2.2"/><circle cx="6" cy="19" r="2.2"/><circle cx="18" cy="8" r="2.2"/><path d="M6 7.2v9.6M18 10.2c0 4.3-6 3.4-11.2 6.6"/></svg>',
+  undo: '<svg viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/></svg>',
   swap: '<svg viewBox="0 0 24 24"><path d="M4 7h13l-3-3M20 17H7l3 3"/></svg>',
   sparkles: '<svg viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4z"/><path d="M12 7.2l.9 2.4 2.4.9-2.4.9-.9 2.4-.9-2.4-2.4-.9 2.4-.9z"/></svg>',
   bolt: '<svg viewBox="0 0 24 24"><path d="M13 3 4 14h7l-1 7 9-11h-7z"/></svg>',
@@ -1005,6 +1006,56 @@ function renderPermission(p) {
       fb));
 }
 
+const files = (n) => `${n} file${n === 1 ? '' : 's'}`;
+
+/// The files a reply changed, with Revert and Undo.
+function renderChanges(c, item) {
+  const back = c.files.filter((f) => f.reverted).length;
+  const all = c.files.length;
+  const label = !back ? `Changed ${files(all)}` : back === all ? `Reverted ${files(all)}` : `Reverted ${back} of ${files(all)}`;
+  const names = c.files.map((f) => f.path);
+  const button = (text, title, undo) => h('button', { class: 'link-btn', title, disabled: S.busy, onclick: () => revertDialog(c, item, undo) }, text);
+  return h('div', { class: 'changes' },
+    h('span', { class: 'ch-ic', html: back === all ? ICON.undo : ICON.file }),
+    h('span', { class: 'ch-label' }, label),
+    h('span', { class: 'ch-names', title: names.join('\n') }, names.join(', ')),
+    h('span', { class: 'ch-act' },
+      back < all ? button('Revert', 'Put these files back to how they were before this reply', false) : null,
+      back ? button('Undo revert', 'Bring the reverted changes back', true) : null));
+}
+
+const STEP_TEXT = {
+  revert: { restore: 'back to its earlier content', create: 'comes back', delete: 'deleted (this reply created it)' },
+  undo: { restore: 'changed again', create: 'created again', delete: 'deleted again' },
+};
+
+/// Show what happens to each file, then do it.
+async function revertDialog(c, item, undo) {
+  const url = `/api/chats/${S.chat.id}/changes/${c.id}`;
+  let steps;
+  try { steps = (await api(url + '?undo=' + undo)).steps; } catch (e) { toast(e.message, true); return; }
+  const todo = steps.filter((s) => !s.skipped).length;
+  const viaCommands = item.parts.some((p) => p.type === 'tool' && (p.name === 'Bash' || p.name === 'Agent' || p.name.startsWith('mcp__')));
+  const run = async () => {
+    go.disabled = true;
+    try {
+      const r = await api(url, { method: 'POST', body: { undo } });
+      if (r.changes) c.files = r.changes.files;
+      const failed = r.steps.filter((s) => s.skipped).length;
+      toast(`${undo ? 'Brought back' : 'Reverted'} ${files(r.steps.length - failed)}${failed ? `, left ${failed} as ${failed === 1 ? 'it is' : 'they are'}` : ''}`, r.steps.length === failed);
+    } catch (e) { toast(e.message, true); }
+    m.close();
+    scheduleRender(true);
+  };
+  const go = h('button', { class: 'btn primary', disabled: !todo, onclick: run }, undo ? 'Bring back' : 'Revert');
+  const m = modal(undo ? 'Undo the revert?' : 'Revert this reply\'s changes?', h('div', {},
+    h('div', { class: 'rv-list' }, steps.map((s) => h('div', { class: 'rv-file' + (s.skipped ? ' skipped' : '') },
+      h('span', { class: 'rv-path', title: s.path }, s.path),
+      h('span', { class: 'rv-what' }, s.skipped || STEP_TEXT[undo ? 'undo' : 'revert'][s.action])))),
+    !undo && viaCommands ? h('p', {}, 'Changes made by commands or other tools in this reply are not reverted.') : null,
+    h('div', { class: 'modal-actions' }, h('button', { class: 'btn', onclick: () => m.close() }, todo ? 'Cancel' : 'Close'), go)), { small: true });
+}
+
 function renderAssistant(item, isLast) {
   const body = h('div', { class: 'body' }, h('div', { class: 'who' }, (S.chat && S.chat.model) || current().model || 'Lumen'));
   for (const p of item.parts) {
@@ -1024,6 +1075,7 @@ function renderAssistant(item, isLast) {
   const lastPart = item.parts[item.parts.length - 1];
   if (streaming && (!lastPart || (lastPart.type !== 'text' && lastPart.type !== 'image_pending'))) body.append(h('div', { class: 'typing' }, h('i'), h('i'), h('i')));
   if (!streaming) {
+    for (const c of item.changes || []) body.append(renderChanges(c, item));
     const text = item.parts.filter((p) => p.type === 'text').map((p) => p.text).join('\n\n');
     body.append(h('div', { class: 'actions' },
       item.tps > 0 && S.ui.show_usage !== false ? h('span', { class: 'msg-speed', title: 'Tokens per second' }, `${item.tps.toFixed(1)} tok/s`) : null,

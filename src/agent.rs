@@ -109,6 +109,10 @@ pub fn terminal_sink() -> Sink {
 pub struct Agent {
     pub ctx: Arc<ToolCtx>,
     pub messages: Vec<Message>,
+    /// Earlier replies in `messages` that changed files (web UI).
+    pub turns: Vec<crate::changes::TurnMark>,
+    /// Index of the message the current reply answers.
+    pub turn_start: usize,
     pub model: String,
     pub usage: Usage,
     pub last_prompt_tokens: u64,
@@ -221,6 +225,8 @@ impl Agent {
         let mut a = Agent {
             ctx,
             messages: Vec::new(),
+            turns: Vec::new(),
+            turn_start: 0,
             model,
             usage: Usage::default(),
             last_prompt_tokens: 0,
@@ -362,6 +368,9 @@ impl Agent {
             Message::assistant_text("Understood. I have the context from the summary and will continue from there."),
         ];
         self.last_prompt_tokens = 0;
+        // The replies these belong to are gone from the history.
+        self.turns.clear();
+        self.turn_start = 0;
         Ok(())
     }
 
@@ -392,6 +401,7 @@ impl Agent {
     /// lose a Stop that arrives while the turn is being set up.
     pub async fn run_turn_with(&mut self, input: String, images: Vec<Block>) -> Result<String> {
         self.last_tps = None;
+        self.turn_start = self.messages.len();
         if !self.sub_agent {
             // MCP servers still starting (e.g. right after launch) get a moment.
             tokio::select! {
@@ -414,6 +424,7 @@ impl Agent {
             blocks.push(Block::Text { text: s });
         }
         self.push_user(blocks);
+        self.turn_start = self.messages.len() - 1;
         compacted?; // stopped: the message stays in the history all the same
         let max_steps = self.ctx.config.max_steps;
         let mut final_text = String::new();

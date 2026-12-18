@@ -2,6 +2,7 @@
 
 mod agent;
 mod backup;
+mod changes;
 mod config;
 mod desktop;
 mod images;
@@ -265,6 +266,7 @@ fn make_ctx(cwd: &std::path::Path, cfg: &Arc<Config>, router: &Arc<router::Route
         cancel: Arc::new(AtomicBool::new(false)),
         read_files: Mutex::new(Default::default()),
         todos: Mutex::new(Vec::new()),
+        changes: Default::default(),
     })
 }
 

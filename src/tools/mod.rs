@@ -10,6 +10,7 @@ use crate::config::Config;
 use crate::permissions::{Action, Decision, Permissions};
 use crate::router::Router;
 use crate::types::ToolSpec;
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -35,6 +36,8 @@ pub struct ToolCtx {
     pub cancel: Arc<AtomicBool>,
     pub read_files: Mutex<HashSet<PathBuf>>,
     pub todos: Mutex<Vec<Todo>>,
+    /// Records the running reply's file changes for "Revert" (web UI only).
+    pub changes: Mutex<Option<crate::changes::Recorder>>,
 }
 
 impl ToolCtx {
@@ -47,6 +50,13 @@ impl ToolCtx {
             path.to_path_buf()
         } else {
             self.cwd.join(path)
+        }
+    }
+    /// Call right before a tool writes to `p`.
+    pub fn before_change(&self, p: &Path) -> anyhow::Result<()> {
+        match self.changes.lock().unwrap().as_mut() {
+            Some(r) => r.touch(p).with_context(|| format!("{} was left unchanged, because no copy for Revert could be kept", p.display())),
+            None => Ok(()),
         }
     }
     pub fn mark_read(&self, p: &Path) {
@@ -172,6 +182,7 @@ async fn generate_image(ctx: &ToolCtx, input: &Value) -> anyhow::Result<ToolOutp
     let path = ctx.resolve(file);
     let settings = crate::images::GenSettings::load();
     let g = crate::images::generate(&ctx.router(), &settings, prompt, input["size"].as_str()).await?;
+    ctx.before_change(&path)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -323,6 +334,7 @@ pub(crate) fn test_ctx(name: &str) -> (ToolCtx, PathBuf) {
         cancel: Arc::new(AtomicBool::new(false)),
         read_files: Default::default(),
         todos: Default::default(),
+        changes: Default::default(),
     };
     (ctx, dir)
 }

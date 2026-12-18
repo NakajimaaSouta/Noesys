@@ -307,6 +307,7 @@ async fn remove(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -> Respo
                 Some(h) => h.erase(cid),
                 None => {
                     let _ = std::fs::remove_file(chat_path(cid));
+                    changes::forget(cid);
                 }
             }
         }

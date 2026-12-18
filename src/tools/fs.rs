@@ -67,6 +67,7 @@ pub fn write(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
     if existed && !ctx.was_read(&path) {
         bail!("{} already exists; Read it before overwriting", path.display());
     }
+    ctx.before_change(&path)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -118,6 +119,7 @@ pub fn edit(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
         bail!("old_string occurs {count} times in {}; add surrounding context to make it unique or set replace_all", path.display());
     }
     let updated = if replace_all { text.replace(&old, &new) } else { text.replacen(&old, &new, 1) };
+    ctx.before_change(&path)?;
     std::fs::write(&path, &updated)?;
     // Show a little context around the first change.
     let at = text.find(&old).unwrap_or(0); // the text before it is unchanged

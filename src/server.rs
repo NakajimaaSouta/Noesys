@@ -318,6 +318,9 @@ pub async fn serve(config: Arc<Config>, router: Arc<Router>, cwd: PathBuf, expli
 
 /// The web UI and the /v1 gateway, ready to serve on any listener.
 pub fn build_app(config: Arc<Config>, router: Arc<Router>, cwd: PathBuf, explicit_config: Option<PathBuf>) -> axum::Router {
+    if !cfg!(test) {
+        std::thread::spawn(crate::changes::prune);
+    }
     let state = Arc::new(AppState {
         config: RwLock::new(config.clone()),
         router: Arc::new(RwLock::new(router)),

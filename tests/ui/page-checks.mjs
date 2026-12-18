@@ -2,6 +2,8 @@
 // settings. Functions given to `page.run` run inside the page: they see the
 // page's own globals (`S`, `api`, `md`, ...) and the helpers `T` of browser.mjs.
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 
 const { deepEqual, equal, ok, match } = assert;
 
@@ -261,6 +263,53 @@ export const pageChecks = {
     await page.run(() => setField('permission_mode', 'bypass'));
     await page.load();
     equal(await page.run(() => S.draft.permission_mode), 'ask');
+  },
+
+  // ---- Revert
+
+  async 'Revert and Undo revert from the page'({ page, ws }) {
+    const file = path.join(ws, 'made', 'page.txt');
+    const open = await page.run(async () => {
+      S.draft.permission_mode = 'bypass';
+      await send('#tool Write {"file_path":"made/page.txt","content":"hello"}');
+      await T.until(() => $('.changes'), 'the list of changed files');
+      const row = $('.changes').innerText;
+      T.button('.changes', 'Revert').click();
+      await T.until(() => $('.rv-file'), 'the dialog');
+      return { row, dialog: $('.rv-list').innerText };
+    });
+    match(open.row, /Changed 1 file[\s\S]*made\/page\.txt/);
+    match(open.dialog, /made\/page\.txt[\s\S]*deleted/);
+    equal(fs.existsSync(file), true, 'nothing happens before the click');
+
+    const reverted = await page.run(async () => {
+      T.button('.modal', 'Revert').click();
+      await T.until(() => /Reverted/.test($('.changes').innerText), 'the revert');
+      return { dialogs: document.querySelectorAll('.modal').length, revertLeft: !!T.button('.changes', 'Revert') };
+    });
+    deepEqual(reverted, { dialogs: 0, revertLeft: false });
+    equal(fs.existsSync(path.dirname(file)), false, 'the file and the folder made for it are gone');
+
+    // The state is the server's, not the page's.
+    await page.load(await page.run(() => location.hash));
+    await page.run(async () => {
+      await T.until(() => T.button('.changes', 'Undo revert'), 'Undo revert after a reload');
+      T.button('.changes', 'Undo revert').click();
+      await T.until(() => $('.rv-file'), 'the dialog');
+      T.button('.modal', 'Bring back').click();
+      await T.until(() => /Changed/.test($('.changes').innerText), 'the changes to come back');
+    });
+    equal(fs.readFileSync(file, 'utf8'), 'hello');
+  },
+
+  async 'A reply that changes no files offers no Revert'({ page }) {
+    const r = await page.run(async () => {
+      S.draft.permission_mode = 'bypass';
+      await send('#tool LS {}');
+      await T.sleep(200);
+      return { tool: !!$('.tool'), changes: !!$('.changes') };
+    });
+    deepEqual(r, { tool: true, changes: false });
   },
 
   // ---- Images

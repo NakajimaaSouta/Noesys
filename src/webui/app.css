@@ -712,6 +712,20 @@ textarea.mono { font-family: var(--mono); font-size: 12.5px; }
 .mem-ic svg { width: 15px; height: 15px; }
 .mem-label { font-weight: 600; flex: none; }
 .mem-text { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--text-3); }
+.changes { display: flex; align-items: center; gap: 8px; margin: 8px 0 2px; padding: 7px 12px; border: 1px solid var(--border); border-radius: var(--r); font-size: 13px; color: var(--text-2); }
+.ch-ic { display: inline-grid; flex: none; color: var(--text-3); }
+.ch-ic svg { width: 15px; height: 15px; }
+.ch-label { flex: none; }
+.ch-names { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-3); font: 12px var(--mono); }
+.ch-act { flex: none; display: flex; gap: 14px; }
+.ch-act .link-btn { font-size: 13px; font-weight: 500; }
+.link-btn:disabled { opacity: .5; cursor: default; text-decoration: none; }
+.rv-list { max-height: 300px; overflow-y: auto; border: 1px solid var(--border); border-radius: var(--r); }
+.rv-file { padding: 8px 12px; font-size: 13px; }
+.rv-file + .rv-file { border-top: 1px solid var(--border); }
+.rv-path { display: block; font: 12.5px var(--mono); color: var(--text); overflow-wrap: anywhere; }
+.rv-what { color: var(--text-3); }
+.rv-file.skipped .rv-what { color: var(--warn); }
 .mem-note .link-btn { flex: none; margin-left: auto; font-size: 12.5px; }
 .mem-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
 .mem-add { display: flex; gap: 8px; align-items: flex-start; margin-bottom: 12px; }

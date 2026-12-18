@@ -1,14 +1,17 @@
 // A pretend OpenAI-compatible provider. Words in the last user message choose
-// what it does: #hang, #fail, #empty, #flaky, #slow N, #tool Name {json}, #md text.
+// what it does: #hang, #fail, #empty, #flaky, #slow N, #md text, or
+// #tool Name {json}, with #thenhang to hang once the tool has run.
 import http from 'node:http';
 
 const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/// Start it on a free port. `cancelled` holds the prompts whose client left early.
+/// Start it on a free port. `cancelled` holds the prompts whose client left early,
+/// `systems` the system prompt that came with each prompt.
 export async function startMock() {
   const attempts = new Map();
   const cancelled = new Set();
+  const systems = new Map();
 
   const server = http.createServer(async (req, res) => {
     let raw = '';
@@ -34,6 +37,7 @@ export async function startMock() {
     let text = messages.filter((m) => m.role === 'user').pop()?.content ?? '';
     if (Array.isArray(text)) text = text.map((p) => p.text || '').join('\n');
 
+    systems.set(text, messages.find((m) => m.role === 'system')?.content || '');
     let ended = false;
     res.on('close', () => { if (!ended) cancelled.add(text); });
     const start = () => res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -47,6 +51,7 @@ export async function startMock() {
     const say = (content) => { start(); send({ content }); done(); };
 
     let m;
+    if (last.role === 'tool' && text.includes('#thenhang')) return;
     if (last.role === 'tool') return say('TOOLSAID ' + String(last.content).slice(0, 400));
     if (text.includes('#hang')) return;
     if (text.includes('#fail')) return fail('mock bad request');
@@ -84,6 +89,7 @@ export async function startMock() {
   return {
     url: `http://127.0.0.1:${server.address().port}/v1`,
     cancelled,
+    systems,
     close() { server.closeAllConnections(); server.close(); },
   };
 }

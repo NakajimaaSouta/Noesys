@@ -20,8 +20,8 @@ export function client(base, ws) {
     call,
     chat: async (settings = {}) => (await call('/api/chats', 'POST', { model: 'mock/m1', mode: 'agent', cwd: ws, permission_mode: 'ask', ...settings })).value.id,
     /// Send a message and collect the events; `answer` replies to approval requests.
-    async turn(id, text, answer) {
-      const r = await fetch(`${base}/api/chats/${id}/send`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text, rewind_to: null }) });
+    async turn(id, text, answer, rewind_to = null) {
+      const r = await fetch(`${base}/api/chats/${id}/send`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text, rewind_to }) });
       assert(r.ok, `send: HTTP ${r.status}`);
       const events = [];
       const decoder = new TextDecoder();
@@ -43,6 +43,9 @@ export function client(base, ws) {
 const tool = (name, input) => `#tool ${name} ${JSON.stringify(input)}`;
 const asked = (events) => events.some((e) => e.type === 'permission');
 const result = (events) => String(events.find((e) => e.type === 'tool_result')?.content);
+
+/// The file changes listed in a chat, oldest first.
+const changes = async (api, id) => (await api.call('/api/chats/' + id)).value.items.flatMap((i) => i.changes || []);
 
 /// These run at the same time.
 export const serverChecks = {
@@ -139,6 +142,88 @@ export const serverChecks = {
     ok(pid, result(events));
     try { process.kill(+pid); } catch { /* already gone */ }
     ok(ms < 10000, `took ${ms} ms`);
+  },
+
+  async 'Revert leaves files alone that were changed since'({ api, ws }) {
+    const [a, b] = ['revert-a.txt', 'revert-b.txt'].map((n) => path.join(ws, n));
+    fs.writeFileSync(a, 'a0');
+    fs.writeFileSync(b, 'b0');
+    const id = await api.chat({ permission_mode: 'bypass' });
+    for (const f of [a, b]) {
+      await api.turn(id, tool('Read', { file_path: f }));
+      await api.turn(id, tool('Edit', { file_path: f, old_string: '0', new_string: '1' }));
+    }
+    const [first, second] = await changes(api, id);
+    fs.writeFileSync(a, 'mine');
+    for (const c of [second, first]) await api.call(`/api/chats/${id}/changes/${c.id}`, 'POST', { undo: false });
+    deepEqual([fs.readFileSync(a, 'utf8'), fs.readFileSync(b, 'utf8')], ['mine', 'b0']);
+    // The model has to look again before it edits a reverted file.
+    match(result(await api.turn(id, tool('Edit', { file_path: b, old_string: '0', new_string: '2' }))), /Read .* before editing/);
+  },
+
+  async 'Reverting a regenerated reply also reverts the one before'({ api, ws }) {
+    const [one, two] = ['regen-1.txt', 'regen-2.txt'].map((n) => path.join(ws, n));
+    const id = await api.chat({ permission_mode: 'bypass' });
+    await api.turn(id, tool('Write', { file_path: one, content: 'x' }));
+    const index = (await api.call('/api/chats/' + id)).value.items[0].index;
+    await api.turn(id, tool('Write', { file_path: two, content: 'x' }), undefined, index);
+    // Also when the last attempt fails before it says anything.
+    await api.turn(id, '#fail', undefined, index);
+    const all = await changes(api, id);
+    equal(all.length, 1);
+    await api.call(`/api/chats/${id}/changes/${all[0].id}`, 'POST', { undo: false });
+    deepEqual([fs.existsSync(one), fs.existsSync(two)], [false, false]);
+  },
+
+  async 'A stopped reply can be reverted'({ api, ws }) {
+    const id = await api.chat({ permission_mode: 'bypass' });
+    const file = path.join(ws, 'stopped.txt');
+    const turn = api.turn(id, tool('Write', { file_path: file, content: 'x' }) + ' #thenhang');
+    for (let i = 0; i < 50 && !fs.existsSync(file); i++) await sleep(50);
+    await sleep(200);
+    await api.call(`/api/chats/${id}/stop`, 'POST');
+    await turn;
+    await api.turn(id, 'hello'); // the next message must not take the button over
+    const { items } = (await api.call('/api/chats/' + id)).value;
+    deepEqual(items.map((i) => [i.role, (i.changes || []).length]), [['user', 0], ['assistant', 1], ['user', 0], ['assistant', 0]]);
+    await api.call(`/api/chats/${id}/changes/${items[1].changes[0].id}`, 'POST', { undo: false });
+    equal(fs.existsSync(file), false);
+  },
+
+  async 'Changes made by a sub-agent can be reverted'({ api, ws }) {
+    const id = await api.chat({ permission_mode: 'bypass' });
+    await api.turn(id, tool('Agent', { description: 'write', prompt: tool('Write', { file_path: 'sub.txt', content: 'x' }) }));
+    equal(fs.existsSync(path.join(ws, 'sub.txt')), true);
+    const [c] = await changes(api, id);
+    await api.call(`/api/chats/${id}/changes/${c.id}`, 'POST', { undo: false });
+    equal(fs.existsSync(path.join(ws, 'sub.txt')), false);
+  },
+
+  async 'The model is told about reverted files'({ api, mock }) {
+    const id = await api.chat({ permission_mode: 'bypass' });
+    await api.turn(id, tool('Write', { file_path: 'told.txt', content: 'x' }));
+    const [c] = await changes(api, id);
+    const tag = 'revert note ' + Date.now();
+    await api.turn(id, tag + ' A');
+    await api.call(`/api/chats/${id}/changes/${c.id}`, 'POST', { undo: false });
+    await api.turn(id, tag + ' B');
+    await api.call(`/api/chats/${id}/changes/${c.id}`, 'POST', { undo: true });
+    await api.turn(id, tag + ' C');
+    deepEqual(['A', 'B', 'C'].map((x) => /user reverted changes[\s\S]*told\.txt/.test(mock.systems.get(`${tag} ${x}`))), [false, true, false]);
+  },
+
+  async 'Revert waits for a running reply, and goes with the chat'({ api, home }) {
+    const id = await api.chat({ permission_mode: 'bypass' });
+    await api.turn(id, tool('Write', { file_path: 'busy.txt', content: 'x' }));
+    const [c] = await changes(api, id);
+    const turn = api.turn(id, '#slow 8');
+    await sleep(300);
+    equal((await api.call(`/api/chats/${id}/changes/${c.id}`, 'POST', { undo: false })).status, 409);
+    await turn;
+    equal((await api.call(`/api/chats/${id}/changes/t_other`, 'POST', { undo: false })).status, 404);
+    equal(fs.existsSync(path.join(home, 'changes', id)), true);
+    await api.call('/api/chats/' + id, 'DELETE');
+    equal(fs.existsSync(path.join(home, 'changes', id)), false);
   },
 
   async 'Other websites cannot use the API'({ base }) {

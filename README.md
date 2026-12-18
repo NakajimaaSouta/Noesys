@@ -180,6 +180,13 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
   inline card: Allow, Always allow (for this chat), or Deny with an instruction
   for the model. The task list appears above the composer.
 - **Chat mode** is a plain conversation with no tools.
+- **Revert** a reply's file changes: a reply that changed files lists them, and
+  *Revert* puts them back (files it created are deleted) after showing what happens
+  to each. A file changed since is left as it is, so revert the latest reply first.
+  *Undo revert* brings the changes back. Covers Write, Edit and GenerateImage, also
+  by sub-agents; not what commands or MCP tools change. Reverting a regenerated reply
+  also reverts the one it replaced. Lumen keeps the copies in `~/.lumen/changes` for
+  30 days; they are not part of backups.
 - Edit a past message to rewind and resend from there, regenerate the last reply,
   stop a running reply (Esc), attach text files, copy messages or code blocks.
 - **Images in**: attach, paste or drop PNG, JPEG, GIF or WebP images (up to 10 per
@@ -290,6 +297,7 @@ src/
   agent.rs           agent loop, system prompt, compaction, sub-agents
   tools/             fs.rs, shell.rs, web.rs, mod.rs (specs + dispatch)
   permissions.rs     ask / accept-edits / bypass + allow/deny rules
+  changes.rs         copies of changed files, for Revert
   repl.rs            interactive loop and slash commands
   server.rs          HTTP server, auth/host guard, OpenAI-compatible gateway
   webui.rs           web UI API: chats, streaming turns, approvals, connections
