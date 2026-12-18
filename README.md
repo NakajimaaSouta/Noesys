@@ -57,7 +57,7 @@ checks to `page-checks.mjs` and API checks to `server-checks.mjs`.
 
 ```powershell
 winget install JRSoftware.InnoSetup      # once
-.\installer.ps1                          # -> .\dist\Lumen-0.1.2-Setup.exe
+.\installer.ps1                          # -> .\dist\Lumen-0.1.3-Setup.exe
 ```
 
 `installer.ps1` runs the release build and then compiles
@@ -65,7 +65,7 @@ winget install JRSoftware.InnoSetup      # once
 user into `%LOCALAPPDATA%\Programs\Lumen` (no admin prompt; an all-users install is
 offered in the dialog), adds Start Menu and optional desktop shortcuts, and
 registers an uninstaller that can also delete `~/.lumen`. It warns when the
-WebView2 Runtime is missing. The current packaged build is version 0.1.2.
+WebView2 Runtime is missing. The current packaged build is version 0.1.3.
 
 ## Configure
 
