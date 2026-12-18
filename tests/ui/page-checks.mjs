@@ -1,0 +1,521 @@
+// Checks of the web page. Each one starts with a freshly loaded page and default
+// settings. Functions given to `page.run` run inside the page: they see the
+// page's own globals (`S`, `api`, `md`, ...) and the helpers `T` of browser.mjs.
+import assert from 'node:assert/strict';
+
+const { deepEqual, equal, ok, match } = assert;
+
+export const pageChecks = {
+  // ---- What the model writes
+
+  async 'Model text cannot add scripts or attributes'({ page }) {
+    const bad = await page.run(() => {
+      const allowed = ['class', 'href', 'target', 'rel', 'alt', 'title', 'data-src', 'style', 'type', 'data-copy-code', 'start'];
+      const inputs = [
+        '![a https://x/onerror=window.__x=1// b](/api/images/img_x.png)',
+        '[https://a/onmouseover=1 x](https://b)',
+        '![`"onerror=1`](/api/images/img_x.png)',
+        '![ https://x/"onerror=alert(1) ](/api/images/img_x.png)',
+        '[a](https://x/*onclick=1*)',
+        '[a *b](https://x/*c) https://q/*onload=1*',
+        '\u00000\u0000 `<img src=x onerror=1>`',
+        '<img src=x onerror=1>',
+        '[x](javascript:alert(1))',
+        '[_ https://x/style=a_ ](https://y/_onclick=1_)',
+      ];
+      return inputs.filter((s) => [...T.html(s).querySelectorAll('*')].some((e) =>
+        [...e.attributes].some((a) => !allowed.includes(a.name))
+        || (e.tagName === 'A' && e.querySelector('a'))
+        || /^javascript/i.test(e.getAttribute('href') || '')));
+    });
+    deepEqual(bad, []);
+  },
+
+  async 'A script in a reply does not run'({ page }) {
+    const ran = await page.run(async () => {
+      window.__x = 0;
+      await T.open(await T.chat('#md ![a https://x/onerror=window.__x=1// b](/api/images/img_x.png)'));
+      await T.sleep(700);
+      return window.__x;
+    });
+    equal(ran, 0);
+  },
+
+  async 'Markdown: text styles, lists, tables'({ page }) {
+    const r = await page.run(() => ({
+      styles: md('**b** *i* ~~d~~ `c` __x__ _y_'),
+      lists: md('- a\n- b\n\n1. x\n2. y'),
+      nested: T.html('- a\n  - b\n- c').querySelectorAll('ul ul li').length,
+      table: [...T.html('| a | b |\n|---|--:|\n| 1 | 2 |').querySelectorAll('td')].map((e) => e.innerText ?? e.textContent),
+      lines: md('one\ntwo'),
+    }));
+    match(r.styles, /<strong>b<\/strong> <em>i<\/em> <del>d<\/del> <code>c<\/code> <strong>x<\/strong> <em>y<\/em>/);
+    equal(r.lists, '<ul><li>a</li><li>b</li></ul><ol><li>x</li><li>y</li></ol>');
+    equal(r.nested, 1);
+    deepEqual(r.table, ['1', '2']);
+    match(r.lines, /one<br>two/);
+  },
+
+  async 'Markdown: links keep their address'({ page }) {
+    const links = await page.run(() => ['see https://h/a_b_c/d*e*f.', '[w](https://en.org/Foo_(bar))', '[w](https://h/x "T")', '(https://h/p(1))', 'https://h/?a=1&b=2', '**bold [l](https://h/_a_)**']
+      .map((s) => T.html(s).querySelector('a')?.getAttribute('href')));
+    deepEqual(links, ['https://h/a_b_c/d*e*f', 'https://en.org/Foo_(bar)', 'https://h/x', 'https://h/p(1)', 'https://h/?a=1&b=2', 'https://h/_a_']);
+  },
+
+  async 'Markdown: code blocks end where they should'({ page }) {
+    const blocks = await page.run(() => ['```\n```js\nx\n```\nafter', '````md\n```\na\n```\n````\nz'].map((s) => T.html(s).querySelectorAll('.code').length));
+    deepEqual(blocks, [1, 1]);
+  },
+
+  async 'Markdown: very deep nesting does not crash'({ page }) {
+    const ms = await page.run(() => {
+      const t0 = performance.now();
+      md('>'.repeat(6000) + ' x');
+      md('- '.repeat(3000) + 'x');
+      return performance.now() - t0;
+    });
+    ok(ms < 5000, `took ${ms} ms`);
+  },
+
+  async 'Odd tool input does not break the thread'({ page }) {
+    await page.run(async () => {
+      S.draft.permission_mode = 'bypass';
+      await send('#tool Edit {"file_path":"x.txt","old_string":"a","new_string":5}');
+      S.ui.expand_details = true;
+      renderThread();
+      applyEvent({ parts: [] }, { type: 'tool_call', id: '1', name: 'TodoWrite', input: { todos: [null] } });
+      renderTodos();
+    });
+  },
+
+  // ---- Replies: errors, Stop, switching
+
+  async 'A failed reply keeps its error on screen'({ page }) {
+    const boxes = await page.run(async () => {
+      await send('#fail');
+      await T.sleep(600);
+      return [...document.querySelectorAll('.error-box')].map((e) => e.innerText);
+    });
+    equal(boxes.length, 1);
+    match(boxes[0], /mock bad request/);
+  },
+
+  async 'Stop keeps the partial reply and says so'({ page }) {
+    const r = await page.run(async () => {
+      const turn = send('#slow 60');
+      await T.until(() => /w5/.test(T.thread()), 'the reply to start');
+      $('#stop').click();
+      await turn;
+      await T.sleep(400);
+      return { text: T.thread(), busy: S.busy };
+    });
+    match(r.text, /w5/);
+    match(r.text, /stopped|interrupted/i);
+    equal(r.busy, false);
+  },
+
+  async 'A retried reply does not repeat its text'({ page }) {
+    const repeated = await page.run(async () => {
+      let seen = false;
+      const timer = setInterval(() => { if (T.thread().split('ONCE').length > 2) seen = true; }, 20);
+      await send('#flaky page ' + Date.now());
+      clearInterval(timer);
+      return seen;
+    });
+    equal(repeated, false);
+  },
+
+  async 'Switching away and back follows the running reply'({ page }) {
+    const r = await page.run(async () => {
+      const other = await T.chat('BBB');
+      send('#slow 35');
+      await T.until(() => /w4/.test(T.thread()), 'the reply to start');
+      const id = S.chat.id;
+      await T.open(other);
+      const clean = !/w4/.test(T.thread()) && !S.busy;
+      await T.open(id);
+      await T.until(() => S.busy && /w5/.test(T.thread()), 'the reply to continue');
+      await T.until(() => !S.busy, 'the reply to end');
+      await T.sleep(300);
+      return { clean, complete: /w34/.test(T.thread()), copies: T.thread().split('w10 ').length - 1 };
+    });
+    deepEqual(r, { clean: true, complete: true, copies: 1 });
+  },
+
+  async 'The last chat opened wins over a slower one'({ page }) {
+    const r = await page.run(async () => {
+      const a = await T.chat('AAA'), b = await T.chat('BBB');
+      T.rules.push([new RegExp(`GET /api/chats/${a}$`), { delay: 700 }]);
+      location.hash = '#/c/' + a;
+      await T.sleep(100);
+      location.hash = '#/c/' + b;
+      await T.sleep(1200);
+      const lastWins = S.chat.id === b;
+      location.hash = '#/c/' + a;
+      await T.sleep(100);
+      newChat();
+      await T.sleep(1000);
+      return { lastWins, newChatStays: !S.chat };
+    });
+    deepEqual(r, { lastWins: true, newChatStays: true });
+  },
+
+  async 'A slow project page does not replace the chat'({ page }) {
+    const view = await page.run(async () => {
+      const p = await api('/api/projects', { method: 'POST', body: { name: 'P' } });
+      T.rules.push([/GET \/api\/projects\/p/, { delay: 600 }]);
+      location.hash = '#/p/' + p.id;
+      await T.sleep(100);
+      newChat();
+      await T.sleep(900);
+      return S.view;
+    });
+    equal(view, 'chat');
+  },
+
+  // ---- Sending
+
+  async 'Sending again during a reply sends nothing twice'({ page }) {
+    const r = await page.run(async () => {
+      T.submit('#slow 10');
+      for (let i = 0; i < 5; i++) { T.submit('again ' + i); await T.sleep(60); }
+      await T.until(() => S.chat && !S.busy, 'the reply to end');
+      await T.sleep(300);
+      return { sent: S.items.filter((x) => x.role === 'user').length, typed: $('#input').value };
+    });
+    deepEqual(r, { sent: 1, typed: 'again 4' });
+  },
+
+  async 'A quick double send makes one chat'({ page }) {
+    const r = await page.run(async () => {
+      T.rules.push([/POST \/api\/chats$/, { delay: 400 }]);
+      const before = (await api('/api/chats')).length;
+      T.submit('one');
+      T.submit('two');
+      await T.sleep(1500);
+      return { made: (await api('/api/chats')).length - before, typed: $('#input').value };
+    });
+    deepEqual(r, { made: 1, typed: 'two' });
+  },
+
+  async 'Opening another chat while a message is sent'({ page }) {
+    const r = await page.run(async () => {
+      const b = await T.chat('BBB');
+      T.rules.push([/POST \/api\/chats$/, { delay: 600 }]);
+      T.submit('background message');
+      await T.sleep(100);
+      location.hash = '#/c/' + b;
+      await T.sleep(1600);
+      const list = await api('/api/chats');
+      return { stayed: S.chat?.id === b, busy: S.busy, sent: list.some((c) => c.title.startsWith('background')) };
+    });
+    deepEqual(r, { stayed: true, busy: false, sent: true });
+  },
+
+  async 'A failed send keeps the text and attachments'({ page }) {
+    const r = await page.run(async () => {
+      await T.open(await T.chat('x'));
+      S.attachments = [{ name: 'n.txt', text: 'hello' }];
+      renderAttachments();
+      T.rules.push([/send$/, { status: 409 }]);
+      T.submit('look');
+      await T.sleep(700);
+      return { attachments: S.attachments.length, typed: $('#input').value };
+    });
+    deepEqual(r, { attachments: 1, typed: 'look' });
+  },
+
+  // ---- Approvals
+
+  async 'The approval card shows the whole command'({ page }) {
+    const card = await page.run(async () => {
+      const turn = send('#tool Bash ' + JSON.stringify({ command: 'echo safe\nSet-Content evil.txt x' }));
+      await T.until(() => $('.perm'), 'the approval card');
+      const text = $('.perm').innerText;
+      T.button('.perm', 'Deny').click();
+      await turn;
+      return text;
+    });
+    match(card, /echo safe/);
+    match(card, /Set-Content evil\.txt x/);
+  },
+
+  async 'An approval that fails to arrive can be given again'({ page }) {
+    const result = await page.run(async () => {
+      const turn = send('#tool Bash ' + JSON.stringify({ command: 'echo GOT_THROUGH' }));
+      await T.until(() => $('.perm'), 'the approval card');
+      T.rules.push([/approvals/, { status: 500 }]);
+      T.button('.perm', 'Allow').click();
+      await T.sleep(400);
+      T.rules.length = 0;
+      const again = T.button('.perm', 'Allow');
+      if (!again) { $('#stop').click(); await turn; return 'the card was closed'; }
+      again.click();
+      await turn;
+      return T.thread();
+    });
+    match(result, /TOOLSAID[\s\S]*GOT_THROUGH/);
+  },
+
+  async '"Never ask" does not carry over to new chats'({ page }) {
+    await page.run(() => setField('permission_mode', 'bypass'));
+    await page.load();
+    equal(await page.run(() => S.draft.permission_mode), 'ask');
+  },
+
+  // ---- Images
+
+  async 'Regenerate is not offered for a failed image'({ page }) {
+    const r = await page.run(async () => {
+      const id = await T.chat('keep me');
+      await T.open(id);
+      await generateImage('a cat');
+      await T.sleep(300);
+      return { offered: !!$('[title=Regenerate]'), error: !!$('.error-box') };
+    });
+    deepEqual(r, { offered: false, error: true });
+  },
+
+  async 'A running image does not block other chats'({ page }) {
+    const r = await page.run(async () => {
+      const b = await T.chat('BBB');
+      await T.open(await T.chat('x'));
+      const image = generateImage('#imgslow');
+      await T.sleep(300);
+      newChat();
+      const locked = S.busy;
+      await T.open(b);
+      const turn = send('#slow 50');
+      await image;
+      const streaming = !!S.streamItem && S.busy;
+      $('#stop').click();
+      await turn;
+      return { locked, streaming };
+    });
+    deepEqual(r, { locked: false, streaming: true });
+  },
+
+  async 'An image finishes after a reload'({ page }) {
+    const id = await page.run(async () => {
+      const id = await T.chat('x');
+      await T.open(id);
+      generateImage('#imgslow');
+      await T.sleep(300);
+      return id;
+    });
+    await page.load('#/c/' + id);
+    const shown = await page.run(async () => {
+      await T.until(() => S.busy, 'the chat to show it is busy', 1500);
+      await T.until(() => !S.busy, 'the image to finish');
+      await T.sleep(300);
+      return !!$('.gen-img');
+    });
+    equal(shown, true);
+  },
+
+  // ---- Settings and stored state
+
+  async 'Every settings tab has content'({ page }) {
+    const r = await page.run(async () => {
+      openSettings();
+      const keys = [...document.querySelectorAll('.st-tabs button')].map((b) => b.dataset.k);
+      const empty = [];
+      for (const k of keys) {
+        $(`.st-tabs [data-k=${k}]`).click();
+        try { await T.until(() => $('.st-body').innerText.trim().length >= 30, k, 2000); } catch { empty.push(k); }
+      }
+      return { tabs: keys.length, empty };
+    });
+    ok(r.tabs >= 5, `${r.tabs} tabs`);
+    deepEqual(r.empty, []);
+  },
+
+  async 'A slow settings tab does not mix into another'({ page }) {
+    const text = await page.run(async () => {
+      T.rules.push([/GET \/api\/connections$/, { delay: 400 }]);
+      openSettings('connections');
+      await T.sleep(60);
+      $('.st-tabs [data-k=about]').click();
+      await T.sleep(800);
+      return $('.st-body').innerText;
+    });
+    match(text, /Keyboard/);
+    ok(!/OpenAI API/.test(text), 'the Connections tab is shown too');
+  },
+
+  async 'MCP arguments survive the edit form'({ page }) {
+    const args = ['npx', 'C:\\my dir\\', 'a"b', "it's", '', '--x=a b', 'a "b" c\'d'];
+    deepEqual(await page.run((a) => splitArgs(joinArgs(a)), args), args);
+  },
+
+  async '"Set as default" is used for new chats'({ page }) {
+    await page.run(async () => {
+      await setField('model', 'mock/m1');
+      await T.open(await T.chat('x', { model: 'mock/m2' }));
+      $('#set-default').click();
+      await T.until(() => S.info.default_model === 'mock/m2', 'the new default');
+    });
+    const sameTab = await page.run(() => { newChat(); return S.draft.model; });
+    await page.load();
+    deepEqual([sameTab, await page.run(() => S.draft.model)], ['mock/m2', 'mock/m2']);
+  },
+
+  async 'A damaged saved draft does not blank the page'({ page }) {
+    await page.run(() => localStorage.setItem('lumen.draft', '{bad'));
+    await page.load();
+    equal(await page.run(() => !!$('.hero')), true);
+  },
+
+  async 'Quick Agent/Chat clicks end in the last one'({ page }) {
+    const r = await page.run(async () => {
+      const id = await T.chat('x');
+      await T.open(id);
+      T.rules.push([/PATCH/, { delay: 250 }]);
+      $('#mode-seg [data-mode=chat]').click();
+      await T.sleep(30);
+      $('#mode-seg [data-mode=agent]').click();
+      await T.sleep(1100);
+      return { shown: $('#mode-seg .on').dataset.mode, saved: (await api('/api/chats/' + id)).meta.mode };
+    });
+    deepEqual(r, { shown: 'agent', saved: 'agent' });
+  },
+
+  async 'Only one sign-in dialog at a time'({ page }) {
+    const dialogs = await page.run(async () => {
+      T.rules.push([/GET/, { status: 401 }]);
+      for (let i = 0; i < 4; i++) api('/api/info').catch(() => {});
+      await T.sleep(400);
+      return document.querySelectorAll('#modal-root .modal').length;
+    });
+    equal(dialogs, 1);
+  },
+
+  // ---- Controls
+
+  async 'Sidebar, composer and header buttons work'({ page }) {
+    const r = await page.run(async () => {
+      const r = {};
+      const click = async (q) => { $(q).click(); await T.sleep(120); };
+      const modal = () => { const t = $('#modal-root h2')?.innerText; $('#modal-root').innerHTML = ''; return t; };
+      const menu = () => { const t = $('#menu-root').innerText.split('\n')[0]; closeMenu(); return t; };
+      await click('.ws-main'); r.workspace = modal();
+      await click('.ws-switch'); r.switchWorkspace = modal();
+      await click('#cwd-btn'); r.folder = modal();
+      await click('#settings-btn'); r.settings = modal();
+      await click('#perm-btn'); r.permission = menu();
+      await click('#plus'); r.plus = menu();
+      await click('#user-btn'); r.user = menu();
+      await click('#model-btn'); r.model = !!$('.model-menu'); closeMenu();
+      await click('#collapse'); r.collapsed = document.body.classList.contains('sb-closed');
+      await click('#expand'); r.expanded = !document.body.classList.contains('sb-closed');
+      await T.open(await T.chat('buttons'));
+      await loadChats();
+      await click('#chat-menu'); r.chatMenu = menu();
+      await click('.chat-item.active .pin-btn');
+      await T.until(() => S.chat.pinned, 'the chat to be pinned');
+      await click('#new-chat'); r.newChat = !S.chat;
+      await click('#nav-projects'); await T.until(() => S.view === 'projects', 'the projects page');
+      return r;
+    });
+    deepEqual(r, {
+      workspace: 'Working folder', switchWorkspace: 'Working folder', folder: 'Working folder', settings: 'Settings',
+      permission: 'When should the agent ask?', plus: 'Upload files', user: 'Settings', model: true,
+      collapsed: true, expanded: true, chatMenu: 'Rename', newChat: true,
+    });
+  },
+
+  async 'The theme button goes through all three themes'({ page }) {
+    const themes = await page.run(async () => {
+      const seen = [];
+      for (let i = 0; i < 3; i++) { $('#theme-btn').click(); await T.sleep(120); seen.push(document.documentElement.dataset.theme); }
+      return seen;
+    });
+    deepEqual(themes, ['oled', 'light', 'dark']);
+  },
+
+  async 'Keyboard shortcuts'({ page }) {
+    const r = await page.run(async () => {
+      const r = {};
+      const key = (k, o = {}) => document.dispatchEvent(new KeyboardEvent('keydown', { key: k, ctrlKey: true, bubbles: true, cancelable: true, ...o }));
+      const closed = () => document.body.classList.contains('sb-closed');
+      await T.open(await T.chat('x'));
+      key('n'); r.newChat = !S.chat;
+      key('k'); r.focus = document.activeElement.id;
+      key('P', { shiftKey: true }); await T.sleep(300); r.projects = S.view;
+      key('O', { shiftKey: true }); r.newChatToo = S.view;
+      const before = closed();
+      key('S', { shiftKey: true }); r.sidebar = closed() !== before;
+      openSettings(); key('Escape', { ctrlKey: false }); r.escape = !$('.modal');
+      document.dispatchEvent(new Event('keydown', { bubbles: true })); // autofill sends these
+      return r;
+    });
+    deepEqual(r, { newChat: true, focus: 'search', projects: 'projects', newChatToo: 'chat', sidebar: true, escape: true });
+  },
+
+  async 'Search shows current and real matches'({ page }) {
+    const r = await page.run(async () => {
+      await T.chat('zebra text');
+      await T.chat('something else');
+      const type = (v) => { $('#search').value = v; $('#search').dispatchEvent(new Event('input')); };
+      type('zebra');
+      await T.until(() => S.chats.length > 0 && S.chats.every((c) => /zebra/.test(c.title)), 'the matches');
+      // An older, slower answer must not replace a newer one.
+      T.rules.push([/q=zeb$/, { delay: 600 }]);
+      S.search = 'zeb'; loadChats();
+      await T.sleep(50);
+      S.search = ''; await loadChats();
+      await T.sleep(800);
+      return { current: S.chats.length === (await api('/api/chats')).length, fileWords: (await api('/api/chats?q=messages')).length };
+    });
+    deepEqual(r, { current: true, fileWords: 0 });
+  },
+
+  async 'An archived chat offers Unarchive'({ page }) {
+    const menu = await page.run(async () => {
+      const id = await T.chat('old');
+      await api('/api/chats/' + id, { method: 'PATCH', body: { archived: true } });
+      await T.open(id);
+      $('#chat-menu').click();
+      return $('#menu-root').innerText;
+    });
+    match(menu, /Unarchive/);
+  },
+
+  async 'Copy works twice in a row and without a clipboard'({ page }) {
+    const stuck = await page.run(async () => {
+      const b = document.createElement('button');
+      b.innerHTML = ICON.copy;
+      const before = b.innerHTML;
+      document.body.append(b);
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText: async () => {} }, configurable: true });
+      copyText('x', b);
+      await T.sleep(50);
+      copyText('x', b);
+      await T.sleep(1500);
+      const stuck = b.innerHTML !== before;
+      Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+      copyText('x', null);
+      return stuck;
+    });
+    equal(stuck, false);
+  },
+
+  async 'At 125% scale everything stays in the window'({ page }) {
+    const r = await page.run(async () => {
+      const box = (q) => $(q).getBoundingClientRect();
+      S.ui.ui_scale = 1.25;
+      applyUi();
+      await T.sleep(200);
+      $('#model-btn').click();
+      await T.sleep(300);
+      const menuOffset = Math.round(Math.abs(box('#menu-root > *').left - box('#model-btn').left));
+      closeMenu();
+      const app = box('#app').bottom <= innerHeight + 1;
+      openSettings();
+      await T.sleep(300);
+      return { menuOffset, app, settings: box('.modal').bottom <= innerHeight };
+    });
+    ok(r.menuOffset <= 2, `the menu is ${r.menuOffset} px off`);
+    deepEqual([r.app, r.settings], [true, true]);
+  },
+};

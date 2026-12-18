@@ -40,6 +40,19 @@ Requires Rust (`rustup`, GNU toolchain) and MinGW-w64 at `~/winlibs` (WinLibs):
 With Visual Studio Build Tools installed you can instead use the MSVC toolchain and
 plain `cargo build --release`. On macOS/Linux: `cargo build --release`.
 
+### Test the web UI
+
+```powershell
+.\test-ui.ps1                 # all tests, about half a minute after the build
+.\test-ui.ps1 -Only approval  # only tests whose name contains "approval"
+```
+
+Needs Node.js 22 or newer and Chrome or Edge (`LUMEN_TEST_BROWSER` can name another
+Chromium). The tests click through the real page in a headless browser and call the
+API behind it, against a pretend model provider and a temporary `LUMEN_HOME`: your
+chats, settings and keys are not used. They are in [tests/ui](tests/ui): add page
+checks to `page-checks.mjs` and API checks to `server-checks.mjs`.
+
 ## Installer (Windows)
 
 ```powershell
@@ -282,4 +295,5 @@ src/
   webui.rs           web UI API: chats, streaming turns, approvals, connections
   webui/             index.html, app.js, app.css, icon.svg (embedded in the binary)
   session.rs         ~/.lumen/sessions persistence
+tests/ui/            web UI tests (run with test-ui.ps1)
 ```

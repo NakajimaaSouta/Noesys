@@ -1,0 +1,89 @@
+// A pretend OpenAI-compatible provider. Words in the last user message choose
+// what it does: #hang, #fail, #empty, #flaky, #slow N, #tool Name {json}, #md text.
+import http from 'node:http';
+
+const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/// Start it on a free port. `cancelled` holds the prompts whose client left early.
+export async function startMock() {
+  const attempts = new Map();
+  const cancelled = new Set();
+
+  const server = http.createServer(async (req, res) => {
+    let raw = '';
+    for await (const part of req) raw += part;
+    const json = (status, value) => {
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(value));
+    };
+    const fail = (message) => json(400, { error: { message } });
+
+    if (req.url.endsWith('/models')) return json(200, { data: [{ id: 'm1' }, { id: 'm2' }] });
+    if (req.url.endsWith('/images/generations')) {
+      if (!raw.includes('#imgslow')) return fail('mock image failure');
+      await sleep(2500);
+      return json(200, { data: [{ b64_json: PIXEL }] });
+    }
+    if (!req.url.endsWith('/chat/completions')) return json(404, {});
+
+    const { messages } = JSON.parse(raw);
+    // Real providers refuse this too.
+    if (messages.some((m) => m.role === 'assistant' && m.content === null && !m.tool_calls)) return fail('assistant content is null');
+    const last = messages[messages.length - 1];
+    let text = messages.filter((m) => m.role === 'user').pop()?.content ?? '';
+    if (Array.isArray(text)) text = text.map((p) => p.text || '').join('\n');
+
+    let ended = false;
+    res.on('close', () => { if (!ended) cancelled.add(text); });
+    const start = () => res.writeHead(200, { 'content-type': 'text/event-stream' });
+    const send = (delta, finish_reason = null) => res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
+    const done = (reason = 'stop') => {
+      send({}, reason);
+      res.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 5 } })}\n\ndata: [DONE]\n\n`);
+      ended = true;
+      res.end();
+    };
+    const say = (content) => { start(); send({ content }); done(); };
+
+    let m;
+    if (last.role === 'tool') return say('TOOLSAID ' + String(last.content).slice(0, 400));
+    if (text.includes('#hang')) return;
+    if (text.includes('#fail')) return fail('mock bad request');
+    if (text.includes('#empty')) { start(); return done(); }
+    if (text.includes('#flaky')) {
+      // The first attempt breaks off after some text; the retry works.
+      const n = (attempts.get(text) || 0) + 1;
+      attempts.set(text, n);
+      start();
+      send({ content: 'ONCE ' });
+      await sleep(200);
+      if (n === 1) { ended = true; return res.destroy(); }
+      send({ content: 'OK' });
+      return done();
+    }
+    if ((m = /#tool (\w+) (\{[\s\S]*\})/.exec(text))) {
+      start();
+      send({ tool_calls: [{ index: 0, id: 'call_' + Date.now(), function: { name: m[1], arguments: m[2] } }] });
+      return done('tool_calls');
+    }
+    if ((m = /#slow (\d+)/.exec(text))) {
+      start();
+      for (let i = 0; i < +m[1]; i++) {
+        if (res.destroyed) return;
+        send({ content: `w${i} ` });
+        await sleep(100);
+      }
+      return done();
+    }
+    if ((m = /#md ([\s\S]*)/.exec(text))) return say(m[1]);
+    say('echo: ' + text.slice(0, 200));
+  });
+
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  return {
+    url: `http://127.0.0.1:${server.address().port}/v1`,
+    cancelled,
+    close() { server.closeAllConnections(); server.close(); },
+  };
+}
