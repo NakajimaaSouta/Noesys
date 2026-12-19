@@ -412,6 +412,56 @@ export const pageChecks = {
     ok(!/The reply says/.test(r.after), 'the words are true by now');
   },
 
+  // The real picker would open on the screen of whoever runs the tests: the answers are made up.
+  async 'The working folder is chosen in the system\'s folder picker'({ page, ws }) {
+    const a = path.join(ws, 'pick-a'), b = path.join(ws, 'pick-b');
+    for (const d of [a, b]) fs.mkdirSync(d);
+    const r = await page.run(async (a, b) => {
+      const real = window.fetch, asked = [];
+      let answer;
+      window.fetch = (url, o) => {
+        if (url !== '/api/pick-folder') return real(url, o);
+        asked.push(JSON.parse(o.body).start);
+        return Promise.resolve(answer).then((v) => new Response('  ' + JSON.stringify(v), { headers: { 'content-type': 'application/json' } }));
+      };
+      S.info.folder_picker = true;
+      const before = workspaceCwd();
+      answer = { path: null };
+      $('#cwd-btn').click(); await T.sleep(80);
+      const cancelled = workspaceCwd() === before && !$('#modal-root h2');
+      answer = { path: a };
+      $('.ws-main').click();
+      await T.until(() => workspaceCwd() === a, 'the folder of the new chat');
+      // In a chat the choice is saved with it.
+      const id = await T.chat('hi', { cwd: a });
+      await T.open(id);
+      answer = { path: b };
+      $('#panel [data-k="folder"]').click();
+      await T.until(() => S.chat.cwd === b, 'the folder of the chat');
+      await saving;
+      const saved = (await api('/api/chats/' + id)).meta.cwd === b;
+      // A choice that comes after the chat was left changes nothing.
+      let done;
+      answer = new Promise((r) => { done = r; });
+      $('#cwd-btn').click();
+      newChat();
+      const other = workspaceCwd();
+      done({ path: a }); await T.sleep(120);
+      const late = workspaceCwd() === other && (await api('/api/chats/' + id)).meta.cwd === b;
+      answer = { error: 'the folder picker did not open: x' };
+      $('#cwd-btn').click();
+      await T.until(() => /did not open/.test(document.body.innerText), 'the message');
+      // Forms keep their field and get a button.
+      editMcp(null, () => {});
+      answer = { path: a };
+      T.button('.modal', 'Browse…').click();
+      await T.until(() => [...document.querySelectorAll('.modal input')].some((i) => i.value === a), 'the field');
+      window.fetch = real;
+      return { cancelled, saved, late, first: asked[0] === before, inChat: asked[2] };
+    }, a, b);
+    deepEqual(r, { cancelled: true, saved: true, late: true, first: true, inChat: a });
+  },
+
   async 'The side panel shows the folder, the context and what changed'({ page, ws }) {
     const cwd = path.join(ws, 'panel');
     fs.mkdirSync(path.join(cwd, '.git'), { recursive: true });
@@ -652,6 +702,7 @@ export const pageChecks = {
       const click = async (q) => { $(q).click(); await T.sleep(120); };
       const modal = () => { const t = $('#modal-root h2')?.innerText; $('#modal-root').innerHTML = ''; return t; };
       const menu = () => { const t = $('#menu-root').innerText.split('\n')[0]; closeMenu(); return t; };
+      S.info.folder_picker = false; // as from another computer: the path is typed
       await click('.ws-main'); r.workspace = modal();
       await click('.ws-switch'); r.switchWorkspace = modal();
       await click('#cwd-btn'); r.folder = modal();

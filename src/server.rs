@@ -78,6 +78,16 @@ fn is_loopback_host(host: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
 }
 
+/// Did the page that sent this come from a loopback address, so from this computer?
+pub fn asked_locally(headers: &HeaderMap) -> bool {
+    let host = headers.get("host").and_then(|h| h.to_str().ok()).unwrap_or("");
+    let name = match host.split_once(']') {
+        Some((v6, _)) => format!("{v6}]"),
+        None => host.split(':').next().unwrap_or("").to_string(),
+    };
+    is_loopback_host(&name)
+}
+
 /// Did a page of another site send this request? Browsers let any page POST to
 /// 127.0.0.1 without reading the answer, which is enough to change settings,
 /// restore a backup or start a turn. Programs send neither header.
@@ -100,16 +110,8 @@ fn cross_site(headers: &HeaderMap) -> bool {
 /// - when serve.api_key is set, requires `Authorization: Bearer <key>`.
 async fn guard(State(st): State<Shared>, req: HttpRequest, next: Next) -> Response {
     let cfg = st.config();
-    if is_loopback_host(&cfg.serve.host) {
-        let host = req.headers().get("host").and_then(|h| h.to_str().ok()).unwrap_or("");
-        let name = if host.starts_with('[') {
-            host.split(']').next().map(|s| format!("{s}]")).unwrap_or_default()
-        } else {
-            host.split(':').next().unwrap_or("").to_string()
-        };
-        if !is_loopback_host(&name) {
-            return err(StatusCode::FORBIDDEN, "host not allowed");
-        }
+    if is_loopback_host(&cfg.serve.host) && !asked_locally(req.headers()) {
+        return err(StatusCode::FORBIDDEN, "host not allowed");
     }
     let path = req.uri().path();
     let protected = path.starts_with("/api/") || path.starts_with("/v1/");
@@ -351,6 +353,9 @@ mod tests {
     fn pages_of_other_sites_are_recognised() {
         let h = |pairs: &[(&'static str, &'static str)]| pairs.iter().map(|(k, v)| (k.parse().unwrap(), v.parse().unwrap())).collect::<HeaderMap>();
         let host = ("host", "127.0.0.1:4141");
+        for (name, local) in [("127.0.0.1:4141", true), ("localhost", true), ("[::1]:4141", true), ("192.168.1.5:4141", false), ("127.0.0.1.evil.example", false), ("[::2]:4141", false), ("", false)] {
+            assert_eq!(asked_locally(&h(&[("host", name)])), local, "{name}");
+        }
         assert!(!cross_site(&h(&[host])));
         assert!(!cross_site(&h(&[host, ("origin", "http://127.0.0.1:4141")])));
         assert!(!cross_site(&h(&[host, ("sec-fetch-site", "same-origin")])));

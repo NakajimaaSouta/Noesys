@@ -601,9 +601,30 @@ function renderWorkspace() {
       onclick: (e) => { e.stopPropagation(); chooseWorkspace(); } }));
 }
 
+/// Choose a folder in the system's own window; null when cancelled.
+async function pickFolder(start) {
+  try {
+    const r = await api('/api/pick-folder', { method: 'POST', body: { start: start || '' } });
+    if (r.error) throw new Error(r.error);
+    return r.path;
+  } catch (e) { toast(e.message, true); return null; }
+}
+
+/// A field for a folder's path, with a button that opens the picker.
+function folderField(input) {
+  if (!(S.info && S.info.folder_picker)) return input;
+  return h('div', { class: 'folder-field' }, input, h('button', { type: 'button', class: 'btn', onclick: async () => {
+    const v = await pickFolder(input.value.trim() || workspaceCwd());
+    if (v) input.value = v;
+  } }, 'Browse…'));
+}
+
 async function chooseWorkspace() {
-  const v = await prompt2('Working folder', 'Folder path', workspaceCwd(), 'The agent reads, edits and runs commands in this folder.');
-  if (!v || !v.trim()) return;
+  const id = S.chat && S.chat.id, nav = S.nav;
+  // From another computer the picker would open on the wrong screen: type the path.
+  const v = S.info && S.info.folder_picker ? await pickFolder(workspaceCwd())
+    : await prompt2('Working folder', 'Folder path', workspaceCwd(), 'The agent reads, edits and runs commands in this folder.');
+  if (!v || !v.trim() || id !== (S.chat && S.chat.id) || nav !== S.nav) return; // meant for the chat it was opened from
   const next = v.trim();
   if (S.chat) await setField('cwd', next);
   else { S.draft.cwd = next; renderHeader(); renderThread(); }
@@ -3259,7 +3280,7 @@ function editProjectDefaults() {
   } },
     h('div', { class: 'field' }, h('label', {}, 'Mode'), mode),
     h('div', { class: 'field' }, h('label', {}, 'Model'), model, h('div', { class: 'help' }, 'Leave empty to use your default model.')),
-    h('div', { class: 'field' }, h('label', {}, 'Working folder'), cwd, h('div', { class: 'help' }, 'Agent chats in this project read, edit and run code here. Leave empty for the server\'s folder.')),
+    h('div', { class: 'field' }, h('label', {}, 'Working folder'), folderField(cwd), h('div', { class: 'help' }, 'Agent chats in this project read, edit and run code here. Leave empty for the server\'s folder.')),
     h('div', { class: 'modal-actions' },
       h('button', { type: 'button', class: 'btn', onclick: () => m.close() }, 'Cancel'),
       h('button', { type: 'submit', class: 'btn primary' }, 'Save'))), { small: true });
@@ -3711,7 +3732,7 @@ function editMcp(s, after) {
   const stdioBox = h('div', {},
     h('div', { class: 'field' }, h('label', {}, 'Command'), command, h('div', { class: 'help' }, 'The program and its arguments, as you would type them in a terminal.')),
     h('div', { class: 'field' }, h('label', {}, 'Environment variables'), env, h('div', { class: 'help' }, 'One KEY=value per line, e.g. API tokens the server needs.')),
-    h('div', { class: 'field' }, h('label', {}, 'Working folder'), cwd));
+    h('div', { class: 'field' }, h('label', {}, 'Working folder'), folderField(cwd)));
   const httpBox = h('div', {},
     h('div', { class: 'field' }, h('label', {}, 'URL'), url, h('div', { class: 'help' }, 'The server\'s Streamable HTTP endpoint.')),
     h('div', { class: 'field' }, h('label', {}, 'Headers'), headers, h('div', { class: 'help' }, 'One Name: value per line, e.g. an Authorization header.')));

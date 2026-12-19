@@ -5,6 +5,7 @@ mod backup;
 mod changes;
 mod climb;
 mod diff;
+mod folder_picker;
 mod config;
 mod desktop;
 mod images;

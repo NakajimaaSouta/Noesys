@@ -13,7 +13,7 @@ use crate::server::{err, AppState, Shared};
 use crate::tools::{self, ToolCtx};
 use crate::types::{Block, Message, Request, Role, Usage};
 use axum::extract::{Path as UrlPath, Query, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -308,6 +308,7 @@ pub fn routes() -> axum::Router<Shared> {
         .route("/api/info", get(info))
         .route("/api/models", get(models))
         .route("/api/workspace", get(workspace_info))
+        .route("/api/pick-folder", post(pick_folder))
         .route("/api/instructions", get(get_instructions).put(put_instructions))
         .route("/api/chats", get(list_chats).post(create_chat))
         .route("/api/chats/:id", get(get_chat_view).patch(patch_chat).delete(delete_chat))
@@ -662,7 +663,7 @@ fn add_message(items: &mut Vec<Item>, i: usize, m: &Message) {
 
 // ---------------------------------------------------------------- handlers
 
-async fn info(State(st): State<Shared>) -> Response {
+async fn info(State(st): State<Shared>, headers: HeaderMap) -> Response {
     let cfg = st.config();
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -672,6 +673,7 @@ async fn info(State(st): State<Shared>) -> Response {
         "auth_required": cfg.serve.api_key.is_some(),
         "permission_mode": permissions::mode_name(&cfg.permissions.mode),
         "platform": std::env::consts::OS,
+        "folder_picker": crate::folder_picker::AVAILABLE && crate::server::asked_locally(&headers),
     }))
     .into_response()
 }
@@ -755,6 +757,46 @@ async fn workspace_info(State(st): State<Shared>, Query(q): Query<WorkspaceQuery
         "instructions": instruction_paths(&cwd),
     }))
     .into_response()
+}
+
+#[derive(Deserialize)]
+struct PickFolder {
+    #[serde(default)]
+    start: String,
+}
+
+/// Open the system's folder picker on this computer's screen and answer with the
+/// folder: {path}, {path: null} when cancelled, or {error}.
+async fn pick_folder(State(st): State<Shared>, headers: HeaderMap, Json(b): Json<PickFolder>) -> Response {
+    static OPEN: AtomicBool = AtomicBool::new(false);
+    if !crate::folder_picker::AVAILABLE || !crate::server::asked_locally(&headers) {
+        return err(StatusCode::FORBIDDEN, "the folder picker only opens for a page on the same computer");
+    }
+    if OPEN.swap(true, Ordering::SeqCst) {
+        return err(StatusCode::CONFLICT, "the folder picker is already open");
+    }
+    let asked = st.cwd.join(expand_home(b.start.trim()));
+    let start = config::plain_path(if asked.is_dir() { &asked } else { &st.cwd });
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        // A panic must not leave the picker marked as open.
+        let picked = std::panic::catch_unwind(|| crate::folder_picker::pick(&start)).unwrap_or_else(|_| Err(anyhow::anyhow!("it stopped unexpectedly")));
+        OPEN.store(false, Ordering::SeqCst);
+        let _ = tx.send(match picked {
+            Ok(path) => json!({ "path": path }),
+            Err(e) => json!({ "error": format!("the folder picker did not open: {e}") }),
+        });
+    });
+    // People take their time: a space now and then (JSON allows it) keeps the
+    // browser from giving up on the answer.
+    let body = futures_util::stream::unfold(Some(rx), |rx| async {
+        let mut rx = rx?;
+        Some(match tokio::time::timeout(Duration::from_secs(15), &mut rx).await {
+            Err(_) => (Ok::<_, Infallible>(" ".to_string()), Some(rx)),
+            Ok(v) => (Ok(v.unwrap_or_else(|_| json!({ "path": null })).to_string()), None),
+        })
+    });
+    ([(header::CONTENT_TYPE, "application/json")], axum::body::Body::from_stream(body)).into_response()
 }
 
 /// The instruction files the agent reads when it works in `cwd`.

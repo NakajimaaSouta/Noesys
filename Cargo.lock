@@ -1635,7 +1635,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lumen"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "axum",
@@ -1656,6 +1656,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "toml 0.8.2",
+ "windows",
  "wry",
  "zip",
 ]

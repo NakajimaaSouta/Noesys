@@ -57,7 +57,7 @@ checks to `page-checks.mjs` and API checks to `server-checks.mjs`.
 
 ```powershell
 winget install JRSoftware.InnoSetup      # once
-.\installer.ps1                          # -> .\dist\Lumen-0.1.7-Setup.exe
+.\installer.ps1                          # -> .\dist\Lumen-0.1.8-Setup.exe
 ```
 
 `installer.ps1` runs the release build and then compiles
@@ -65,7 +65,7 @@ winget install JRSoftware.InnoSetup      # once
 user into `%LOCALAPPDATA%\Programs\Lumen` (no admin prompt; an all-users install is
 offered in the dialog), adds Start Menu and optional desktop shortcuts, and
 registers an uninstaller that can also delete `~/.lumen`. It warns when the
-WebView2 Runtime is missing. The current packaged build is version 0.1.7.
+WebView2 Runtime is missing. The current packaged build is version 0.1.8.
 
 ## Configure
 
@@ -151,7 +151,8 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
   asks first. A new chat shows the model name and the message box in the middle of
   the page, with suggestions below, as in Open WebUI.
 - **Side panel** (the button at the top right, or Ctrl+Shift+E), as in Claude Desktop:
-  - *Environment*: the working folder, its Git branch, the instructions the agent follows
+  - *Environment*: the working folder (click to choose another in Windows' folder picker;
+    from another computer you type the path), its Git branch, the instructions the agent follows
     there (click to write the folder's `LUMEN.md`), and memory.
   - *Context*: how full the model's context is; open it for the tokens and Compact.
   - *Connectors*: the MCP servers, each with a switch.
@@ -372,6 +373,7 @@ src/
   permissions.rs     ask / accept-edits / bypass + allow/deny rules
   changes.rs         copies of changed files, for Revert
   diff.rs            compares two versions of a file
+  folder_picker.rs   Windows' "choose a folder" window
   climb.rs           tries models from cheap to strong until the tests pass
   proof.rs           what shows that a reply's changes work
   repl.rs            interactive loop and slash commands
