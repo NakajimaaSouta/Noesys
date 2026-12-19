@@ -8,6 +8,7 @@
 
 use crate::config;
 use crate::permissions::real_path;
+use crate::proof::{self, Change, Comparison, Proof};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -47,6 +48,16 @@ struct FileChange {
 #[derive(Default, Serialize, Deserialize)]
 struct Record {
     files: Vec<FileChange>,
+    /// What shows that the changes work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proof: Option<Proof>,
+}
+
+impl Record {
+    fn contents(&self, dir: &Path) -> Result<Vec<Change>> {
+        let change = |f: &FileChange| Ok(Change { path: f.path.clone(), before: f.content(dir, Side::Before)?, after: f.content(dir, Side::After)? });
+        self.files.iter().map(change).collect()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -120,12 +131,37 @@ pub struct Recorder {
     id: String,
     dir: PathBuf,
     files: Vec<FileChange>,
+    /// The checks that ran, each with the files as it left them.
+    runs: Vec<(proof::Run, State)>,
+}
+
+/// What the files touched so far look like; None for one that doesn't exist.
+pub type State = Vec<(PathBuf, Option<u64>)>;
+
+fn fingerprint(content: &Option<Vec<u8>>) -> Option<u64> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    content.as_ref().map(|c| {
+        let mut h = DefaultHasher::new();
+        c.hash(&mut h);
+        h.finish()
+    })
 }
 
 impl Recorder {
     pub fn new(chat_dir: &Path) -> Self {
         let id = crate::providers::new_id("t");
-        Recorder { dir: chat_dir.join(&id), id, files: Vec::new() }
+        Recorder { dir: chat_dir.join(&id), id, files: Vec::new(), runs: Vec::new() }
+    }
+
+    pub fn state(&self) -> State {
+        self.files.iter().map(|f| (f.path.clone(), fingerprint(&read(&f.path).unwrap_or(None)))).collect()
+    }
+
+    /// A command ended that ran these checks; `before` is the state it started from.
+    pub fn add_runs(&mut self, runs: Vec<proof::Run>, before: State) {
+        let after = self.state();
+        let changed_files = before != after;
+        self.runs.extend(runs.into_iter().map(|r| (proof::Run { changed_files, ..r }, after.clone())));
     }
 
     /// This reply replaces earlier ones (regenerate, edit and resend): reverting
@@ -198,8 +234,9 @@ impl Recorder {
         Ok(())
     }
 
-    /// The reply has ended: its id when it changed anything, and what can't be reverted.
-    pub fn finish(mut self) -> (Option<String>, Vec<String>) {
+    /// The reply has ended with the words `said`: its id when it changed anything,
+    /// and what can't be reverted.
+    pub fn finish(mut self, said: &str) -> (Option<String>, Vec<String>) {
         let mut problems = Vec::new();
         let mut files = Vec::new();
         for mut f in std::mem::take(&mut self.files) {
@@ -210,13 +247,21 @@ impl Recorder {
             }
         }
         if !files.is_empty() {
-            match save(&self.dir, &Record { files }) {
+            let mut record = Record { files, proof: None };
+            record.proof = record.contents(&self.dir).ok().and_then(|c| Proof::new(self.checks(&c), &c, said));
+            match save(&self.dir, &record) {
                 Ok(()) => return (Some(self.id), problems),
                 Err(e) => problems.push(format!("the file changes of this reply can't be reverted: {e:#}")),
             }
         }
         let _ = std::fs::remove_dir_all(&self.dir);
         (None, problems)
+    }
+
+    /// The checks that ran. One is stale when a file looks different now.
+    fn checks(&mut self, changes: &[Change]) -> Vec<proof::Run> {
+        let now: State = changes.iter().map(|c| (c.path.clone(), fingerprint(&c.after))).collect();
+        std::mem::take(&mut self.runs).into_iter().map(|(r, then)| proof::Run { stale: !now.iter().all(|f| then.contains(f)), ..r }).collect()
     }
 
     /// Keep the file as the reply leaves it. False when nothing changed in the end.
@@ -325,6 +370,15 @@ pub struct ViewFile {
 pub struct View {
     pub id: String,
     pub files: Vec<ViewFile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proof: Option<ProofView>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProofView {
+    pub status: &'static str,
+    #[serde(flatten)]
+    pub proof: Proof,
 }
 
 /// None when the copies are gone.
@@ -343,7 +397,25 @@ pub fn view(chat_dir: &Path, turn: &str, cwd: &Path) -> Option<View> {
             reverted: f.reverted,
         })
         .collect();
-    Some(View { id: turn.to_string(), files })
+    let proof = record.proof.map(|proof| ProofView { status: proof.status(), proof });
+    Some(View { id: turn.to_string(), files, proof })
+}
+
+/// What a reply changed, and the proof it has, to test the change on its own.
+pub fn to_prove(chat_dir: &Path, turn: &str) -> Result<(Vec<Change>, Option<Proof>)> {
+    let dir = turn_dir(chat_dir, turn)?;
+    let record = load(&dir)?;
+    if record.files.iter().any(|f| f.reverted) {
+        bail!("this reply's changes were reverted");
+    }
+    Ok((record.contents(&dir)?, record.proof))
+}
+
+pub fn set_comparison(chat_dir: &Path, turn: &str, c: Comparison) -> Result<()> {
+    let dir = turn_dir(chat_dir, turn)?;
+    let mut record = load(&dir)?;
+    record.proof.get_or_insert_with(Proof::default).comparison = Some(c);
+    save(&dir, &record)
 }
 
 /// For the system prompt: the history still says these changes were made.
@@ -425,7 +497,7 @@ mod tests {
                 None => std::fs::remove_file(p).unwrap(),
             }
         }
-        let (id, problems) = r.finish();
+        let (id, problems) = r.finish("");
         assert_eq!(problems, Vec::<String>::new());
         id
     }
@@ -508,6 +580,46 @@ mod tests {
 
         // A reverted reply leaves nothing to take over, and one that changes nothing no record.
         assert!(reply(&chat, &[new], &[(&a, Some("a0"))]).is_none());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_check_is_stale_once_a_file_looks_different() {
+        let (base, chat, ws) = setup("stale");
+        let (a, b) = (ws.join("a.py"), ws.join("b.py"));
+        std::fs::write(&a, "a0").unwrap();
+        let mut r = Recorder::new(&chat);
+        let write = |r: &mut Recorder, p: &Path, t: &str| {
+            r.touch(p).unwrap();
+            std::fs::write(p, t).unwrap();
+        };
+        let check = |r: &mut Recorder, command: &str| {
+            let before = r.state();
+            r.add_runs(proof::runs(command, Some(0), ""), before);
+        };
+        write(&mut r, &a, "a1");
+        check(&mut r, "pytest one");
+        write(&mut r, &a, "a2");
+        check(&mut r, "pytest two");
+        write(&mut r, &a, "a1"); // back to what the first check saw
+        check(&mut r, "pytest three");
+        let before = r.state();
+        std::fs::write(&a, "a1 ").unwrap(); // the command's own doing
+        r.add_runs(proof::runs("pytest four", Some(0), ""), before);
+        std::fs::write(&a, "a1").unwrap();
+        let (id, _) = r.finish("");
+        let p = view(&chat, &id.unwrap(), &ws).unwrap().proof.unwrap().proof;
+        let seen: Vec<_> = p.runs.iter().map(|r| (r.command.as_str(), r.stale, r.changed_files)).collect();
+        assert_eq!(seen, [("pytest one", false, false), ("pytest two", true, false), ("pytest three", false, false), ("pytest four", true, true)]);
+
+        // A file first changed after the check.
+        let mut r = Recorder::new(&chat);
+        write(&mut r, &a, "a3");
+        check(&mut r, "pytest");
+        write(&mut r, &b, "b1");
+        let id = r.finish("All tests pass.").0.unwrap();
+        let v = view(&chat, &id, &ws).unwrap().proof.unwrap();
+        assert_eq!((v.status, v.proof.claims.len()), ("stale", 1));
         let _ = std::fs::remove_dir_all(base);
     }
 

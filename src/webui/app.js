@@ -1050,6 +1050,104 @@ function renderChanges(c, item) {
       back ? button('Undo revert', 'Bring the reverted changes back', true) : null));
 }
 
+const RUN_TEXT = {
+  passed: 'passed', failed: 'failed', empty: 'ran no tests', timeout: 'did not finish',
+  unclear: 'result unclear: its exit code was hidden and the output doesn\'t say',
+};
+
+/// [tone, headline] for a reply's proof.
+function proofHeadline(p) {
+  const verdict = p.comparison && p.comparison.verdict;
+  switch (p.status) {
+    case 'failed': return ['bad', 'A check failed'];
+    case 'proven': return ['ok', 'Proven: the tests fail without this change and pass with it'];
+    case 'passed': return verdict === 'same' ? ['warn', 'Tests pass, but also without this change'] : ['ok', 'Tests pass'];
+    case 'stale': return ['warn', 'Not proven: files were changed after the last test run'];
+    case 'built': return ['warn', 'It builds, but no test shows that it works'];
+    default: return ['none', p.runs.some((r) => r.kind === 'test') ? 'Not proven: no test run succeeded' : 'Not proven: no tests were run'];
+  }
+}
+
+/// What shows that a reply's changes work, from what really ran.
+function renderProof(c) {
+  const p = c.proof;
+  let [tone, headline] = proofHeadline(p);
+  // Once the tests passed in the comparison, the words are no longer unsupported.
+  const claims = p.comparison && p.comparison.with === 'passed' ? [] : p.claims;
+  if (tone === 'ok' && p.warnings.length + claims.length) tone = 'warn';
+  const line = (kind, icon, ...text) => h('div', { class: 'pf-line ' + kind }, h('span', { class: 'pf-ic', html: ICON[icon] }), h('span', {}, ...text));
+  const code = (t) => h('code', {}, t);
+  const lines = p.runs.map((r) => {
+    const good = r.result === 'passed' && !r.stale;
+    return line(good ? 'ok' : r.result === 'failed' && !r.stale ? 'bad' : 'warn', r.result === 'passed' ? 'check' : r.result === 'failed' ? 'x' : 'info', code(r.command), ' ',
+      r.count ? `${plural(r.count, 'test')} passed` : RUN_TEXT[r.result], r.stale ? ', before the last change' : '', r.changed_files ? ' (it changed files itself)' : '');
+  });
+  lines.push(...p.warnings.map((w) => line('warn', 'info', w)));
+  lines.push(...claims.map((x) => line('warn', 'info', `The reply says “${x.said}”, but ${x.why}`)));
+  if (p.comparison) {
+    const { command, verdict, output } = p.comparison;
+    const [kind, icon, text] = {
+      proven: ['ok', 'check', 'fails without this change and passes with it'],
+      same: ['warn', 'info', 'also passes without this change, so it doesn\'t show that the change works'],
+      mixed: ['warn', 'info', 'can\'t tell: new tests are in the same file as the code, so they were taken out with it'],
+      tests: ['ok', 'check', 'passes. This reply only changed tests, so there is nothing to compare'],
+      broken: ['warn', 'info', 'fails in a copy of the folder, even with this change. The copy may lack something the tests need, such as .git'],
+      unclear: ['warn', 'info', 'gave no clear result in a copy of the folder'],
+    }[verdict];
+    lines.push(line(kind, icon, code(command), ' ' + text));
+    const d = h('details', { class: 'pf-out' }, h('summary', {}, verdict === 'proven' ? 'Output without the change' : 'Output'), h('pre', { class: 'box' }, output || '(no output)'));
+    d.open = !!c.proofOpen;
+    d.addEventListener('toggle', () => (c.proofOpen = d.open));
+    lines.push(d);
+  }
+  const reverted = c.files.some((f) => f.reverted);
+  return h('div', { class: 'proof ' + tone },
+    h('div', { class: 'pf-head' },
+      h('span', { class: 'pf-ic', html: c.proving ? ICON.spin : ICON.shield }),
+      h('span', { class: 'pf-title' }, c.proving ? 'Running the tests with and without this change…' : headline),
+      reverted || c.proving ? null : h('button', { class: 'link-btn', disabled: S.busy, title: 'Run the tests with and without this change, in a copy of the folder', onclick: () => proveDialog(c) }, p.comparison ? 'Prove again' : 'Prove it')),
+    ...lines);
+}
+
+/// Ask for the test command, then compare.
+async function proveDialog(c) {
+  const url = `/api/chats/${S.chat.id}/proof/${c.id}`;
+  let command;
+  try { command = (await api(url)).command; } catch (e) { toast(e.message, true); return; }
+  const input = h('input', { class: 'st-input', value: command, placeholder: 'npm test', spellcheck: 'false', autocomplete: 'off', 'aria-label': 'Test command' });
+  const go = h('button', { class: 'btn primary', type: 'submit' }, 'Run');
+  const m = modal('Prove this change', h('form', { onsubmit: (e) => {
+    e.preventDefault();
+    if (!input.value.trim()) { input.focus(); return; }
+    m.close();
+    prove(c, url, input.value.trim());
+  } },
+    h('p', {}, 'Lumen copies the folder and runs this command there. Then it takes this reply\'s code changes out of the copy, keeps its tests, and runs it again. Tests that fail only without the change prove that it works.'),
+    h('div', { class: 'field' }, h('label', {}, 'Test command'), input),
+    h('p', { class: 'muted' }, 'Your files are not changed. The command itself runs for real: tests that use a database or the network reach the same ones as always.'),
+    h('div', { class: 'modal-actions' }, h('button', { class: 'btn', type: 'button', onclick: () => m.close() }, 'Cancel'), go)), { small: true });
+  input.focus();
+  input.select();
+}
+
+async function prove(c, url, command) {
+  if (S.busy) { toast('Wait for the current reply to finish', true); return; }
+  const stream = { id: S.chat.id, ctl: new AbortController() }; // leaving the chat doesn't stop it
+  S.stream = stream;
+  c.proving = true;
+  setBusy(true);
+  scheduleRender(true);
+  try {
+    const r = await api(url, { method: 'POST', body: { command } });
+    if (r.changes) c.proof = r.changes.proof;
+  } catch (e) { toast(e.message, true); }
+  c.proving = false;
+  if (S.stream !== stream) return; // the user is looking at something else
+  S.stream = null;
+  setBusy(false);
+  scheduleRender(true);
+}
+
 const STEP_TEXT = {
   revert: { restore: 'back to its earlier content', create: 'comes back', delete: 'deleted (this reply created it)' },
   undo: { restore: 'changed again', create: 'created again', delete: 'deleted again' },
@@ -1101,7 +1199,7 @@ function renderAssistant(item, isLast) {
   const lastPart = item.parts[item.parts.length - 1];
   if (streaming && (!lastPart || (lastPart.type !== 'text' && lastPart.type !== 'image_pending'))) body.append(h('div', { class: 'typing' }, h('i'), h('i'), h('i')));
   if (!streaming) {
-    for (const c of item.changes || []) body.append(renderChanges(c, item));
+    for (const c of item.changes || []) body.append(...[renderChanges(c, item), c.proof && renderProof(c)].filter(Boolean));
     const text = item.parts.filter((p) => p.type === 'text').map((p) => p.text).join('\n\n');
     body.append(h('div', { class: 'actions' },
       item.tps > 0 && S.ui.show_usage !== false ? h('span', { class: 'msg-speed', title: 'Tokens per second' }, `${item.tps.toFixed(1)} tok/s`) : null,

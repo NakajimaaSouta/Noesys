@@ -386,6 +386,32 @@ export const pageChecks = {
     equal(fs.readFileSync(file, 'utf8'), 'hello');
   },
 
+  async 'Prove it from the page'({ page, ws }) {
+    const cwd = path.join(ws, 'proof-page');
+    fs.mkdirSync(cwd);
+    fs.writeFileSync(path.join(cwd, 'calc.mjs'), 'export const add = (a, b) => a - b;\n');
+    const test = "import test from 'node:test';\nimport assert from 'node:assert';\nimport { add } from './calc.mjs';\ntest('adds', () => {\n  assert.equal(add(2, 3), 5);\n});\n";
+    const steps = [['Read', { file_path: 'calc.mjs' }], ['Edit', { file_path: 'calc.mjs', old_string: 'a - b', new_string: 'a + b' }], ['Write', { file_path: 'calc.test.mjs', content: test }]];
+    const r = await page.run(async (cwd, prompt) => {
+      await T.open(await T.chat(prompt, { cwd, permission_mode: 'bypass' }));
+      await T.until(() => $('.proof'), 'the proof');
+      const before = $('.proof').innerText;
+      T.button('.proof', 'Prove it').click();
+      await T.until(() => $('.modal input'), 'the dialog');
+      $('.modal input').value = 'node --test';
+      T.button('.modal', 'Run').click();
+      await T.until(() => /Running the tests/.test($('.proof').innerText), 'the run');
+      const stop = !$('#stop').hidden;
+      await T.until(() => !S.busy && T.button('.proof', 'Prove again'), 'the verdict', 20000);
+      const card = $('.proof');
+      return { before, stop, tone: card.className, after: card.innerText };
+    }, cwd, `#steps ${JSON.stringify(steps)} #then Fixed, and all tests pass.`);
+    match(r.before, /Not proven: no tests were run[\s\S]*The reply says “Fixed, and all tests pass\.”, but no test was run/);
+    deepEqual([r.stop, r.tone], [true, 'proof ok']);
+    match(r.after, /Proven: the tests fail without this change and pass with it/);
+    ok(!/The reply says/.test(r.after), 'the words are true by now');
+  },
+
   async 'A reply that changes no files offers no Revert'({ page }) {
     const r = await page.run(async () => {
       S.draft.permission_mode = 'bypass';

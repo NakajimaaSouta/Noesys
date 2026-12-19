@@ -57,7 +57,7 @@ checks to `page-checks.mjs` and API checks to `server-checks.mjs`.
 
 ```powershell
 winget install JRSoftware.InnoSetup      # once
-.\installer.ps1                          # -> .\dist\Lumen-0.1.4-Setup.exe
+.\installer.ps1                          # -> .\dist\Lumen-0.1.5-Setup.exe
 ```
 
 `installer.ps1` runs the release build and then compiles
@@ -65,7 +65,7 @@ winget install JRSoftware.InnoSetup      # once
 user into `%LOCALAPPDATA%\Programs\Lumen` (no admin prompt; an all-users install is
 offered in the dialog), adds Start Menu and optional desktop shortcuts, and
 registers an uninstaller that can also delete `~/.lumen`. It warns when the
-WebView2 Runtime is missing. The current packaged build is version 0.1.4.
+WebView2 Runtime is missing. The current packaged build is version 0.1.5.
 
 ## Configure
 
@@ -195,6 +195,22 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
   inline card: Allow, Always allow (for this chat), or Deny with an instruction
   for the model. The task list appears above the composer.
 - **Chat mode** is a plain conversation with no tools.
+- **Proof**: a reply that changed files ends with a card that says what really shows
+  the change works. Lumen writes it from what it saw, not the model:
+  - the test, build and lint commands that ran, their results, and whether files were
+    changed afterwards;
+  - a warning when tests were removed, skipped or had their assertions changed;
+  - a warning when the reply says that tests pass or that it builds, but nothing that
+    ran shows it (recognised in English only).
+
+  **Prove it** goes further: Lumen copies the folder, runs the tests there, takes the
+  reply's code changes out of the copy, keeps its tests, and runs them again. Tests that
+  fail only without the change prove that it works; tests that pass either way say
+  nothing about it. Your files are only read, but the tests run for real, so a database
+  they use is the usual one. The copy links `node_modules` and `.venv`, leaves out `.git`
+  and build caches, and can be up to 500 MB. Tests belong in
+  their own files, or for Rust in a `#[cfg(test)]` module at the end of the file. Like
+  Revert, Proof doesn't see files changed by commands or MCP tools.
 - **Revert** a reply's file changes: a reply that changed files lists them, and
   *Revert* puts them back (files it created are deleted) after showing what happens
   to each. A file changed since is left as it is, so revert the latest reply first.
@@ -323,6 +339,7 @@ src/
   tools/             fs.rs, shell.rs, web.rs, mod.rs (specs + dispatch)
   permissions.rs     ask / accept-edits / bypass + allow/deny rules
   changes.rs         copies of changed files, for Revert
+  proof.rs           what shows that a reply's changes work
   repl.rs            interactive loop and slash commands
   server.rs          HTTP server, auth/host guard, OpenAI-compatible gateway
   webui.rs           web UI API: chats, streaming turns, approvals, connections

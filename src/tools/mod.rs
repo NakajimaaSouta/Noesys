@@ -4,7 +4,7 @@ mod fs;
 mod shell;
 mod web;
 
-pub use shell::{kill_all, ProcessTree};
+pub use shell::{kill_all, run_exact, ProcessTree};
 
 use crate::config::Config;
 use crate::permissions::{Action, Decision, Permissions};

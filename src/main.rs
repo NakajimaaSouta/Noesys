@@ -9,6 +9,7 @@ mod images;
 mod mcp;
 mod memory;
 mod permissions;
+mod proof;
 mod providers;
 mod repl;
 mod router;

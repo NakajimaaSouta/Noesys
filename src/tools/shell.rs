@@ -3,7 +3,8 @@
 use super::{clip, ToolCtx, ToolOutput};
 use anyhow::{anyhow, Result};
 use serde_json::Value;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -149,12 +150,30 @@ fn capture(mut pipe: impl AsyncRead + Unpin + Send + 'static) -> (Arc<Mutex<Capt
     (cap, task)
 }
 
-pub async fn bash(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
-    let cmd = input["command"].as_str().ok_or_else(|| anyhow!("missing `command`"))?;
-    let timeout_ms = input["timeout_ms"].as_u64().unwrap_or(120_000).clamp(1_000, 600_000);
+/// How a command ended.
+pub struct Ran {
+    /// None when it took too long and was killed.
+    pub code: Option<i32>,
+    /// What it printed.
+    pub text: String,
+    /// Something it started still holds its output open.
+    left_open: bool,
+}
+
+/// Run a command and report its own exit code, which Windows PowerShell replaces.
+pub async fn run_exact(cmd: &str, cwd: &Path, env: &BTreeMap<String, String>, timeout: Duration) -> Result<Ran> {
+    let cmd = if cfg!(windows) {
+        format!("{cmd}\n$ok = $?; if ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}; if (-not $ok) {{ exit 1 }}")
+    } else {
+        format!("set -o pipefail 2>/dev/null\n{cmd}")
+    };
+    run(&cmd, cwd, env, timeout).await
+}
+
+async fn run(cmd: &str, cwd: &Path, env: &BTreeMap<String, String>, timeout: Duration) -> Result<Ran> {
     let mut c = shell_command(cmd);
-    c.current_dir(&ctx.cwd)
-        .envs(&ctx.config.env)
+    c.current_dir(cwd)
+        .envs(env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -165,15 +184,16 @@ pub async fn bash(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
     // printed before it was stopped.
     let (stdout, out_task) = capture(child.stdout.take().ok_or_else(|| anyhow!("no stdout pipe"))?);
     let (stderr, err_task) = capture(child.stderr.take().ok_or_else(|| anyhow!("no stderr pipe"))?);
-    let (status, timed_out) = match tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()).await {
+    let code = match tokio::time::timeout(timeout, child.wait()).await {
         Ok(r) => {
             tree.finished();
-            (r?, false)
+            Some(r?.code().unwrap_or(-1))
         }
         Err(_) => {
             tree.kill();
             let _ = child.start_kill();
-            (child.wait().await?, true)
+            child.wait().await?;
+            None
         }
     };
     // A process the command left behind can hold the pipes open forever.
@@ -184,7 +204,6 @@ pub async fn bash(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
     .await
     .is_err();
     let (stdout, stderr) = (stdout.lock().unwrap().text(), stderr.lock().unwrap().text());
-    let code = status.code().unwrap_or(-1);
     let mut s = String::new();
     if !stdout.trim().is_empty() {
         s.push_str(stdout.trim_end());
@@ -196,18 +215,34 @@ pub async fn bash(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
         s.push_str("[stderr]\n");
         s.push_str(stderr.trim_end());
     }
+    Ok(Ran { code, text: s, left_open })
+}
+
+pub async fn bash(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
+    let cmd = input["command"].as_str().ok_or_else(|| anyhow!("missing `command`"))?;
+    let timeout_ms = input["timeout_ms"].as_u64().unwrap_or(120_000).clamp(1_000, 600_000);
+    let before = match crate::proof::is_check(cmd) {
+        true => ctx.changes.lock().unwrap().as_ref().map(|r| r.state()),
+        false => None,
+    };
+    let ran = run(cmd, &ctx.cwd, &ctx.config.env, Duration::from_millis(timeout_ms)).await?;
+    if let (Some(before), Some(r)) = (before, ctx.changes.lock().unwrap().as_mut()) {
+        r.add_runs(crate::proof::runs(cmd, ran.code, &ran.text), before);
+    }
+    let mut s = ran.text;
     if s.is_empty() {
         s.push_str("(no output)");
     }
-    if left_open {
+    if ran.left_open {
         s.push_str("\n[a process started by this command is still running in the background]");
     }
-    s.push_str(&format!("\n[exit code {code}]"));
+    s.push_str(&format!("\n[exit code {}]", ran.code.unwrap_or(-1)));
     let s = clip(&s, 30_000);
-    if timed_out {
-        return Ok(ToolOutput::err(format!("Command timed out after {timeout_ms} ms and was killed\n{s}")));
-    }
-    Ok(if code == 0 { ToolOutput::ok(s) } else { ToolOutput::err(s) })
+    Ok(match ran.code {
+        None => ToolOutput::err(format!("Command timed out after {timeout_ms} ms and was killed\n{s}")),
+        Some(0) => ToolOutput::ok(s),
+        Some(_) => ToolOutput::err(s),
+    })
 }
 
 #[cfg(test)]

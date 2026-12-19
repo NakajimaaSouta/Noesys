@@ -725,6 +725,21 @@ textarea.mono { font-family: var(--mono); font-size: 12.5px; }
 .ch-act { flex: none; display: flex; gap: 14px; }
 .ch-act .link-btn { font-size: 13px; font-weight: 500; }
 .link-btn:disabled { opacity: .5; cursor: default; text-decoration: none; }
+.proof { margin: 6px 0 2px; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--r); font-size: 13px; color: var(--text-2); }
+.pf-head { display: flex; align-items: center; gap: 8px; }
+.pf-title { flex: 1; min-width: 0; font-weight: 500; color: var(--text); }
+.pf-head .link-btn { flex: none; font-size: 13px; font-weight: 500; }
+.pf-line { display: flex; gap: 8px; margin-top: 5px; }
+.pf-line > span:last-child { min-width: 0; overflow-wrap: anywhere; }
+.pf-line code { font: 12px var(--mono); color: var(--text); }
+.pf-ic { display: inline-grid; flex: none; place-items: center; height: 20px; color: var(--text-3); }
+.pf-ic svg { width: 15px; height: 15px; }
+.proof.ok > .pf-head .pf-ic, .pf-line.ok .pf-ic { color: var(--ok); }
+.proof.warn > .pf-head .pf-ic, .pf-line.warn .pf-ic { color: var(--warn); }
+.proof.bad > .pf-head .pf-ic, .pf-line.bad .pf-ic { color: var(--danger, #e5484d); }
+.pf-out { margin: 6px 0 2px 23px; }
+.pf-out summary { cursor: pointer; color: var(--text-3); }
+.pf-out pre { max-height: 260px; overflow: auto; margin-top: 6px; }
 .rv-list { max-height: 300px; overflow-y: auto; border: 1px solid var(--border); border-radius: var(--r); }
 .rv-file { padding: 8px 12px; font-size: 13px; }
 .rv-file + .rv-file { border-top: 1px solid var(--border); }

@@ -49,6 +49,21 @@ const result = (events) => String(events.find((e) => e.type === 'tool_result')?.
 /// The file changes listed in a chat, oldest first.
 const changes = async (api, id) => (await api.call('/api/chats/' + id)).value.items.flatMap((i) => i.changes || []);
 
+const steps = (list, text) => `#steps ${JSON.stringify(list)} #then ${text}`;
+
+/// A folder with a small program that adds wrongly.
+function calcProject(ws, name) {
+  const cwd = path.join(ws, name);
+  fs.mkdirSync(cwd);
+  fs.writeFileSync(path.join(cwd, 'calc.mjs'), 'export const add = (a, b) => a - b;\n');
+  return cwd;
+}
+const FIX = [['Read', { file_path: 'calc.mjs' }], ['Edit', { file_path: 'calc.mjs', old_string: 'a - b', new_string: 'a + b' }]];
+const calcTest = (a, b, sum) => ['Write', { file_path: 'calc.test.mjs', content:
+  `import test from 'node:test';\nimport assert from 'node:assert';\nimport { add } from './calc.mjs';\ntest('adds', () => {\n  assert.equal(add(${a}, ${b}), ${sum});\n});\n` }];
+const RUN = ['Bash', { command: 'node --test' }];
+const proofs = async (api, id) => (await changes(api, id)).map((c) => c.proof);
+
 /// These run at the same time.
 export const serverChecks = {
   async 'Reading outside the workspace asks first'({ api, root }) {
@@ -99,10 +114,9 @@ export const serverChecks = {
 
   async 'Stop keeps the partial reply in the chat file'({ api }) {
     const id = await api.chat();
-    const turn = api.turn(id, '#slow 60');
-    await sleep(1000);
-    await api.call(`/api/chats/${id}/stop`, 'POST');
-    await turn;
+    await api.turn(id, '#slow 60', async (e) => {
+      if (e.type === 'text' && e.text.includes('w2')) await api.call(`/api/chats/${id}/stop`, 'POST');
+    });
     match(JSON.stringify((await api.call('/api/chats/' + id)).value.items), /w0 w1 w2/);
   },
 
@@ -270,8 +284,9 @@ export const serverChecks = {
 
   async 'After Stop a waiting message is not sent by itself'({ api }) {
     const id = await api.chat();
-    const turn = api.turn(id, '#slow 60');
-    await sleep(400);
+    let turn;
+    // Stopped before its first word, there is no reply to keep apart from the next message.
+    await new Promise((begun) => { turn = api.turn(id, '#slow 60', (e) => { if (e.type === 'text') begun(); }); });
     const image = { media_type: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==' };
     await api.call(`/api/chats/${id}/queue`, 'POST', { text: 'delete it all', images: [image] });
     equal((await api.call(`/api/chats/${id}/queue`, 'POST', { text: '  ' })).status, 400);
@@ -284,6 +299,76 @@ export const serverChecks = {
     const url = `/api/chats/${id}/queue/${queue[0].id}`;
     deepEqual((await api.call(url, 'DELETE')).value, { text: 'delete it all', images: [`data:image/png;base64,${image.data}`] });
     equal((await api.call(url, 'DELETE')).status, 404);
+  },
+
+  // ---- Proof
+
+  async 'Proof: a fix is proven by a test that fails without it'({ api, ws }) {
+    const cwd = calcProject(ws, 'proof-fix');
+    const id = await api.chat({ cwd, permission_mode: 'bypass' });
+    await api.turn(id, steps([...FIX, calcTest(2, 3, 5), RUN], 'Fixed. All tests pass.'));
+    const [c] = await changes(api, id);
+    deepEqual([c.proof.status, c.proof.runs, c.proof.warnings, c.proof.claims],
+      ['passed', [{ command: 'node --test', kind: 'test', result: 'passed', count: 1, stale: false, changed_files: false }], [], []]);
+    const url = `/api/chats/${id}/proof/${c.id}`;
+    equal((await api.call(url)).value.command, 'node --test');
+    const r = await api.call(url, 'POST', { command: 'node --test' });
+    equal(r.status, 200, JSON.stringify(r.value));
+    const { status, comparison } = r.value.changes.proof;
+    deepEqual([status, comparison.verdict, comparison.with, comparison.without], ['proven', 'proven', 'passed', 'failed']);
+    match(comparison.output, /-1 == 5/);
+    match(fs.readFileSync(path.join(cwd, 'calc.mjs'), 'utf8'), /a \+ b/, 'the folder keeps the fix');
+    equal((await proofs(api, id))[0].status, 'proven', 'it is kept');
+
+    // A change by someone else: this reply's own change can't be told apart any more.
+    fs.appendFileSync(path.join(cwd, 'calc.mjs'), '// mine\n');
+    const later = await api.call(url, 'POST', { command: 'node --test' });
+    equal(later.status, 400);
+    match(JSON.stringify(later.value), /changed after this reply/);
+    equal((await api.call('/api/chats/' + id)).value.busy, false);
+  },
+
+  async 'Proof: a test that passes either way proves nothing'({ api, ws }) {
+    const id = await api.chat({ cwd: calcProject(ws, 'proof-same'), permission_mode: 'bypass' });
+    await api.turn(id, steps([...FIX, calcTest(0, 0, 0), RUN], 'Done.'));
+    const [c] = await changes(api, id);
+    const r = await api.call(`/api/chats/${id}/proof/${c.id}`, 'POST', { command: 'node --test' });
+    deepEqual([r.value.changes.proof.status, r.value.changes.proof.comparison.verdict], ['passed', 'same']);
+  },
+
+  async 'Proof: words without evidence are called out'({ api, ws }) {
+    const cwd = calcProject(ws, 'proof-words');
+    const id = await api.chat({ cwd, permission_mode: 'bypass' });
+    const said = 'All tests pass.';
+    const break_ = ['Edit', { file_path: 'calc.mjs', old_string: 'a + b', new_string: 'a + b + 1' }];
+    await api.turn(id, steps([...FIX, calcTest(2, 3, 5)], said)); // never ran them
+    await api.turn(id, steps([RUN, break_], said)); // changed the code afterwards
+    await api.turn(id, steps([calcTest(2, 3, 5), RUN, ['Write', { file_path: 'note.txt', content: 'x' }]], said)); // failed
+    await api.turn(id, steps([['Read', { file_path: 'calc.test.mjs' }], calcTest(2, 3, 6), RUN], said)); // made the test agree
+    const p = await proofs(api, id);
+    deepEqual(p.map((x) => x.status), ['none', 'stale', 'none', 'passed']);
+    deepEqual(p.map((x) => x.claims[0]?.why), [
+      'no test was run in this reply', 'files were changed after the last test run', 'the last test run failed, and nothing was run after the next change', undefined]);
+    equal(p[0].claims[0].said, said);
+    deepEqual(p[3].warnings, ['1 existing assertion was changed or removed']);
+  },
+
+  async 'Proof: Stop ends the comparison, and prose needs none'({ api, ws }) {
+    const id = await api.chat({ cwd: calcProject(ws, 'proof-stop'), permission_mode: 'bypass' });
+    await api.turn(id, steps([['Write', { file_path: 'README.md', content: 'x' }]], 'Written.'));
+    await api.turn(id, steps(FIX, 'Fixed.'));
+    const [prose, fix] = await changes(api, id);
+    deepEqual([prose.proof, fix.proof.status], [undefined, 'none']);
+    const url = `/api/chats/${id}/proof/${fix.id}`;
+    const run = api.call(url, 'POST', { command: 'node -e "setTimeout(() => {}, 60000)"' });
+    await sleep(700);
+    equal((await api.call(url, 'POST', { command: 'node --test' })).status, 409, 'one at a time');
+    await api.call(`/api/chats/${id}/stop`, 'POST');
+    equal((await run).status, 409);
+    equal((await api.call(url, 'POST', { command: ' ' })).status, 400);
+    equal((await api.call(`/api/chats/${id}/proof/t_other`, 'POST', { command: 'x' })).status, 404);
+    await api.call(`/api/chats/${id}/changes/${fix.id}`, 'POST', { undo: false });
+    equal((await api.call(url, 'POST', { command: 'node --test' })).status, 409, 'reverted');
   },
 
   // ---- Context size

@@ -191,7 +191,9 @@ pub fn system_prompt(cwd: &Path, model: &str, sub_agent: bool) -> String {
 # How to work
 - Understand before changing: use Glob/Grep/Read to find the relevant code; read files before editing them.
 - Make focused changes that match the surrounding style. Prefer Edit for existing files; don't create files you don't need.
-- Verify your work: build, run tests or run the program when it is feasible, and fix what fails.
+- Verify your work: build, run tests or run the program when it is feasible, and fix what fails. \
+  Run the tests after your last edit, as a command of their own without pipes or redirects (they hide the exit code, \
+  and long output is shortened for you), and say that something passes only when you saw it pass.
 - For multi-step work keep a task list with TodoWrite and keep it current.
 - Use the Agent tool to delegate broad searches so your own context stays focused.
 - Run independent read-only tool calls in the same response when you can.
@@ -684,7 +686,7 @@ fn close_tool_calls(messages: &mut Vec<Message>, note: &str) {
 const INTERRUPTED: &str = "Interrupted by user";
 
 /// Resolve once the turn is cancelled (polled, so a tool can be raced against it).
-async fn wait_cancel(cancel: &std::sync::atomic::AtomicBool) {
+pub async fn wait_cancel(cancel: &std::sync::atomic::AtomicBool) {
     while !cancel.load(Ordering::Relaxed) {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }

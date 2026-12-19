@@ -6,6 +6,7 @@ use crate::agent::{Agent, AgentEvent, Sink, COMPACT_MARKER};
 use crate::changes::{self, TurnMark};
 use crate::config;
 use crate::permissions::{self, Answer, Approver, Permissions};
+use crate::proof;
 use crate::router::Router;
 use crate::server::{err, AppState, Shared};
 use crate::tools::{self, ToolCtx};
@@ -316,6 +317,7 @@ pub fn routes() -> axum::Router<Shared> {
         .route("/api/chats/:id/live", get(live))
         .route("/api/chats/:id/export", get(export))
         .route("/api/chats/:id/changes/:turn", get(preview_revert).post(revert))
+        .route("/api/chats/:id/proof/:turn", get(prove_command).post(prove))
         .route("/api/approvals/:id", post(approve))
         .route("/api/connections", get(list_connections))
         .route("/api/connections/:name", axum::routing::put(put_connection).delete(delete_connection))
@@ -1086,7 +1088,7 @@ async fn generate_image(State(st): State<Shared>, UrlPath(id): UrlPath<String>, 
             reply.push_str(&format!("\n\n*Prompt used: {}*", r.trim()));
         }
         agent.messages.push(Message::assistant_text(reply));
-        stop_recording(&h, &mut agent);
+        stop_recording(&h, &mut agent, "");
         let meta = {
             let mut meta = h.meta.lock().unwrap();
             if meta.title == NEW_TITLE {
@@ -1308,10 +1310,11 @@ fn start_recording(h: &ChatHandle, agent: &Agent, id: &str, replaces: &[String])
     *agent.ctx.changes.lock().unwrap() = Some(r);
 }
 
-/// The reply is complete: note in the chat which files it changed.
-fn stop_recording(h: &ChatHandle, agent: &mut Agent) {
+/// The reply is complete and ended with the words `said`: note in the chat which
+/// files it changed.
+fn stop_recording(h: &ChatHandle, agent: &mut Agent, said: &str) {
     let Some(r) = agent.ctx.changes.lock().unwrap().take() else { return };
-    let (turn, problems) = r.finish();
+    let (turn, problems) = r.finish(said);
     for p in problems {
         h.emit(json!({"type": "notice", "text": p}));
     }
@@ -1360,6 +1363,49 @@ async fn run_revert(st: &Shared, id: &str, turn: &str, undo: bool, dry: bool) ->
         agent.ctx.read_files.lock().unwrap().retain(|p| !paths.contains(&permissions::real_path(p)));
     }
     Json(json!({"steps": steps, "changes": changes::view(&dir, turn, &cwd)})).into_response()
+}
+
+/// The command "Prove it" starts with.
+async fn prove_command(State(st): State<Shared>, UrlPath((id, turn)): UrlPath<(String, String)>) -> Response {
+    let h = tri!(get_chat(&st, &id).await);
+    let cwd = PathBuf::from(&h.meta.lock().unwrap().cwd);
+    match changes::to_prove(&changes::chat_dir(&id), &turn) {
+        Ok((_, proof)) => Json(json!({"command": proof::suggest(proof.as_ref(), &cwd)})).into_response(),
+        Err(e) => err(StatusCode::CONFLICT, format!("{e:#}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct ProveBody {
+    command: String,
+}
+
+/// Run the tests in a copy of the folder, with a reply's changes and without.
+async fn prove(State(st): State<Shared>, UrlPath((id, turn)): UrlPath<(String, String)>, Json(b): Json<ProveBody>) -> Response {
+    let h = tri!(get_chat(&st, &id).await);
+    if h.busy.swap(true, Ordering::SeqCst) {
+        return err(StatusCode::CONFLICT, "wait for the current reply to finish");
+    }
+    let _turn = TurnGuard::new(h.clone(), false);
+    h.cancel.store(false, Ordering::SeqCst);
+    let agent = h.agent.lock().await; // no reply may start meanwhile
+    if !agent.turns.iter().any(|t| t.id == turn) {
+        return err(StatusCode::NOT_FOUND, "the chat has changed since; reload it and try again");
+    }
+    let (dir, cwd) = (changes::chat_dir(&id), agent.ctx.cwd.clone());
+    let files = match changes::to_prove(&dir, &turn) {
+        Ok((files, _)) => files,
+        Err(e) => return err(StatusCode::CONFLICT, format!("{e:#}")),
+    };
+    let result = match proof::compare(&cwd, files, &b.command, &st.config().env, &h.cancel).await {
+        Ok(c) => changes::set_comparison(&dir, &turn, c),
+        Err(_) if h.cancel.load(Ordering::SeqCst) => return err(StatusCode::CONFLICT, "Stopped."),
+        Err(e) => return err(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    };
+    match result {
+        Ok(()) => Json(json!({"changes": changes::view(&dir, &turn, &cwd)})).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+    }
 }
 
 fn clip_chars(s: &str, n: usize) -> String {
@@ -1466,7 +1512,7 @@ async fn answer(st: &Shared, h: &Arc<ChatHandle>, id: &str, text: &str, images: 
             String::new()
         }
     };
-    stop_recording(h, &mut agent);
+    stop_recording(h, &mut agent, &answer);
     // The meta is changed in place: the chat can be renamed, pinned or moved
     // while the turn runs.
     let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("Image").trim();

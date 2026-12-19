@@ -1,6 +1,7 @@
 // A pretend OpenAI-compatible provider. Words in the last user message choose
 // what it does: #hang, #fail, #empty, #flaky, #slow N, #md text, or
-// #tool Name {json}, with #thenhang to hang once the tool has run.
+// #tool Name {json}, with #thenhang to hang once the tool has run, or
+// #steps [["Name", {json}], …] #then text, which ends with that text.
 import http from 'node:http';
 
 const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
@@ -73,6 +74,14 @@ export async function startMock() {
     const say = (content) => { start(); send({ content }); done(); };
 
     let m;
+    if ((m = /#steps (\[[\s\S]*\]) #then ([\s\S]*)/.exec(text))) {
+      const since = messages.slice(messages.findLastIndex((x) => x.role === 'user'));
+      const step = JSON.parse(m[1])[since.filter((x) => x.role === 'tool').length];
+      if (!step) return say(m[2]);
+      start();
+      send({ tool_calls: [{ index: 0, id: 'call_' + Date.now(), function: { name: step[0], arguments: JSON.stringify(step[1]) } }] });
+      return done('tool_calls');
+    }
     if (last.role === 'tool' && text.includes('#thenhang')) return;
     if (last.role === 'tool') return say('TOOLSAID ' + String(last.content).slice(0, 400));
     if (text.includes('#hang')) return;
