@@ -79,13 +79,7 @@ pub fn load(id: &str) -> Option<Project> {
 }
 
 fn save(p: &Project) -> anyhow::Result<()> {
-    let dir = project_dir(&p.id);
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join("project.json");
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(p)?)?;
-    std::fs::rename(&tmp, &path)?;
-    Ok(())
+    config::write_file(&project_dir(&p.id).join("project.json"), serde_json::to_vec_pretty(p)?)
 }
 
 /// A plain file name: no folders, no hidden files, nothing Windows rejects.

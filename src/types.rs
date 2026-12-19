@@ -151,6 +151,9 @@ pub struct Request<'a> {
     pub max_tokens: u32,
     /// Optional generation parameters (web UI "Advanced Parameters").
     pub params: Option<&'a Params>,
+    /// The next request will repeat these messages and add to them, so it pays
+    /// to have the provider cache them (Anthropic; others cache by themselves).
+    pub cache: bool,
 }
 
 /// Generation parameters set in the web UI. Each provider sends the ones its API

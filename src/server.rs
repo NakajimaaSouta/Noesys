@@ -227,12 +227,14 @@ async fn chat(State(st): State<Shared>, _headers: HeaderMap, Json(body): Json<Va
         .or_else(|| body["max_completion_tokens"].as_u64())
         .map(|v| v as u32)
         .unwrap_or(cfg.max_tokens);
+    // Writing to the cache costs extra, so only for a conversation that goes on.
+    let cache = messages.iter().any(|m| m.role == Role::Assistant);
     let id = crate::providers::new_id("chatcmpl");
     let created = now();
 
     if !body["stream"].as_bool().unwrap_or(false) {
         let cancel = AtomicBool::new(false);
-        let req = Request { system: &system, messages: &messages, tools: &[], max_tokens, params: None };
+        let req = Request { system: &system, messages: &messages, tools: &[], max_tokens, params: None, cache };
         return match router.complete(&model, &req, &mut |_| {}, &cancel).await {
             Ok(c) => {
                 let text: String = Message { role: Role::Assistant, content: c.blocks }.text();
@@ -259,7 +261,7 @@ async fn chat(State(st): State<Shared>, _headers: HeaderMap, Json(body): Json<Va
         };
         let _ = tx.send(chunk(json!({"role": "assistant", "content": ""}), Value::Null));
         let cancel = AtomicBool::new(false);
-        let req = Request { system: &system, messages: &messages, tools: &[], max_tokens, params: None };
+        let req = Request { system: &system, messages: &messages, tools: &[], max_tokens, params: None, cache };
         let tx2 = tx.clone();
         let chunk2 = chunk;
         let cut = &cancel;

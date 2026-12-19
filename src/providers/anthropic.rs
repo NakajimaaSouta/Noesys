@@ -5,7 +5,7 @@
 //! - Handles `stop_reason: "refusal"` and opts into server-side fallbacks on
 //!   models that support them.
 
-use super::{classify_status, merge_extra, parse_tool_input, sse, Provider, ProviderError};
+use super::{check, classify_status, merge_extra, parse_tool_input, sse, Provider, ProviderError};
 use crate::types::{Block, Completion, Event, Message, OnEvent, Request, Role, StopReason, Usage};
 use serde_json::{json, Value};
 use std::sync::atomic::AtomicBool;
@@ -62,6 +62,19 @@ fn to_wire_messages(provider: &str, messages: &[Message]) -> Vec<Value> {
     out
 }
 
+/// Cache everything up to the end of the conversation. The next request starts
+/// with the same messages and reads them from the cache at a fraction of the
+/// price. The marker goes on the block rather than on the request, which servers
+/// that imitate this API may not know.
+fn cache_conversation(messages: &mut [Value]) {
+    let Some(blocks) = messages.last_mut().and_then(|m| m["content"].as_array_mut()) else { return };
+    // Thinking blocks can't carry the marker.
+    let markable = |b: &&mut Value| matches!(b["type"].as_str(), Some("text" | "image" | "tool_use" | "tool_result"));
+    if let Some(b) = blocks.iter_mut().rev().find(markable) {
+        b["cache_control"] = json!({"type": "ephemeral"});
+    }
+}
+
 /// More content blocks than any reply has.
 const MAX_BLOCKS: usize = 10_000;
 
@@ -91,10 +104,14 @@ pub async fn complete(
     // Sampling parameters (temperature, top_p, top_k) are rejected by current
     // Claude models and this API version, so only these two are passed on.
     let params = req.params.cloned().unwrap_or_default();
+    let mut messages = to_wire_messages(&p.name, req.messages);
+    if req.cache {
+        cache_conversation(&mut messages);
+    }
     let mut body = json!({
         "model": model,
         "max_tokens": params.max_tokens.unwrap_or(req.max_tokens),
-        "messages": to_wire_messages(&p.name, req.messages),
+        "messages": messages,
         "stream": true,
     });
     if !req.system.is_empty() {
@@ -130,12 +147,7 @@ pub async fn complete(
     if use_fallback {
         rb = rb.header("anthropic-beta", FALLBACK_BETA);
     }
-    let resp = p.apply_headers(rb).send().await?;
-    let status = resp.status().as_u16();
-    if status >= 400 {
-        let text = resp.text().await.unwrap_or_default();
-        return Err(classify_status(status, &text));
-    }
+    let resp = check(p.apply_headers(rb).send().await?).await?;
 
     let mut parts: Vec<Partial> = Vec::new();
     let mut usage = Usage::default();
@@ -280,15 +292,56 @@ pub async fn probe(p: &Provider, model: &str) -> Result<bool, ProviderError> {
 
 pub async fn list_models(p: &Provider) -> Result<Vec<String>, ProviderError> {
     let url = format!("{}/v1/models?limit=100", p.cfg.base_url.trim_end_matches('/'));
-    let resp = p.apply_headers(auth(p, p.http.get(&url))).send().await?;
-    let status = resp.status().as_u16();
+    let resp = check(p.apply_headers(auth(p, p.http.get(&url))).send().await?).await?;
     let text = resp.text().await.unwrap_or_default();
-    if status >= 400 {
-        return Err(classify_status(status, &text));
-    }
     let v: Value = serde_json::from_str(&text).map_err(|e| ProviderError::Fatal(e.to_string()))?;
     Ok(v["data"]
         .as_array()
         .map(|a| a.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect())
         .unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn markers(v: &Value) -> usize {
+        v.to_string().matches("cache_control").count()
+    }
+
+    #[test]
+    fn the_marker_moves_along_and_changes_nothing_else() {
+        let call = Message {
+            role: Role::Assistant,
+            content: vec![Block::ToolUse { id: "t1".into(), name: "Read".into(), input: json!({"b": 1, "a": 2}) }],
+        };
+        let result = Message {
+            role: Role::User,
+            content: vec![Block::ToolResult { tool_use_id: "t1".into(), content: "data".into(), is_error: false }],
+        };
+        let history = [Message::user_text("hi"), call, result];
+        for n in [1, 3] {
+            let plain = to_wire_messages("anthropic", &history[..n]);
+            let mut marked = plain.clone();
+            cache_conversation(&mut marked);
+            // One marker, on the last block; without it the bytes are the same.
+            assert_eq!(markers(&json!(marked)), 1);
+            let last = marked.last_mut().unwrap()["content"].as_array_mut().unwrap().last_mut().unwrap();
+            assert_eq!(last.as_object_mut().unwrap().remove("cache_control"), Some(json!({"type": "ephemeral"})));
+            assert_eq!(json!(marked).to_string(), json!(plain).to_string());
+        }
+    }
+
+    #[test]
+    fn thinking_is_never_marked() {
+        let thinking = json!({"type": "thinking", "thinking": "", "signature": "s"});
+        let mut m = vec![json!({"role": "assistant", "content": [{"type": "text", "text": "a"}, thinking]})];
+        cache_conversation(&mut m);
+        assert!(m[0]["content"][0].get("cache_control").is_some());
+        assert_eq!(m[0]["content"][1], thinking);
+        let mut only = vec![json!({"role": "assistant", "content": [thinking]})];
+        cache_conversation(&mut only);
+        assert_eq!(markers(&json!(only)), 0);
+        cache_conversation(&mut []);
+    }
 }

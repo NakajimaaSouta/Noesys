@@ -19,7 +19,8 @@ export function client(base, ws) {
   return {
     call,
     chat: async (settings = {}) => (await call('/api/chats', 'POST', { model: 'mock/m1', mode: 'agent', cwd: ws, permission_mode: 'ask', ...settings })).value.id,
-    /// Send a message and collect the events; `answer` replies to approval requests.
+    /// Send a message and collect the events; `answer` replies to approval requests,
+    /// or is a function called with every event.
     async turn(id, text, answer, rewind_to = null) {
       const r = await fetch(`${base}/api/chats/${id}/send`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text, rewind_to }) });
       assert(r.ok, `send: HTTP ${r.status}`);
@@ -32,7 +33,8 @@ export function client(base, ws) {
           if (!buffer.startsWith('data:')) continue;
           const e = JSON.parse(buffer.slice(5, end));
           events.push(e);
-          if (e.type === 'permission') call('/api/approvals/' + e.id, 'POST', answer ?? { answer: 'n' });
+          if (typeof answer === 'function') await answer(e);
+          else if (e.type === 'permission') call('/api/approvals/' + e.id, 'POST', answer ?? { answer: 'n' });
         }
       }
       return events;
@@ -224,6 +226,137 @@ export const serverChecks = {
     equal(fs.existsSync(path.join(home, 'changes', id)), true);
     await api.call('/api/chats/' + id, 'DELETE');
     equal(fs.existsSync(path.join(home, 'changes', id)), false);
+  },
+
+  // ---- Messages written while a reply runs
+
+  async 'A message added during a step reaches the model at the next one'({ api, ws }) {
+    const id = await api.chat();
+    const events = await api.turn(id, tool('Write', { file_path: 'steer.txt', content: 'x' }), async (e) => {
+      if (e.type !== 'permission') return;
+      equal((await api.call(`/api/chats/${id}/queue`, 'POST', { text: 'use tabs' })).status, 200);
+      await api.call('/api/approvals/' + e.id, 'POST', { answer: 'y' });
+    });
+    const order = events.filter((e) => ['tool_result', 'done'].includes(e.type) || e.queued).map((e) => e.type);
+    deepEqual(order, ['tool_result', 'user', 'done'], 'one turn, the message after the result');
+    match(events.filter((e) => e.type === 'text').map((e) => e.text).join(''), /echo: use tabs/);
+    const { items, queue } = (await api.call('/api/chats/' + id)).value;
+    deepEqual([items.map((i) => i.role), queue], [['user', 'assistant', 'user', 'assistant'], []]);
+    equal(items[2].text, 'use tabs');
+
+    // Edit that message: what the reply did before it stays, and can be reverted.
+    await api.turn(id, 'use spaces', undefined, items[2].index);
+    await api.turn(id, 'and more');
+    const after = (await api.call('/api/chats/' + id)).value.items;
+    deepEqual(after.map((i) => [i.role, i.text, (i.changes || []).length]), [
+      ['user', items[0].text, 0], ['assistant', undefined, 1], ['user', 'use spaces', 0], ['assistant', undefined, 0], ['user', 'and more', 0], ['assistant', undefined, 0]]);
+    await api.call(`/api/chats/${id}/changes/${after[1].changes[0].id}`, 'POST', { undo: false });
+    equal(fs.existsSync(path.join(ws, 'steer.txt')), false);
+  },
+
+  async 'Messages added to a reply without steps are answered next, in order'({ api }) {
+    const id = await api.chat({ mode: 'chat' });
+    const turn = api.turn(id, '#slow 12');
+    await sleep(400);
+    for (const text of ['second', 'third']) await api.call(`/api/chats/${id}/queue`, 'POST', { text });
+    deepEqual((await api.call('/api/chats/' + id)).value.queue.map((m) => [m.text, m.held]), [['second', false], ['third', false]]);
+    const events = await turn;
+    equal(events.filter((e) => e.type === 'done').length, 3);
+    const { items, queue, busy } = (await api.call('/api/chats/' + id)).value;
+    deepEqual(items.filter((i) => i.role === 'user').map((i) => i.text), ['#slow 12', 'second', 'third']);
+    deepEqual([queue, busy], [[], false]);
+    equal((await api.call(`/api/chats/${id}/queue`, 'POST', { text: 'late' })).status, 409, 'nothing runs that could take it');
+  },
+
+  async 'After Stop a waiting message is not sent by itself'({ api }) {
+    const id = await api.chat();
+    const turn = api.turn(id, '#slow 60');
+    await sleep(400);
+    const image = { media_type: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==' };
+    await api.call(`/api/chats/${id}/queue`, 'POST', { text: 'delete it all', images: [image] });
+    equal((await api.call(`/api/chats/${id}/queue`, 'POST', { text: '  ' })).status, 400);
+    await api.call(`/api/chats/${id}/stop`, 'POST');
+    await turn;
+    await api.turn(id, "no, don't");
+    const { items, queue } = (await api.call('/api/chats/' + id)).value;
+    deepEqual(items.filter((i) => i.role === 'user').map((i) => i.text), ['#slow 60', "no, don't"]);
+    deepEqual(queue.map((m) => [m.text, m.images, m.held]), [['delete it all', 1, true]]);
+    const url = `/api/chats/${id}/queue/${queue[0].id}`;
+    deepEqual((await api.call(url, 'DELETE')).value, { text: 'delete it all', images: [`data:image/png;base64,${image.data}`] });
+    equal((await api.call(url, 'DELETE')).status, 404);
+  },
+
+  // ---- Context size
+
+  async 'A model with a small context is compacted in time'({ api, mock }) {
+    const set = (n) => api.call('/api/settings', 'PUT', { context_windows: { 'mock/m2': n } });
+    equal((await set(10)).status, 400);
+    deepEqual((await set(6000)).value.context_windows, { 'mock/m2': 6000 });
+    const tag = 'small context ' + Date.now();
+    const long = 'x'.repeat(9000);
+    const run = async (model) => {
+      const id = await api.chat({ mode: 'chat', model });
+      const events = [];
+      for (const n of [1, 2, 3]) events.push(...await api.turn(id, `${tag} ${model} ${n} ${long}`));
+      const { items, context } = (await api.call('/api/chats/' + id)).value;
+      return { compacted: events.some((e) => /compacting/.test(e.text)), notice: items[0].role === 'notice', window: context.window, reply: mock.limits.get(`${tag} ${model} 1 ${long}`) };
+    };
+    deepEqual(await run('mock/m2'), { compacted: true, notice: true, window: 6000, reply: 1500 });
+    deepEqual(await run('mock/m1'), { compacted: false, notice: false, window: 180000, reply: 32000 });
+    deepEqual((await set(null)).value.context_windows, {});
+  },
+
+  async 'Compact replaces the chat with a summary'({ api }) {
+    const id = await api.chat();
+    await api.turn(id, 'one');
+    equal((await api.call(`/api/chats/${id}/compact`, 'POST')).status, 400, 'nothing to compact yet');
+    await api.turn(id, 'two ' + 'x'.repeat(20000));
+    const before = (await api.call('/api/chats/' + id)).value.context.used;
+    const r = await api.call(`/api/chats/${id}/compact`, 'POST');
+    equal(r.status, 200);
+    ok(r.value.context.used < before - 4000, `${before} -> ${r.value.context.used}`);
+    deepEqual((await api.call('/api/chats/' + id)).value.items.map((i) => i.role), ['notice']);
+    await api.turn(id, 'three');
+    deepEqual((await api.call('/api/chats/' + id)).value.items.map((i) => i.role), ['notice', 'user', 'assistant']);
+  },
+
+  async 'Stopping Compact leaves the chat as it was'({ api }) {
+    const id = await api.chat();
+    await api.turn(id, 'one');
+    await api.turn(id, 'two');
+    // The summary request ends with the last message, so this one makes it hang.
+    const turn = api.turn(id, '#hang');
+    await sleep(300);
+    await api.call(`/api/chats/${id}/stop`, 'POST');
+    await turn;
+    const before = JSON.stringify((await api.call('/api/chats/' + id)).value.items);
+    const compact = api.call(`/api/chats/${id}/compact`, 'POST');
+    await sleep(400);
+    await api.call(`/api/chats/${id}/stop`, 'POST');
+    equal((await compact).status, 409);
+    const v = (await api.call('/api/chats/' + id)).value;
+    deepEqual([JSON.stringify(v.items), v.busy], [before, false]);
+  },
+
+  async 'Claude: each request repeats the one before and caches up to its end'({ api, mock }) {
+    await api.call('/api/connections/claude', 'PUT', { kind: 'anthropic', base_url: mock.url.replace(/\/v1$/, ''), models: ['claude-x'] });
+    const id = await api.chat({ model: 'claude/claude-x', permission_mode: 'bypass' });
+    await api.turn(id, tool('LS', {}));
+    const events = await api.turn(id, 'thanks');
+    equal(events.at(-1).usage.cache_read_tokens, 21);
+    equal(mock.anthropic.length, 3);
+    const marked = (o) => JSON.stringify(o).split('cache_control').length - 1;
+    const plain = (o) => JSON.stringify(o, (k, v) => (k === 'cache_control' ? undefined : v));
+    let last = null;
+    for (const r of mock.anthropic) {
+      ok(r.messages.at(-1).content.at(-1).cache_control, 'the end of the conversation is marked');
+      deepEqual([marked(r.system), marked(r.messages), marked(r.tools)], [1, 1, 0]);
+      if (last) {
+        deepEqual([plain(r.tools), plain(r.system)], [plain(last.tools), plain(last.system)]);
+        equal(plain(r.messages.slice(0, last.messages.length)), plain(last.messages));
+      }
+      last = r;
+    }
   },
 
   async 'Other websites cannot use the API'({ base }) {

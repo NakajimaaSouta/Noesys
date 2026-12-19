@@ -177,15 +177,99 @@ export const pageChecks = {
 
   // ---- Sending
 
-  async 'Sending again during a reply sends nothing twice'({ page }) {
+  async 'Messages sent during a reply follow it, each once'({ page }) {
     const r = await page.run(async () => {
       T.submit('#slow 10');
-      for (let i = 0; i < 5; i++) { T.submit('again ' + i); await T.sleep(60); }
-      await T.until(() => S.chat && !S.busy, 'the reply to end');
+      await T.until(() => /w1/.test(T.thread()), 'the reply to start');
+      const idle = $('#send').hidden;
+      for (let i = 0; i < 3; i++) T.submit('again ' + i);
+      await T.until(() => document.querySelectorAll('.queued').length === 3, 'the waiting messages');
+      const waiting = [...document.querySelectorAll('.queued-t')].map((e) => e.innerText);
+      $('#input').value = 'draft';
+      autoGrow();
+      const offered = !$('#send').hidden && !$('#stop').hidden;
+      await T.until(() => S.chat && !S.busy, 'the replies to end');
       await T.sleep(300);
-      return { sent: S.items.filter((x) => x.role === 'user').length, typed: $('#input').value };
+      return { idle, waiting, offered, sent: S.items.filter((x) => x.role === 'user').map((x) => x.text), replies: T.thread().split('echo: again').length - 1, left: !$('#queue').hidden, typed: $('#input').value };
     });
-    deepEqual(r, { sent: 1, typed: 'again 4' });
+    const again = ['again 0', 'again 1', 'again 2'];
+    deepEqual(r, { idle: true, waiting: again, offered: true, sent: ['#slow 10', ...again], replies: 3, left: false, typed: 'draft' });
+  },
+
+  async 'A waiting message survives a reload and a Stop'({ page }) {
+    await page.run(async () => {
+      T.submit('#slow 80');
+      await T.until(() => /w1/.test(T.thread()), 'the reply to start');
+      for (const t of ['first', 'second', 'third']) T.submit(t);
+      await T.until(() => document.querySelectorAll('.queued').length === 3, 'the waiting messages');
+    });
+    await page.load(await page.run(() => location.hash));
+    const r = await page.run(async () => {
+      await T.until(() => S.canQueue && document.querySelectorAll('.queued').length === 3, 'the waiting messages after the reload');
+      const early = !!T.button('#queue', 'Send now');
+      $('#stop').click();
+      await T.until(() => !S.busy && T.button('#queue', 'Send now'), 'Send now');
+      $('#queue [title=Remove]').click();
+      await T.until(() => document.querySelectorAll('.queued').length === 2, 'the first to go');
+      $('#queue [title=Edit]').click();
+      await T.until(() => $('#input').value, 'the text');
+      const typed = $('#input').value;
+      T.button('#queue', 'Send now').click();
+      await T.until(() => /echo: third/.test(T.thread()) && !S.busy, 'the answer');
+      await T.sleep(200);
+      return { early, typed, kept: $('#input').value, left: !$('#queue').hidden, sent: S.items.filter((x) => x.role === 'user').map((x) => x.text) };
+    });
+    deepEqual(r, { early: false, typed: 'second', kept: 'second', left: false, sent: ['#slow 80', 'third'] });
+  },
+
+  async 'A message that could not be added comes back'({ page }) {
+    const r = await page.run(async () => {
+      T.submit('#slow 15');
+      await T.until(() => S.canQueue, 'the reply to start');
+      T.rules.push([/queue$/, { status: 409 }]);
+      S.attachments = [{ name: 'n.txt', text: 'hello' }];
+      T.submit('look');
+      await T.until(() => $('#input').value, 'the text to come back');
+      return { typed: $('#input').value, attachments: S.attachments.length, waiting: S.queue.length };
+    });
+    deepEqual(r, { typed: 'look', attachments: 1, waiting: 0 });
+  },
+
+  async 'Compact from the chat menu'({ page }) {
+    const r = await page.run(async () => {
+      await T.open(await T.chat('one'));
+      await send('two');
+      $('#chat-menu').click();
+      const entry = [...document.querySelectorAll('#menu-root button')].find((b) => /Compact/.test(b.innerText));
+      const label = entry.innerText;
+      entry.click();
+      await T.until(() => T.button('.modal', 'Compact'), 'the question');
+      T.button('.modal', 'Compact').click();
+      await T.until(() => !S.busy && S.items.length === 1, 'the summary');
+      return { label, text: T.thread(), usage: $('#usage').title };
+    });
+    match(r.label, /Context: [\d.]+k? of 180\.0k tokens/);
+    match(r.text, /summarised/);
+    match(r.usage, /^Context: /);
+  },
+
+  async 'The context size of a model can be set'({ page, api }) {
+    const r = await page.run(async () => {
+      const set = async (v) => {
+        const i = $('[aria-label="Context size of mock/m2"]');
+        i.value = v;
+        i.dispatchEvent(new Event('change'));
+        await T.sleep(300);
+        return i.value;
+      };
+      await T.until(() => S.models.length, 'the model list');
+      openSettings('models');
+      await T.until(() => $('[aria-label="Context size of mock/m2"]'), 'the models');
+      const normal = $('[aria-label="Context size of mock/m2"]').placeholder;
+      return { normal, sizes: [await set('8,192'), await set('32K'), await set('lots'), await set('5'), await set('')] };
+    });
+    deepEqual(r, { normal: '180k', sizes: ['8192', '32k', '32k', '32k', ''] });
+    deepEqual((await api.call('/api/settings')).value.context_windows, {});
   },
 
   async 'A quick double send makes one chat'({ page }) {

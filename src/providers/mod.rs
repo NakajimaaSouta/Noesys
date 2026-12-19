@@ -101,6 +101,15 @@ impl Provider {
     }
 }
 
+/// The reply, or the error its status and text stand for.
+pub(crate) async fn check(resp: reqwest::Response) -> Result<reqwest::Response, ProviderError> {
+    let status = resp.status().as_u16();
+    if status < 400 {
+        return Ok(resp);
+    }
+    Err(classify_status(status, &resp.text().await.unwrap_or_default()))
+}
+
 /// A tool call's streamed arguments. Anything but a JSON object (cut off,
 /// invalid) is flagged for the tool executor, which returns an error result
 /// instead of running the tool.

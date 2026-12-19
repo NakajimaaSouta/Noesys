@@ -179,8 +179,8 @@ pub async fn repl(mut agent: Agent, mut session_id: String) -> Result<()> {
                 "cost" | "usage" => {
                     let u = agent.usage;
                     println!(
-                        "input {} tokens (cache read {}), output {} tokens; last prompt ≈ {} / {} context",
-                        u.input_tokens, u.cache_read_tokens, u.output_tokens, agent.last_prompt_tokens, agent.ctx.config.context_window
+                        "input {} tokens (cache read {}), output {} tokens; context ≈ {} / {}",
+                        u.input_tokens, u.cache_read_tokens, u.output_tokens, agent.context_used(), agent.ctx.config.context_window_for(&agent.model)
                     );
                 }
                 "todos" => {

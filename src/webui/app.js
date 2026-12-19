@@ -85,7 +85,10 @@ const S = {
   usage: null,
   tps: null,
   todos: [],
+  context: null, // how full the model's context is: { used, window } in tokens
+  queue: [], // messages waiting for the running reply: { id, text, images: count, held }
   busy: false,
+  canQueue: false, // the running reply takes messages
   nav: 0, // counts view changes: an answer that belongs to an earlier view is dropped
   stream: null, // the reply this page is reading: { id: chat id, ctl }
   streamItem: null, // assistant item being streamed
@@ -438,13 +441,15 @@ function chatMenu(anchor, c) {
     { label: c.pinned ? 'Unpin' : 'Pin', icon: ICON.pin, run: () => patchChat(c.id, { pinned: !c.pinned }) },
     { label: c.project ? 'Move to another project' : 'Add to project', icon: ICON.folder, run: () => moveToProject(c) },
     { label: 'Export as Markdown', icon: ICON.down, run: () => exportChat(c.id) },
+    S.view === 'chat' && S.chat && S.chat.id === c.id && S.items.length > 2
+      ? { label: 'Compact', sub: contextText() || 'Summarise the chat to free up context', icon: ICON.minus, run: () => compactChat(c) } : null,
     c.archived
       ? { label: 'Unarchive', icon: ICON.unarchive, run: async () => { if (await patchChat(c.id, { archived: false })) toast('Chat restored'); } }
       : { label: 'Archive', icon: ICON.archive, run: async () => {
         if (await patchChat(c.id, { archived: true })) { if (S.chat && S.chat.id === c.id) newChat(); toast('Chat archived'); }
       } },
     { label: 'Delete', icon: ICON.trash, danger: true, run: () => deleteChat(c) },
-  ]);
+  ].filter(Boolean));
 }
 
 function renderSidebar() {
@@ -639,6 +644,7 @@ function renderHeader() {
   $('#perm-btn').classList.toggle('warn', pm[0] === 'bypass');
   const u = S.usage;
   $('#usage').textContent = u && (u.input_tokens || u.output_tokens) ? `${fmtN(u.input_tokens)} in · ${fmtN(u.output_tokens)} out` : '';
+  $('#usage').title = [contextText(), u && u.cache_read_tokens ? `${fmtN(u.cache_read_tokens)} of the input read from the provider's cache` : ''].filter(Boolean).join('\n');
   $('#chat-menu').hidden = !S.chat;
   $('#input').placeholder = S.imageMode ? 'Describe the image to generate…'
     : c.mode === 'chat' ? 'Send a Message' : 'Ask Lumen to read, change or run code…';
@@ -723,6 +729,9 @@ function plusMenu(anchor) {
   menu(anchor, entries, { above: true });
 }
 
+/// "Context: 12k of 180k tokens", or '' when it isn't known.
+const contextText = () => (S.context && S.context.used ? `Context: ${fmtN(S.context.used)} of ${fmtN(S.context.window)} tokens` : '');
+
 const fmtN = (n) => (n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : String(n || 0));
 
 /// The mode and model last picked for a new chat. How much the agent may do
@@ -771,6 +780,23 @@ function renderTodos() {
   box.innerHTML = '';
   box.append(h('div', { class: 'todo-head' }, h('span', {}, 'Tasks'), h('span', {}, `${done}/${todos.length}`)),
     ...todos.map((t) => h('div', { class: 'todo ' + t.status }, h('span', {}, t.status === 'completed' ? '✓' : t.status === 'in_progress' ? '▸' : '○'), h('span', {}, t.content))));
+}
+
+/// The messages waiting for the running reply, above the message box.
+function renderQueue() {
+  const box = $('#queue');
+  const items = S.view === 'chat' && S.chat ? S.queue : [];
+  box.hidden = !items.length;
+  box.innerHTML = '';
+  if (!items.length) return;
+  const held = items.every((m) => m.held);
+  box.append(h('div', { class: 'todo-head' }, h('span', {}, held ? 'Not sent: the reply was stopped or failed' : 'Waiting: goes to the model at its next step')),
+    ...items.map((m) => h('div', { class: 'queued' },
+      h('span', { class: 'queued-t', title: clip(m.text, 1000) }, clip(m.text, 300) || 'Image',
+        m.images ? h('span', { class: 'muted' }, ` · ${plural(m.images, 'image')}`) : null),
+      m.held && !S.busy ? h('button', { type: 'button', class: 'link-btn', onclick: () => sendQueued(m) }, 'Send now') : null,
+      h('button', { type: 'button', class: 'icon-btn sm', html: ICON.edit, title: 'Edit', 'aria-label': 'Edit the waiting message', onclick: async () => { const q = await takeQueued(m); if (q) toComposer(q); } }),
+      h('button', { type: 'button', class: 'icon-btn sm', html: ICON.x, title: 'Remove', 'aria-label': 'Remove the waiting message', onclick: () => takeQueued(m) }))));
 }
 
 /// Turn a raw provider/model slug into a readable label and provider, e.g.
@@ -1234,6 +1260,8 @@ async function openChat(id, { follow = true, after = null } = {}) {
     else S.items.push({ role: 'assistant', parts: extra });
   }
   S.todos = v.todos || [];
+  S.queue = v.queue || [];
+  if (v.context || !after) S.context = v.context; // not known while a reply runs
   S.view = 'chat';
   S.project = null;
   // Work left behind in another chat must not keep this chat's composer locked.
@@ -1259,6 +1287,16 @@ async function waitUntilIdle(id, nav) {
   if (nav === S.nav) openChat(id);
 }
 
+/// Show a message and the reply that begins under it. Returns the reply.
+function addTurn(ev) {
+  const item = { role: 'assistant', parts: [] };
+  S.items.push({ role: 'user', text: ev.text, images: ev.images || [], skill: ev.skill || undefined }, item);
+  S.streamItem = item;
+  scheduleRender(true);
+  scrollBottom();
+  return item;
+}
+
 /// Replay the chat's running turn from its start and follow it to the end, so
 /// its text, tool calls and approval requests show as if this page had sent it.
 async function followChat(id) {
@@ -1273,6 +1311,7 @@ async function followChat(id) {
     const headers = S.token ? { Authorization: 'Bearer ' + S.token } : {};
     const res = await fetch(`/api/chats/${id}/live`, { headers, signal: ctl.signal });
     if (!res.ok) throw new Error(res.statusText);
+    if (S.stream && S.stream.ctl === ctl) openQueue();
     await readSSE(res, (ev) => {
       if (ctl.signal.aborted) return;
       if (ev.type === 'idle') { idle = true; return; }
@@ -1281,11 +1320,7 @@ async function followChat(id) {
           const pos = S.items.findIndex((x) => x.role === 'user' && x.index === ev.rewind_to);
           if (pos >= 0) S.items = S.items.slice(0, pos);
         }
-        item = { role: 'assistant', parts: [] };
-        S.items.push({ role: 'user', text: ev.text, images: ev.images || [], skill: ev.skill || undefined }, item);
-        S.streamItem = item;
-        scheduleRender(true);
-        scrollBottom();
+        item = addTurn(ev);
         return;
       }
       if (item) { applyEvent(item, ev); scheduleRender(); }
@@ -1310,6 +1345,8 @@ function newChat() {
   S.usage = null;
   S.tps = null;
   S.todos = [];
+  S.queue = [];
+  S.context = null;
   S.view = 'chat';
   S.project = null;
   if (S.draft.project) resetDraft();
@@ -1420,8 +1457,13 @@ function applyEvent(item, ev) {
     case 'error':
       parts.push({ type: 'error', text: ev.message });
       break;
+    case 'queue':
+      S.queue = ev.items;
+      renderQueue();
+      break;
     case 'done':
       if (ev.usage) S.usage = ev.usage;
+      if (ev.context) S.context = ev.context;
       item.tps = ev.tps;
       if (ev.todos) S.todos = ev.todos;
       if (ev.title && S.chat) S.chat.title = ev.title;
@@ -1441,25 +1483,85 @@ function restoreComposer(text) {
   updateSend();
 }
 
+/// What is sent for a text with attachments: the files' text goes before it.
+function withAttachments(text, attachments) {
+  const files = attachments.filter((a) => !a.image).map((a) => `Attached file \`${a.name}\`:\n\n\`\`\`\n${a.text}\n\`\`\``);
+  return { full: [...files, ...(text || !files.length ? [text] : [])].join('\n\n'), imageUrls: attachments.filter((a) => a.image).map((a) => a.url) };
+}
+
+/// Nothing was sent: give the message back.
+function giveBack(typed, attachments) {
+  restoreComposer(typed);
+  if (attachments.length && !S.attachments.length) { S.attachments = attachments; renderAttachments(); updateSend(); }
+}
+
+const imageAttachments = (urls) => urls.map((url) => ({ name: 'image', url, image: true }));
+
+/// The running reply takes messages from now on.
+function openQueue() {
+  S.canQueue = true;
+  updateSend();
+}
+
+/// One at a time, so that messages keep their order.
+let queueing = Promise.resolve();
+
+/// Add a message to the running reply: the model sees it at its next step, or
+/// answers it next when the reply ends first.
+function queueMessage(text, typed) {
+  const id = S.chat.id, attachments = S.attachments;
+  const { full, imageUrls } = withAttachments(text, attachments);
+  S.attachments = [];
+  renderAttachments();
+  updateSend();
+  queueing = queueing.then(async () => {
+    try {
+      await api(`/api/chats/${id}/queue`, { method: 'POST', body: { text: full, images: imageUrls.map(dataUrlParts) } });
+    } catch (e) {
+      toast('Message not sent: ' + e.message, true);
+      giveBack(typed, attachments);
+    }
+  });
+  return queueing;
+}
+
+/// Take a waiting message back from the server. Null when it was sent already.
+async function takeQueued(m) {
+  const id = S.chat.id;
+  try {
+    const q = await api(`/api/chats/${id}/queue/${m.id}`, { method: 'DELETE' });
+    if (S.chat && S.chat.id === id) { S.queue = S.queue.filter((x) => x.id !== m.id); renderQueue(); }
+    return q;
+  } catch (e) { toast(e.message, true); return null; }
+}
+
+/// Put a message in front of what is in the message box.
+function toComposer(q) {
+  const input = $('#input');
+  input.value = [q.text, input.value].filter((t) => t.trim()).join('\n\n');
+  S.attachments.push(...imageAttachments(q.images));
+  renderAttachments();
+  autoGrow();
+  input.focus();
+}
+
+async function sendQueued(m) {
+  const id = S.chat.id;
+  const q = await takeQueued(m);
+  if (!q) return;
+  if (S.busy || !S.chat || S.chat.id !== id) toComposer(q); // something else began meanwhile
+  else await send(q.text, undefined, q.images, q.text);
+}
+
+/// `rewindTo`: the message this one replaces. `keepImages`: send these images
+/// and leave the attachments in the message box alone.
 async function send(text, rewindTo, keepImages, typed) {
   if (S.busy) return;
-  let full = text;
-  let imageUrls = keepImages || [];
-  const keepAttachments = rewindTo == null && S.attachments.length ? S.attachments : null;
-  if (keepAttachments) {
-    const files = keepAttachments.filter((a) => !a.image);
-    imageUrls = keepAttachments.filter((a) => a.image).map((a) => a.url);
-    if (files.length) {
-      full = files.map((a) => `Attached file \`${a.name}\`:\n\n\`\`\`\n${a.text}\n\`\`\``).join('\n\n') + (text ? '\n\n' + text : '');
-    }
-  }
+  const attachments = keepImages ? imageAttachments(keepImages) : rewindTo == null ? S.attachments : [];
+  const { full, imageUrls } = withAttachments(text, attachments);
   const body = JSON.stringify({ text: full, rewind_to: rewindTo ?? null, images: imageUrls.map(dataUrlParts) });
-  if (keepAttachments) { S.attachments = []; renderAttachments(); }
-  // Nothing was sent: give the message back.
-  const restore = () => {
-    restoreComposer(typed);
-    if (keepAttachments && !S.attachments.length) { S.attachments = keepAttachments; renderAttachments(); updateSend(); }
-  };
+  if (attachments === S.attachments && attachments.length) { S.attachments = []; renderAttachments(); }
+  const restore = () => giveBack(typed, rewindTo == null ? attachments : []);
   const post = async (chat, signal) => {
     const headers = { 'Content-Type': 'application/json' };
     if (S.token) headers.Authorization = 'Bearer ' + S.token;
@@ -1481,7 +1583,7 @@ async function send(text, rewindTo, keepImages, typed) {
     const pos = S.items.findIndex((x) => x.role === 'user' && x.index === rewindTo);
     if (pos >= 0) S.items = S.items.slice(0, pos);
   }
-  const item = { role: 'assistant', parts: [] };
+  let item = { role: 'assistant', parts: [] };
   const ran = /^\/([\w.\-]+)/.exec(full);
   const skill = ran && skillCache.list.some((s) => s.name === ran[1] && s.enabled) ? ran[1] : undefined;
   S.items.push({ role: 'user', text: full, images: imageUrls, skill }, item);
@@ -1498,8 +1600,13 @@ async function send(text, rewindTo, keepImages, typed) {
   try {
     const res = await post(chat, ctl.signal);
     reached = true;
+    if (S.stream && S.stream.ctl === ctl) openQueue();
     await readSSE(res, (ev) => {
       if (ctl.signal.aborted) return;
+      if (ev.type === 'user') { // the first one is this message, shown already
+        if (ev.queued) item = addTurn(ev);
+        return;
+      }
       applyEvent(item, ev);
       scheduleRender();
     });
@@ -1536,6 +1643,27 @@ async function startTurn(restore) {
   }
 }
 
+/// Replace the conversation with a summary to free up context.
+async function compactChat(c) {
+  if (S.busy) { toast('Wait for the current reply to finish', true); return; }
+  if (!(await confirm2('Compact this chat?', 'A summary takes the place of all messages so far, for you and for the model. '
+    + 'This can\'t be undone, and file changes made in this chat can no longer be reverted here. Export the chat first if you want to keep it.', 'Compact'))) return;
+  if (S.busy || !S.chat || S.chat.id !== c.id) return;
+  const stream = { id: c.id, ctl: new AbortController() }; // leaving the chat doesn't stop it
+  S.stream = stream;
+  S.items.push({ role: 'notice', text: 'Summarising the conversation…' });
+  setBusy(true);
+  renderThread();
+  scrollBottom();
+  try {
+    await api(`/api/chats/${c.id}/compact`, { method: 'POST' });
+  } catch (e) { toast(e.message, true); }
+  if (S.stream !== stream) return; // the user is looking at something else
+  S.stream = null;
+  setBusy(false);
+  await openChat(c.id);
+}
+
 // ------------------------------------------------------------------ image generation
 
 const imagesReady = () => !!(S.ui.images && S.ui.images.enabled && S.ui.images.connection && S.ui.images.model);
@@ -1543,6 +1671,7 @@ const imagesReady = () => !!(S.ui.images && S.ui.images.enabled && S.ui.images.c
 function setImageMode(on) {
   S.imageMode = on && imagesReady();
   $('#image-mode').hidden = !S.imageMode;
+  updateSend();
   renderHeader();
   if (S.imageMode) $('#input').focus();
 }
@@ -1585,14 +1714,22 @@ async function generateImage(prompt, rewindTo, typed) {
 
 function setBusy(b, noStop) {
   S.busy = b;
-  $('#send').hidden = b;
+  S.canQueue = false; // see openQueue
   $('#stop').hidden = !b || !!noStop; // image generation can't be stopped half-way
   renderStatus();
+  renderQueue();
   updateSend();
 }
 
+/// While a reply runs, Send appears next to Stop once there is something to add.
 function updateSend() {
-  $('#send').disabled = S.busy || (!$('#input').value.trim() && !S.attachments.length);
+  const btn = $('#send');
+  const some = !!$('#input').value.trim() || S.attachments.length > 0;
+  const queue = S.busy && S.canQueue && !S.imageMode;
+  btn.hidden = S.busy && !(queue && some);
+  btn.disabled = !some || (S.busy && !queue);
+  btn.title = queue ? 'Add to the running reply' : 'Send';
+  btn.setAttribute('aria-label', btn.title);
 }
 
 // ------------------------------------------------------------------ composer
@@ -2170,6 +2307,22 @@ async function modelsTab(el, m) {
   const hidden = new Set(S.ui.hidden_models || []);
   const q = h('input', { class: 'st-input', type: 'search', placeholder: 'Search Models' });
   const list = h('div', { class: 'model-list' });
+  /// The model's context size; empty means the normal one.
+  const contextInput = (x) => {
+    const target = x.kind === 'alias' ? (x.label || '').split(' → ')[1] : '';
+    const text = (n) => (n ? (n % 1000 ? String(n) : n / 1000 + 'k') : '');
+    const input = h('input', { class: 'st-input ctx', value: text(s.context_windows[x.id]), placeholder: text(s.context_windows[target] || s.context_window),
+      title: 'Context size in tokens, such as 8192 or 32k', 'aria-label': 'Context size of ' + x.id, spellcheck: 'false', autocomplete: 'off' });
+    input.onchange = async () => {
+      const n = parseTokens(input.value);
+      try {
+        if (Number.isNaN(n)) throw new Error('Write the context size as a number of tokens, such as 8192 or 32k');
+        s = await api('/api/settings', { method: 'PUT', body: { context_windows: { [x.id]: n } } });
+      } catch (e) { toast(e.message, true); }
+      input.value = text(s.context_windows[x.id]);
+    };
+    return input;
+  };
   const draw = () => {
     list.innerHTML = '';
     const needle = q.value.trim().toLowerCase();
@@ -2178,6 +2331,7 @@ async function modelsTab(el, m) {
       avatarEl(x.provider || x.id, 'sm'),
       h('div', { class: 'grow' }, h('div', { class: 'mid' }, x.id), x.kind === 'alias' ? h('div', { class: 'st-help' }, x.label) : null),
       h('span', { class: 'badge' }, x.kind === 'alias' ? 'alias' : x.provider),
+      contextInput(x),
       toggle(!hidden.has(x.id), async (on) => {
         if (on) hidden.delete(x.id); else hidden.add(x.id);
         await saveUi({ hidden_models: [...hidden] });
@@ -2193,7 +2347,7 @@ async function modelsTab(el, m) {
       h('div', { class: 'field' }, h('label', {}, 'Default Model'), def, h('div', { class: 'help' }, 'Used for new chats.')),
       h('div', { class: 'field' }, h('label', {}, 'Task Model'), fast, h('div', { class: 'help' }, 'Used for chat titles, sub-agents and summarising long conversations. A fast, cheap model works well.'))),
     hr(),
-    section('Models', h('div', { class: 'st-help', style: 'margin-bottom:6px' }, 'Turn a model off to hide it from the model selector.'), q, list),
+    section('Models', h('div', { class: 'st-help', style: 'margin-bottom:6px' }, 'Turn a model off to hide it from the model selector. The number is its context size in tokens: Lumen summarises a long conversation before it gets there. Set it for models with a small context, such as local ones (8192, 32k).'), q, list),
     saveBar(async () => {
       try {
         await api('/api/settings', { method: 'PUT', body: { model: def.value.trim(), fast_model: fast.value.trim() } });
@@ -2205,6 +2359,13 @@ async function modelsTab(el, m) {
         toast('Settings saved successfully!');
       } catch (e) { toast(e.message, true); }
     }));
+}
+
+/// "8192", "32k", "1M" -> tokens; null when empty, NaN when it isn't a size.
+function parseTokens(text) {
+  const m = /^([\d.]+)([km]?)$/i.exec(text.replace(/[\s,_]/g, ''));
+  if (!text.trim()) return null;
+  return m ? Math.round(Number(m[1]) * { '': 1, k: 1e3, m: 1e6 }[m[2].toLowerCase()]) : NaN;
 }
 
 // --- images
@@ -3339,7 +3500,7 @@ function bind() {
   $('#composer').onsubmit = (e) => {
     e.preventDefault();
     const text = input.value.trim();
-    if ((!text && !S.attachments.length) || S.busy) return;
+    if ((!text && !S.attachments.length) || (S.busy && (!S.canQueue || S.imageMode))) return;
     const typed = input.value;
     if (S.imageMode) {
       if (!text) { toast('Describe the image to generate', true); return; }
@@ -3352,7 +3513,9 @@ function bind() {
     autoGrow();
     closeSlash();
     const onlyImages = S.attachments.length && S.attachments.every((a) => a.image);
-    send(text || (onlyImages ? '' : 'Please look at the attached file(s).'), undefined, undefined, typed);
+    const message = text || (onlyImages ? '' : 'Please look at the attached file(s).');
+    if (S.busy) queueMessage(message, typed);
+    else send(message, undefined, undefined, typed);
   };
   $('#stop').onclick = async () => { if (S.chat) { try { await api(`/api/chats/${S.chat.id}/stop`, { method: 'POST' }); } catch (e) { toast(e.message, true); } } };
   $('#image-mode').onclick = () => setImageMode(false);

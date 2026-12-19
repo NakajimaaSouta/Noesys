@@ -200,7 +200,7 @@ mod tests {
     async fn stop_works_before_the_server_answers() {
         let r = serve(vec![""]).await;
         let msgs = vec![crate::types::Message::user_text("hi")];
-        let req = Request { system: "", messages: &msgs, tools: &[], max_tokens: 16, params: None };
+        let req = Request { system: "", messages: &msgs, tools: &[], max_tokens: 16, params: None, cache: false };
         let cancel = Arc::new(AtomicBool::new(false));
         let c = cancel.clone();
         tokio::spawn(async move {
@@ -217,7 +217,7 @@ mod tests {
         let full = "data: {\"choices\":[{\"delta\":{\"content\":\"whole\"}}]}\n\ndata: [DONE]\n\n";
         let r = serve(vec![half, full]).await;
         let msgs = vec![crate::types::Message::user_text("hi")];
-        let req = Request { system: "", messages: &msgs, tools: &[], max_tokens: 16, params: None };
+        let req = Request { system: "", messages: &msgs, tools: &[], max_tokens: 16, params: None, cache: false };
         let mut shown = String::new();
         let res = r
             .complete("a/m", &req, &mut |e| match e {
@@ -296,7 +296,7 @@ mod tests {
     async fn unreachable_provider_falls_back_then_errors() {
         let r = router();
         let msgs = vec![crate::types::Message::user_text("hi")];
-        let req = Request { system: "", messages: &msgs, tools: &[], max_tokens: 16, params: None };
+        let req = Request { system: "", messages: &msgs, tools: &[], max_tokens: 16, params: None, cache: false };
         let mut notices = Vec::new();
         let cancel = AtomicBool::new(false);
         let res = Router { retries: 0, ..r }

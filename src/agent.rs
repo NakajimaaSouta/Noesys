@@ -50,6 +50,10 @@ pub enum AgentEvent {
 
 pub type Sink = Arc<dyn Fn(AgentEvent) + Send + Sync>;
 
+/// Takes the next message the user wrote while the reply was running: its text
+/// and images.
+pub type Inbox = Arc<dyn Fn() -> Option<(String, Vec<Block>)> + Send + Sync>;
+
 /// Renders agent events to the terminal.
 pub fn terminal_sink() -> Sink {
     // (in_thinking, started_text)
@@ -119,6 +123,8 @@ pub struct Agent {
     /// Decode speed of the last turn's output, in tokens per second.
     pub last_tps: Option<f64>,
     pub sink: Sink,
+    /// Asked between two steps for messages to add to the running turn (web UI).
+    pub inbox: Option<Inbox>,
     /// Plain chat: no tools, general-assistant system prompt.
     pub chat_mode: bool,
     /// Generation parameters from the web UI settings.
@@ -232,6 +238,7 @@ impl Agent {
             last_prompt_tokens: 0,
             last_tps: None,
             sink,
+            inbox: None,
             chat_mode: false,
             params: Params::default(),
             user_system: String::new(),
@@ -307,14 +314,27 @@ impl Agent {
         }
     }
 
-    fn estimate_tokens(&self) -> u64 {
-        let chars: usize = self.messages.iter().map(|m| m.char_len()).sum::<usize>() + self.system.len();
-        (chars / 4) as u64
+    /// Roughly how much of the model's context the conversation takes, in tokens.
+    pub fn context_used(&self) -> u64 {
+        let tools: usize = self.tools.iter().map(|t| t.description.len() + t.input_schema.to_string().len()).sum();
+        let estimate = message_tokens(&self.messages) + ((self.system.len() + tools) / 4) as u64;
+        // The last call's own count, plus what was added since (tool results).
+        let since = self.messages.iter().rposition(|m| m.role == Role::Assistant).map_or(0, |i| i + 1);
+        let counted = match self.last_prompt_tokens {
+            0 => 0,
+            n => n + message_tokens(&self.messages[since..]),
+        };
+        estimate.max(counted)
     }
 
-    fn should_compact(&self) -> bool {
-        let used = self.last_prompt_tokens.max(self.estimate_tokens());
-        used > self.ctx.config.context_window * 85 / 100 && self.messages.len() > 2
+    /// `adding`: the tokens about to be added to the conversation.
+    fn should_compact(&self, adding: u64) -> bool {
+        let limit = self.ctx.config.compact_at(&self.model);
+        self.messages.len() > 2
+            && self.context_used() + adding > limit
+            // Otherwise it's the instructions and tools that fill a small
+            // context, and compacting before every step would not help.
+            && message_tokens(&self.messages) > limit / 4
     }
 
     /// Replace the history with a model-written summary.
@@ -335,24 +355,21 @@ impl Agent {
         if let Some(f) = focus {
             ask.push_str(&format!("\nFocus especially on: {f}"));
         }
-        // Close any dangling tool calls so the history is valid.
-        if let Some(last) = history.last() {
-            if last.role == Role::Assistant && !last.tool_uses().is_empty() {
-                let results = last
-                    .tool_uses()
-                    .into_iter()
-                    .map(|(id, _, _)| Block::ToolResult { tool_use_id: id, content: "(skipped)".into(), is_error: true })
-                    .collect();
-                history.push(Message { role: Role::User, content: results });
-            }
-        }
+        close_tool_calls(&mut history, "(skipped)");
         match history.last_mut() {
             Some(m) if m.role == Role::User => m.content.push(Block::Text { text: ask }),
             _ => history.push(Message::user_text(ask)),
         }
-        let req = Request { system: &self.system, messages: &history, tools: &[], max_tokens: 8000, params: None };
-        let fast = self.ctx.config.fast_model().to_string();
-        let c = self.ctx.router().complete(&fast, &req, &mut |_| {}, &self.ctx.cancel).await?;
+        // The task model writes the summary, unless only the chat's own model has
+        // room for the whole conversation.
+        let cfg = &self.ctx.config;
+        let room = |model: &str| cfg.context_window_for(model).saturating_sub(cfg.max_tokens_for(model).min(8000) as u64);
+        let (fast, size) = (cfg.fast_model(), self.context_used());
+        let model = if size <= room(fast) || room(fast) >= room(&self.model) { fast } else { &self.model }.to_string();
+        shorten_results(&mut history, room(&model).saturating_sub((self.system.len() / 4) as u64));
+        let max_tokens = cfg.max_tokens_for(&model).min(8000);
+        let req = Request { system: &self.system, messages: &history, tools: &[], max_tokens, params: None, cache: false };
+        let c = self.ctx.router().complete(&model, &req, &mut |_| {}, &self.ctx.cancel).await?;
         self.usage.add(&c.usage);
         let summary: String = c
             .blocks
@@ -381,8 +398,8 @@ impl Agent {
 
     /// Compact when the context is nearly full. A failure is not the end of the
     /// turn (the next request may still fit), a Stop is.
-    async fn compact_if_needed(&mut self) -> Result<bool> {
-        if !self.should_compact() {
+    async fn compact_if_needed(&mut self, adding: u64) -> Result<bool> {
+        if !self.should_compact(adding) {
             return Ok(false);
         }
         match self.compact(None).await {
@@ -415,15 +432,9 @@ impl Agent {
             Some(r) => Some(r?),
             None => None,
         };
-        let compacted = self.compact_if_needed().await;
-        let mut blocks = images;
-        if !input.trim().is_empty() || blocks.is_empty() {
-            blocks.push(Block::Text { text: input });
-        }
-        if let Some(s) = skill {
-            blocks.push(Block::Text { text: s });
-        }
-        self.push_user(blocks);
+        let message = Message { role: Role::User, content: user_blocks(input, images, skill) };
+        let compacted = self.compact_if_needed(message_tokens(std::slice::from_ref(&message))).await;
+        self.push_user(message.content);
         self.turn_start = self.messages.len() - 1;
         compacted?; // stopped: the message stays in the history all the same
         let max_steps = self.ctx.config.max_steps;
@@ -431,7 +442,7 @@ impl Agent {
 
         for step in 0..max_steps {
             // Keep the pending tool results; they get summarised too.
-            if step > 0 && self.compact_if_needed().await? {
+            if step > 0 && self.compact_if_needed(0).await? {
                 self.push_user(vec![Block::Text { text: "Continue the task where you left off.".into() }]);
             }
             let sink = self.sink.clone();
@@ -480,8 +491,9 @@ impl Agent {
                 system: &self.system,
                 messages: &self.messages,
                 tools: &self.tools,
-                max_tokens: self.ctx.config.max_tokens,
+                max_tokens: self.ctx.config.max_tokens_for(&self.model),
                 params: if self.params.is_empty() { None } else { Some(&self.params) },
+                cache: true,
             };
             let router = self.ctx.router();
             let call_start = std::time::Instant::now();
@@ -495,8 +507,9 @@ impl Agent {
                         system: &self.system,
                         messages: &self.messages,
                         tools: &[],
-                        max_tokens: self.ctx.config.max_tokens,
+                        max_tokens: self.ctx.config.max_tokens_for(&self.model),
                         params: if self.params.is_empty() { None } else { Some(&self.params) },
+                        cache: true,
                     };
                     result = router.complete(&self.model, &req, &mut on, &self.ctx.cancel).await;
                 }
@@ -610,6 +623,13 @@ impl Agent {
             if self.ctx.cancel.load(Ordering::Relaxed) {
                 bail!("interrupted");
             }
+            // What the user wrote meanwhile goes along with the results.
+            while let Some((text, images)) = self.inbox.as_ref().and_then(|next| next()) {
+                let skill = crate::skills::expand(&self.ctx.cwd, &text).and_then(|r| {
+                    r.map_err(|e| self.emit(AgentEvent::Notice { text: format!("{e:#}") })).ok()
+                });
+                self.push_user(user_blocks(text, images, skill));
+            }
         }
         self.emit(AgentEvent::Notice { text: format!("stopped after {max_steps} steps") });
         Ok(final_text)
@@ -617,16 +637,47 @@ impl Agent {
 
     /// Make the history valid after an interrupted turn.
     pub fn repair_after_interrupt(&mut self) {
-        if let Some(last) = self.messages.last() {
-            if last.role == Role::Assistant && !last.tool_uses().is_empty() {
-                let results = last
-                    .tool_uses()
-                    .into_iter()
-                    .map(|(id, _, _)| Block::ToolResult { tool_use_id: id, content: INTERRUPTED.into(), is_error: true })
-                    .collect();
-                self.messages.push(Message { role: Role::User, content: results });
+        close_tool_calls(&mut self.messages, INTERRUPTED);
+    }
+}
+
+/// A message of the user: images first, then the text, then the skill it runs.
+fn user_blocks(text: String, images: Vec<Block>, skill: Option<String>) -> Vec<Block> {
+    let mut blocks = images;
+    if !text.trim().is_empty() || blocks.is_empty() {
+        blocks.push(Block::Text { text });
+    }
+    blocks.extend(skill.map(|text| Block::Text { text }));
+    blocks
+}
+
+/// Rough size of `messages` in tokens.
+fn message_tokens(messages: &[Message]) -> u64 {
+    (messages.iter().map(Message::char_len).sum::<usize>() / 4) as u64
+}
+
+/// Cut long tool results in the middle until `history` fits in `room` tokens.
+/// For the summary only: one big file can be more than a small model can read.
+fn shorten_results(history: &mut [Message], room: u64) {
+    for max in [20_000, 8_000, 3_000, 1_000, 300] {
+        if message_tokens(history) <= room {
+            return;
+        }
+        for b in history.iter_mut().flat_map(|m| &mut m.content) {
+            if let Block::ToolResult { content, .. } = b {
+                *content = tools::clip(content, max);
             }
         }
+    }
+}
+
+/// Answer tool calls left open at the end with `note`, so the history is valid.
+fn close_tool_calls(messages: &mut Vec<Message>, note: &str) {
+    let Some(last) = messages.last().filter(|m| m.role == Role::Assistant) else { return };
+    let results: Vec<Block> =
+        last.tool_uses().into_iter().map(|(id, _, _)| Block::ToolResult { tool_use_id: id, content: note.into(), is_error: true }).collect();
+    if !results.is_empty() {
+        messages.push(Message { role: Role::User, content: results });
     }
 }
 
@@ -662,4 +713,23 @@ pub fn run_sub_agent(ctx: Arc<ToolCtx>, input: Value, parent: Sink) -> Pin<Box<d
         let report = if report.trim().is_empty() { "(sub-agent returned no text)".to_string() } else { report };
         Ok(ToolOutput::ok(report))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_results_are_cut_only_as_far_as_needed() {
+        let result = |n: usize| Message {
+            role: Role::User,
+            content: vec![Block::ToolResult { tool_use_id: "t".into(), content: "x".repeat(n), is_error: false }],
+        };
+        let mut h = vec![Message::user_text("keep me"), result(100_000), result(500)];
+        shorten_results(&mut h, 100_000);
+        assert_eq!(h[1].char_len(), 100_032, "it fits: left alone");
+        shorten_results(&mut h, 3_000);
+        assert!(message_tokens(&h) <= 3_000 && h[1].char_len() > 5_000);
+        assert_eq!((h[0].text().as_str(), h[2].char_len()), ("keep me", 532));
+    }
 }

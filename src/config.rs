@@ -135,6 +135,10 @@ pub struct Config {
     /// Compact the conversation when the prompt grows past this many tokens.
     #[serde(default = "default_context")]
     pub context_window: u64,
+    /// Context size of single models, for those that differ from
+    /// `context_window`: "provider/model" or alias -> tokens.
+    #[serde(default)]
+    pub context_windows: BTreeMap<String, u64>,
     /// Retries per route target on 429/5xx/network errors.
     #[serde(default = "default_retries")]
     pub retries: u32,
@@ -179,6 +183,10 @@ fast_model = "anthropic/claude-haiku-5-5"
 max_tokens = 32000
 context_window = 180000
 retries = 2
+
+# Models with another context size, such as a local one (tokens):
+# [context_windows]
+# "ollama/llama3.2" = 8192
 
 [aliases]
 opus   = "anthropic/claude-opus-5-5"
@@ -299,12 +307,18 @@ pub fn read_overrides() -> Result<toml::Table> {
 }
 
 pub fn write_overrides(t: &toml::Table) -> Result<()> {
-    std::fs::create_dir_all(home_dir())?;
-    let p = webui_overrides_path();
-    let tmp = p.with_extension("toml.tmp");
-    std::fs::write(&tmp, toml::to_string_pretty(t)?)?;
-    std::fs::rename(&tmp, &p)?;
-    Ok(())
+    write_file(&webui_overrides_path(), toml::to_string_pretty(t)?)
+}
+
+/// Write a file in one step, so a crash never leaves half of it. Makes its folder.
+pub fn write_file(path: &Path, data: impl AsRef<[u8]>) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    std::fs::write(&tmp, data)?;
+    Ok(std::fs::rename(&tmp, path)?)
 }
 
 fn merge(base: &mut toml::Value, over: toml::Value) {
@@ -359,6 +373,43 @@ impl Config {
     pub fn fast_model(&self) -> &str {
         self.fast_model.as_deref().unwrap_or(&self.model)
     }
+
+    /// The context size set for `model` itself, or for what its alias stands for.
+    fn own_context_window(&self, model: &str) -> Option<u64> {
+        let mut name = model.trim();
+        for _ in 0..8 {
+            if let Some(n) = self.context_windows.get(name) {
+                return Some(*n);
+            }
+            name = self.aliases.get(name)?;
+        }
+        None
+    }
+
+    /// How many tokens fit in `model`'s context.
+    pub fn context_window_for(&self, model: &str) -> u64 {
+        self.own_context_window(model).unwrap_or(self.context_window)
+    }
+
+    /// The longest reply to ask `model` for. The normal limit can be more than a
+    /// small model's whole context, so there it gets a quarter of it.
+    pub fn max_tokens_for(&self, model: &str) -> u32 {
+        match self.own_context_window(model) {
+            Some(n) => self.max_tokens.min((n / 4).clamp(1, u32::MAX as u64) as u32),
+            None => self.max_tokens,
+        }
+    }
+
+    /// Compact the conversation when it passes this many tokens. With a size of
+    /// its own, the model also gets room for its reply.
+    pub fn compact_at(&self, model: &str) -> u64 {
+        let window = self.context_window_for(model);
+        let most = window * 85 / 100;
+        match self.own_context_window(model) {
+            Some(_) => most.min(window - self.max_tokens_for(model) as u64),
+            None => most,
+        }
+    }
 }
 
 /// Write the sample config to ~/.lumen/config.toml if it doesn't exist.
@@ -370,4 +421,25 @@ pub fn init_config() -> Result<PathBuf> {
         std::fs::write(&path, SAMPLE_CONFIG)?;
     }
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_size_per_model() {
+        let mut cfg: Config = toml::from_str(SAMPLE_CONFIG).unwrap();
+        cfg.context_windows = BTreeMap::from([("llamacpp/default".into(), 8000), ("opus".into(), 1_000_000)]);
+        // Not listed: as before.
+        assert_eq!((cfg.context_window_for("ollama/x"), cfg.max_tokens_for("ollama/x"), cfg.compact_at("ollama/x")), (180_000, 32_000, 153_000));
+        // Through the alias `local`, and the reply fits as well.
+        assert_eq!((cfg.context_window_for("local"), cfg.max_tokens_for("local"), cfg.compact_at("local")), (8000, 2000, 6000));
+        // Set on the alias only.
+        assert_eq!((cfg.compact_at("opus"), cfg.max_tokens_for("opus")), (850_000, 32_000));
+        assert_eq!(cfg.context_window_for("anthropic/claude-opus-5-5"), 180_000);
+        // Aliases that point at each other end too.
+        cfg.aliases = BTreeMap::from([("a".into(), "b".into()), ("b".into(), "a".into())]);
+        assert_eq!(cfg.context_window_for("a"), 180_000);
+    }
 }

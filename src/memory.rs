@@ -79,14 +79,7 @@ fn read() -> Result<Store> {
 }
 
 fn save(s: &Store) -> Result<()> {
-    let p = path();
-    if let Some(d) = p.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    let tmp = p.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(s)?)?;
-    std::fs::rename(tmp, p)?;
-    Ok(())
+    crate::config::write_file(&path(), serde_json::to_vec_pretty(s)?)
 }
 
 impl Store {

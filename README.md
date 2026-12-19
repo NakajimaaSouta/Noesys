@@ -57,7 +57,7 @@ checks to `page-checks.mjs` and API checks to `server-checks.mjs`.
 
 ```powershell
 winget install JRSoftware.InnoSetup      # once
-.\installer.ps1                          # -> .\dist\Lumen-0.1.3-Setup.exe
+.\installer.ps1                          # -> .\dist\Lumen-0.1.4-Setup.exe
 ```
 
 `installer.ps1` runs the release build and then compiles
@@ -65,7 +65,7 @@ winget install JRSoftware.InnoSetup      # once
 user into `%LOCALAPPDATA%\Programs\Lumen` (no admin prompt; an all-users install is
 offered in the dialog), adds Start Menu and optional desktop shortcuts, and
 registers an uninstaller that can also delete `~/.lumen`. It warns when the
-WebView2 Runtime is missing. The current packaged build is version 0.1.3.
+WebView2 Runtime is missing. The current packaged build is version 0.1.4.
 
 ## Configure
 
@@ -87,6 +87,9 @@ local = "llamacpp/default"
 [fallbacks]   # tried in order after retries fail (429 / 5xx / network)
 "anthropic/claude-opus-5-5" = ["openrouter/anthropic/claude-opus-5.5", "local"]
 
+[context_windows]   # tokens; for models that differ from context_window (180000)
+"llamacpp/default" = 32768
+
 [providers.groq]
 kind = "openai"
 base_url = "https://api.groq.com/openai/v1"
@@ -97,6 +100,18 @@ Provider options: `kind` (`openai` | `anthropic`), `enabled` (default true), `ba
 `api_key`, `headers`, `extra_body` (merged into each request), `models` (advertised
 by the gateway), `max_tokens_field`, `timeout_secs`; Anthropic only: `thinking`,
 `effort`, `api_version`, `server_fallbacks`.
+
+**Context size.** Before a conversation fills 85% of the model's context, Lumen
+replaces it with a summary. `context_window` is the size for every model;
+`[context_windows]` sets it for one `provider/model` or alias, which also limits
+`max_tokens` to a quarter of it. Set it for local models, to the size the server was
+started with. Agent mode needs about 16k or more: its instructions and tools alone take
+roughly 6k, and each MCP server adds to that.
+
+**Prompt caching.** Requests to Anthropic connections mark the instructions, the tools
+and the conversation so far for caching, so a long chat or a task with many steps pays
+the much lower cache price for what the model has read before. The cache lasts about
+five minutes between requests. Other providers cache by themselves or not at all.
 
 Put project-specific instructions in `LUMEN.md` or `AGENTS.md` (also reads
 `CLAUDE.md`, and the older `ORION.md` name) at the repo root; they are added to
@@ -187,6 +202,16 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
   by sub-agents; not what commands or MCP tools change. Reverting a regenerated reply
   also reverts the one it replaced. Lumen keeps the copies in `~/.lumen/changes` for
   30 days; they are not part of backups.
+- **Write while a reply runs**: Send (or Enter) adds your message to the running reply.
+  The agent reads it before its next step, so you can correct it midway; a reply that
+  has no more steps ends first and your message is answered next. Until then it waits
+  above the message box, where you can edit or remove it. After a Stop or an error,
+  waiting messages are not sent by themselves: choose *Send now*, edit or remove them.
+  They are lost if Lumen is closed.
+- **Compact** (⋯ menu of the open chat) replaces the conversation with a summary to free
+  up context; the menu shows how much is in use. This can't be undone, and earlier file
+  changes can no longer be reverted from the chat, so export it first if you want to
+  keep it.
 - Edit a past message to rewind and resend from there, regenerate the last reply,
   stop a running reply (Esc), attach text files, copy messages or code blocks.
 - **Images in**: attach, paste or drop PNG, JPEG, GIF or WebP images (up to 10 per
@@ -215,7 +240,7 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
     llama.cpp, LM Studio). Turning off the connection your default model lives on
     moves the default (and task model) to one that is still on, so the app starts.
   - *Models*: default model, task model (titles, sub-agents, summaries), and a
-    searchable list to hide models from the selector.
+    searchable list to hide models from the selector and set each one's context size.
   - *Images*: turn image generation on and pick an OpenAI-compatible connection,
     an image model (`gpt-image-1`, `dall-e-3`, or whatever your server offers),
     the size and the quality. It uses the `/images/generations` endpoint, so OpenAI,

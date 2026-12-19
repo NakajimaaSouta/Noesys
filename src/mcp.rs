@@ -100,14 +100,7 @@ pub fn load_config() -> Result<McpFile> {
 }
 
 pub fn save_config(f: &McpFile) -> Result<()> {
-    let p = config_path();
-    if let Some(d) = p.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    let tmp = p.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(f)?)?;
-    std::fs::rename(tmp, p)?;
-    Ok(())
+    crate::config::write_file(&config_path(), serde_json::to_vec_pretty(f)?)
 }
 
 pub fn valid_server_name(n: &str) -> bool {

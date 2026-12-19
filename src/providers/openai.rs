@@ -1,10 +1,17 @@
 //! OpenAI-compatible Chat Completions adapter (streaming + function tools).
 
-use super::{classify_status, merge_extra, new_id, parse_tool_input, sse, Provider, ProviderError};
+use super::{check, classify_status, merge_extra, new_id, parse_tool_input, sse, Provider, ProviderError};
 use crate::types::{Block, Completion, Event, Message, OnEvent, Request, Role, StopReason, Usage};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
+
+async fn send(p: &Provider, mut rb: reqwest::RequestBuilder) -> Result<reqwest::Response, ProviderError> {
+    if let Some(key) = p.cfg.resolve_key() {
+        rb = rb.bearer_auth(key);
+    }
+    Ok(p.apply_headers(rb).send().await?)
+}
 
 fn to_wire_messages(system: &str, messages: &[Message]) -> Vec<Value> {
     let mut out = Vec::new();
@@ -134,16 +141,7 @@ pub async fn complete(
     merge_extra(&mut body, &p.cfg.extra_body);
 
     let url = format!("{}/chat/completions", p.cfg.base_url.trim_end_matches('/'));
-    let mut rb = p.http.post(&url).json(&body);
-    if let Some(key) = p.cfg.resolve_key() {
-        rb = rb.bearer_auth(key);
-    }
-    let resp = p.apply_headers(rb).send().await?;
-    let status = resp.status().as_u16();
-    if status >= 400 {
-        let text = resp.text().await.unwrap_or_default();
-        return Err(classify_status(status, &text));
-    }
+    let resp = check(send(p, p.http.post(&url).json(&body)).await?).await?;
 
     let mut text = String::new();
     let mut calls: BTreeMap<u64, PartialCall> = BTreeMap::new();
@@ -232,31 +230,13 @@ pub async fn complete(
 /// POST /images/generations (OpenAI Images API and compatible servers).
 pub async fn generate_image(p: &Provider, body: &Value) -> Result<Value, ProviderError> {
     let url = format!("{}/images/generations", p.cfg.base_url.trim_end_matches('/'));
-    let mut rb = p.http.post(&url).json(body);
-    if let Some(key) = p.cfg.resolve_key() {
-        rb = rb.bearer_auth(key);
-    }
-    let resp = p.apply_headers(rb).send().await?;
-    let status = resp.status().as_u16();
-    let text = resp.text().await.unwrap_or_default();
-    if status >= 400 {
-        return Err(classify_status(status, &text));
-    }
+    let text = check(send(p, p.http.post(&url).json(body)).await?).await?.text().await.unwrap_or_default();
     serde_json::from_str(&text).map_err(|e| ProviderError::Fatal(format!("bad image response: {e}")))
 }
 
 pub async fn list_models(p: &Provider) -> Result<Vec<String>, ProviderError> {
     let url = format!("{}/models", p.cfg.base_url.trim_end_matches('/'));
-    let mut rb = p.http.get(&url);
-    if let Some(key) = p.cfg.resolve_key() {
-        rb = rb.bearer_auth(key);
-    }
-    let resp = p.apply_headers(rb).send().await?;
-    let status = resp.status().as_u16();
-    let text = resp.text().await.unwrap_or_default();
-    if status >= 400 {
-        return Err(classify_status(status, &text));
-    }
+    let text = check(send(p, p.http.get(&url)).await?).await?.text().await.unwrap_or_default();
     let v: Value = serde_json::from_str(&text).map_err(|e| ProviderError::Fatal(e.to_string()))?;
     // OpenAI: {data:[{id}]}; Ollama native would be {models:[{name}]}.
     let list = v["data"].as_array().or_else(|| v["models"].as_array()).cloned().unwrap_or_default();
@@ -272,12 +252,7 @@ pub async fn list_models(p: &Provider) -> Result<Vec<String>, ProviderError> {
 pub async fn probe(p: &Provider, model: &str) -> Result<bool, ProviderError> {
     let body = json!({"model": model, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1});
     let url = format!("{}/chat/completions", p.cfg.base_url.trim_end_matches('/'));
-    let mut rb = p.http.post(&url).json(&body);
-    if let Some(key) = p.cfg.resolve_key() {
-        rb = rb.bearer_auth(key);
-    }
-    let resp = p.apply_headers(rb).send().await?;
-    let status = resp.status().as_u16();
+    let status = send(p, p.http.post(&url).json(&body)).await?.status().as_u16();
     if status >= 400 {
         return Ok(matches!(classify_status(status, ""), ProviderError::Retryable(_)));
     }

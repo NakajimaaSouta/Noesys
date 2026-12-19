@@ -25,12 +25,7 @@ pub fn new_id() -> String {
 
 impl Session {
     pub fn save(&self) -> Result<()> {
-        std::fs::create_dir_all(dir())?;
-        let path = dir().join(format!("{}.json", self.id));
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec(self)?)?;
-        std::fs::rename(&tmp, &path)?;
-        Ok(())
+        crate::config::write_file(&dir().join(format!("{}.json", self.id)), serde_json::to_vec(self)?)
     }
 
     pub fn load(id: &str) -> Result<Session> {
