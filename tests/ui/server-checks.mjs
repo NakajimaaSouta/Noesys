@@ -568,6 +568,46 @@ export const serverChecks = {
     }
   },
 
+  async 'The changes of a chat are added up, without what was reverted'({ api, ws }) {
+    const cwd = path.join(ws, 'sums');
+    fs.mkdirSync(cwd);
+    fs.writeFileSync(path.join(cwd, 'old.txt'), 'one\ntwo\nthree\n');
+    const id = await api.chat({ cwd, permission_mode: 'bypass' });
+    const diff = async () => (await api.call(`/api/chats/${id}/diff`)).value.files.map((f) => [f.path, f.kind, f.added, f.removed, f.exists]);
+    deepEqual(await diff(), []);
+    const edit = (a, b) => ['Edit', { file_path: 'old.txt', old_string: a, new_string: b }];
+    await api.turn(id, steps([['Read', { file_path: 'old.txt' }], edit('two', '2'), ['Write', { file_path: 'new.txt', content: 'a\nb\n' }]], 'Done.'));
+    await api.turn(id, steps([edit('2', 'two'), edit('three', '3')], 'Done.'));
+    deepEqual(await diff(), [['old.txt', 'edited', 1, 1, true], ['new.txt', 'created', 2, 0, true]], 'a change that was taken back does not count');
+    const last = (await changes(api, id)).at(-1);
+    equal((await api.call(`/api/chats/${id}/changes/${last.id}`, 'POST', { undo: false })).status, 200);
+    deepEqual((await diff())[0], ['old.txt', 'edited', 1, 1, true]);
+    match((await api.call(`/api/chats/${id}/diff`)).value.files[0].diff, /-two\n\+2/);
+    fs.rmSync(path.join(cwd, 'new.txt'));
+    equal((await diff())[1][4], false);
+    equal((await api.call('/api/chats/c_missing/diff')).status, 404);
+  },
+
+  async 'The instructions of a folder are saved, and the agent gets them'({ api, ws, mock }) {
+    const cwd = path.join(ws, 'told');
+    fs.mkdirSync(cwd);
+    const url = '/api/instructions?path=' + encodeURIComponent(cwd), file = path.join(cwd, 'LUMEN.md');
+    const save = (text, was) => api.call('/api/instructions', 'PUT', { path: cwd, text, was });
+    deepEqual([(await api.call(url)).value.text, (await save('  ', null)).status, fs.existsSync(file)], [null, 200, false], 'nothing to save makes no file');
+    equal((await save('Always say moin.', null)).status, 200);
+    equal(fs.readFileSync(file, 'utf8'), 'Always say moin.');
+    equal((await save('Other', null)).status, 409, 'a file that came up meanwhile is not overwritten');
+    ok((await api.call('/api/workspace?path=' + encodeURIComponent(cwd))).value.instructions.some((p) => p.endsWith('LUMEN.md')));
+    const id = await api.chat({ cwd });
+    await api.turn(id, 'told what');
+    match(mock.systems.get('told what'), /Always say moin\./);
+    // A file under another name is edited where it is.
+    fs.renameSync(file, path.join(cwd, 'AGENTS.md'));
+    equal((await save('New', 'Always say moin.')).status, 200);
+    deepEqual([fs.readFileSync(path.join(cwd, 'AGENTS.md'), 'utf8'), fs.existsSync(file)], ['New', false]);
+    equal((await api.call('/api/instructions?path=' + encodeURIComponent(path.join(cwd, 'nowhere')))).status, 400);
+  },
+
   async 'The gateway stops the provider when its client leaves'({ base, mock }) {
     const prompt = '#slow 50 gateway ' + Date.now();
     const abort = new AbortController();

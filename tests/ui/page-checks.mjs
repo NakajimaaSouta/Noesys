@@ -412,6 +412,56 @@ export const pageChecks = {
     ok(!/The reply says/.test(r.after), 'the words are true by now');
   },
 
+  async 'The side panel shows the folder, the context and what changed'({ page, ws }) {
+    const cwd = path.join(ws, 'panel');
+    fs.mkdirSync(path.join(cwd, '.git'), { recursive: true });
+    fs.writeFileSync(path.join(cwd, '.git', 'HEAD'), 'ref: refs/heads/topic\n');
+    fs.writeFileSync(path.join(cwd, 'old.txt'), 'one\ntwo\n');
+    const steps = [['Read', { file_path: 'old.txt' }], ['Edit', { file_path: 'old.txt', old_string: 'two', new_string: 'TWO' }], ['Write', { file_path: 'sub/made.txt', content: 'x\ny\n' }]];
+    const r = await page.run(async (cwd, prompt) => {
+      const text = () => $('#panel').innerText;
+      const row = (k) => $(`#panel [data-k="${k}"]`);
+      const start = { open: !$('#panel').hidden, changes: !!row('changes') };
+      await T.open(await T.chat(prompt, { cwd, permission_mode: 'bypass' }));
+      await T.until(() => row('changes') && row('branch'), 'the changes');
+      const full = text();
+      row('context').click();
+      const context = text();
+      row('changes').click();
+      const diff = [...document.querySelectorAll('.df-file')].map((d) => d.innerText);
+      $('.modal [aria-label="Close"]').click();
+      row('out:sub/made.txt').click();
+      const output = $('.modal pre').innerText;
+      $('.modal [aria-label="Close"]').click();
+      // Instructions
+      row('instructions').click();
+      await T.until(() => $('.modal textarea'), 'the dialog');
+      $('.modal textarea').value = 'Be brief.';
+      T.button('.modal', 'Save').click();
+      await T.until(() => /LUMEN\.md/.test(row('instructions').innerText), 'the new file');
+      // Revert takes the changes out again.
+      T.button('.changes', 'Revert').click();
+      await T.until(() => $('.rv-file'), 'the dialog');
+      T.button('.modal', 'Revert').click();
+      await T.until(() => !row('changes'), 'the changes to go');
+      // Plain chats have no folder.
+      await setField('mode', 'chat');
+      const chat = [row('folder'), row('instructions'), row('connectors'), row('memory')].map(Boolean);
+      $('#panel-btn').click();
+      return { start, full, context, diff, output, chat, hidden: $('#panel').hidden, saved: localStorage.getItem('lumen.panel') };
+    }, cwd, `#steps ${JSON.stringify(steps)} #then Done.`);
+    deepEqual(r.start, { open: true, changes: false });
+    match(r.full, /Environment\s+Local\s+panel · [\s\S]*topic\s+Instructions\s+Add\s+Memory\s+Context\s+\d+%\s+Connectors\s+None\s+Outputs\s+made\.txt\s+Changes\s+\+3 −1\s+2 files/);
+    match(r.context, /In use\s+[\d.]+k? of [\d.]+k tokens/);
+    match(r.diff[0], /old\.txt[\s\S]*\+1 −1[\s\S]*-two\s+\+TWO/);
+    equal(r.output, 'x\ny');
+    equal(fs.readFileSync(path.join(cwd, 'LUMEN.md'), 'utf8'), 'Be brief.');
+    deepEqual(r.chat, [false, false, false, true]);
+    deepEqual([r.hidden, r.saved], [true, '0']);
+    await page.load();
+    equal(await page.run(() => $('#panel').hidden), true, 'it stays closed');
+  },
+
   async 'Climb from the page'({ page, ws }) {
     const cwd = path.join(ws, 'climb-page');
     fs.mkdirSync(cwd);
@@ -454,7 +504,7 @@ export const pageChecks = {
     match(r.card, /^Moved up to m2, tests pass\s+\$0\.00066\s+m1: npm test failed, so its changes were undone$/);
     match(r.thread, /Tests pass/);
     equal(r.label, 'Climb');
-    match(r.thread, /^[\s\S]*mock\/m2/);
+    ok(!/mock\/m/.test(r.thread), 'the reply starts without a model name');
   },
 
   async 'A reply that changes no files offers no Revert'({ page }) {

@@ -478,6 +478,62 @@ pub fn view(chat_dir: &Path, turn: &str, cwd: &Path) -> Option<View> {
     Some(View { id: turn.to_string(), files, proof })
 }
 
+/// One file as the replies of a chat found it, against how they left it.
+#[derive(Debug, Serialize)]
+pub struct FileDiff {
+    pub path: String,
+    /// "edited", "created" or "deleted".
+    pub kind: &'static str,
+    /// Is it still there?
+    pub exists: bool,
+    pub added: usize,
+    pub removed: usize,
+    /// A unified diff; empty when there are no lines to compare.
+    pub diff: String,
+    /// Why there are none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<&'static str>,
+}
+
+/// What the replies of a chat changed, all together. Reverted changes are left out.
+pub fn diff(chat_dir: &Path, turns: &[TurnMark], cwd: &Path) -> Vec<FileDiff> {
+    type Content = Option<Vec<u8>>;
+    let mut files: Vec<(PathBuf, Content, Content)> = Vec::new();
+    for t in turns {
+        let Ok(dir) = turn_dir(chat_dir, &t.id) else { continue };
+        let Ok(record) = load(&dir) else { continue };
+        for f in record.files.iter().filter(|f| !f.reverted) {
+            let (Ok(before), Ok(after)) = (f.content(&dir, Side::Before), f.content(&dir, Side::After)) else { continue };
+            match files.iter_mut().find(|(p, ..)| *p == f.path) {
+                Some((_, _, last)) => *last = after,
+                None => files.push((f.path.clone(), before, after)),
+            }
+        }
+    }
+    files.retain(|(_, before, after)| before != after);
+    let show = |(path, before, after): (PathBuf, Content, Content)| {
+        let kind = match (&before, &after) {
+            (None, _) => "created",
+            (_, None) => "deleted",
+            _ => "edited",
+        };
+        let (old, new) = (before.unwrap_or_default(), after.unwrap_or_default());
+        let d = match (std::str::from_utf8(&old), std::str::from_utf8(&new)) {
+            (Ok(a), Ok(b)) if !old.contains(&0) && !new.contains(&0) => Some(crate::diff::diff(a, b)),
+            _ => None,
+        };
+        let note = match &d {
+            None => Some("Not a text file."),
+            Some(d) if d.added + d.removed > 0 => None,
+            Some(_) if kind == "edited" => Some("Only the line endings changed."),
+            Some(_) => Some("The file is empty."),
+        };
+        let (added, removed, diff) = d.map(|d| (d.added, d.removed, d.text)).unwrap_or_default();
+        FileDiff { path: shown(&path, cwd), kind, exists: path.exists(), added, removed, diff, note }
+    };
+    files.into_iter().map(show).collect()
+}
+
 /// What a reply changed, and the proof it has, to test the change on its own.
 pub fn to_prove(chat_dir: &Path, turn: &str) -> Result<(Vec<Change>, Option<Proof>)> {
     let dir = turn_dir(chat_dir, turn)?;

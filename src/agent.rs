@@ -155,14 +155,18 @@ pub struct Snapshot {
     todos: Vec<tools::Todo>,
 }
 
-fn memory_files(cwd: &Path) -> String {
+/// Names of instruction files in a folder, the one that is made first.
+pub const INSTRUCTION_FILES: [&str; 4] = ["LUMEN.md", "AGENTS.md", "CLAUDE.md", "ORION.md"];
+
+/// The instruction files that count in `cwd`, the closest last.
+pub fn instruction_files(cwd: &Path) -> Vec<(std::path::PathBuf, String)> {
     let mut found = Vec::new();
     let home = crate::config::home_dir();
     // LUMEN.md is the current name; ORION.md is read from installs before the rename.
     for name in ["LUMEN.md", "ORION.md"] {
         let p = home.join(name);
         if let Ok(t) = std::fs::read_to_string(&p) {
-            found.push((p.display().to_string(), t));
+            found.push((p, t));
         }
     }
     let mut dirs: Vec<&Path> = cwd.ancestors().collect();
@@ -171,13 +175,17 @@ fn memory_files(cwd: &Path) -> String {
         for name in ["AGENTS.md", "LUMEN.md", "ORION.md", "CLAUDE.md"] {
             let p = d.join(name);
             if let Ok(t) = std::fs::read_to_string(&p) {
-                found.push((p.display().to_string(), t));
+                found.push((p, t));
             }
         }
     }
     found
+}
+
+fn memory_files(cwd: &Path) -> String {
+    instruction_files(cwd)
         .into_iter()
-        .map(|(p, t)| format!("<memory path=\"{p}\">\n{}\n</memory>", t.trim()))
+        .map(|(p, t)| format!("<memory path=\"{}\">\n{}\n</memory>", p.display(), t.trim()))
         .collect::<Vec<_>>()
         .join("\n\n")
 }

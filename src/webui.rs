@@ -308,6 +308,7 @@ pub fn routes() -> axum::Router<Shared> {
         .route("/api/info", get(info))
         .route("/api/models", get(models))
         .route("/api/workspace", get(workspace_info))
+        .route("/api/instructions", get(get_instructions).put(put_instructions))
         .route("/api/chats", get(list_chats).post(create_chat))
         .route("/api/chats/:id", get(get_chat_view).patch(patch_chat).delete(delete_chat))
         // Attached images make these bodies large (up to 10 × 5 MB, base64).
@@ -320,6 +321,7 @@ pub fn routes() -> axum::Router<Shared> {
         .route("/api/chats/:id/stop", post(stop))
         .route("/api/chats/:id/live", get(live))
         .route("/api/chats/:id/export", get(export))
+        .route("/api/chats/:id/diff", get(chat_diff))
         .route("/api/chats/:id/changes/:turn", get(preview_revert).post(revert))
         .route("/api/chats/:id/proof/:turn", get(prove_command).post(prove))
         .route("/api/approvals/:id", post(approve))
@@ -750,8 +752,71 @@ async fn workspace_info(State(st): State<Shared>, Query(q): Query<WorkspaceQuery
         "display": display,
         "exists": exists,
         "git_branch": branch,
+        "instructions": instruction_paths(&cwd),
     }))
     .into_response()
+}
+
+/// The instruction files the agent reads when it works in `cwd`.
+fn instruction_paths(cwd: &std::path::Path) -> Vec<String> {
+    crate::agent::instruction_files(cwd).into_iter().map(|(p, _)| config::plain_path(&p).display().to_string()).collect()
+}
+
+/// The folder's own instruction file and its text. One that isn't there yet is
+/// LUMEN.md; a file that can't be read as text is an error, so it is never replaced.
+fn own_instructions(cwd: &std::path::Path) -> Result<(PathBuf, Option<String>), Response> {
+    let names = crate::agent::INSTRUCTION_FILES;
+    let path = names.iter().map(|n| cwd.join(n)).find(|p| p.exists()).unwrap_or_else(|| cwd.join(names[0]));
+    match std::fs::read_to_string(&path) {
+        Ok(t) => Ok((path, Some(t))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((path, None)),
+        Err(e) => Err(err(StatusCode::CONFLICT, format!("could not read {}: {e}", path.display()))),
+    }
+}
+
+async fn get_instructions(Query(q): Query<WorkspaceQuery>) -> Response {
+    let cwd = PathBuf::from(tri!(check_dir(&q.path)));
+    let (path, text) = tri!(own_instructions(&cwd));
+    let path = path.display().to_string();
+    let others: Vec<String> = instruction_paths(&cwd).into_iter().filter(|p| *p != path).collect();
+    Json(json!({"path": path, "text": text, "others": others})).into_response()
+}
+
+#[derive(Deserialize)]
+struct InstructionsBody {
+    /// The working folder.
+    path: String,
+    text: String,
+    /// The text that was edited; None when there was no file.
+    was: Option<String>,
+}
+
+/// Save the folder's instruction file, unless it changed since it was opened.
+async fn put_instructions(Json(b): Json<InstructionsBody>) -> Response {
+    let cwd = PathBuf::from(tri!(check_dir(&b.path)));
+    let (path, now) = tri!(own_instructions(&cwd));
+    if now != b.was {
+        return err(StatusCode::CONFLICT, format!("{} was changed meanwhile; open it again", path.display()));
+    }
+    if now.is_some() || !b.text.trim().is_empty() {
+        if let Err(e) = std::fs::write(&path, &b.text) {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, format!("could not save {}: {e}", path.display()));
+        }
+    }
+    Json(json!({"path": path.display().to_string()})).into_response()
+}
+
+/// What the replies of a chat changed on disk, all together.
+async fn chat_diff(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -> Response {
+    let h = tri!(get_chat(&st, &id).await);
+    let cwd = PathBuf::from(&h.meta.lock().unwrap().cwd);
+    let turns = match h.agent.try_lock() {
+        Ok(a) => a.turns.clone(),
+        // A reply is running: the ones before it.
+        Err(_) => std::fs::read(chat_path(&id)).ok().and_then(|d| serde_json::from_slice::<ChatFile>(&d).ok()).map(|f| f.turns).unwrap_or_default(),
+    };
+    let files = tokio::task::spawn_blocking(move || changes::diff(&changes::chat_dir(&id), &turns, &cwd)).await;
+    Json(json!({"files": files.unwrap_or_default()})).into_response()
 }
 
 /// The branch checked out at `dir` (or the short commit when HEAD is detached),

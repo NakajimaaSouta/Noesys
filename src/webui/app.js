@@ -39,6 +39,10 @@ const ICON = {
   trash: '<svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>',
   down: '<svg viewBox="0 0 24 24"><path d="M12 4v12M6 10l6 6 6-6M5 20h14"/></svg>',
   up: '<svg viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></svg>',
+  laptop: '<svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="10" rx="2"/><path d="M3 19h18"/></svg>',
+  note: '<svg viewBox="0 0 24 24"><path d="M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v8l-6 6H6a2 2 0 0 1-2-2zM20 14h-4a2 2 0 0 0-2 2v4"/></svg>',
+  code: '<svg viewBox="0 0 24 24"><path d="m8 8-4 4 4 4M16 8l4 4-4 4M13.5 5l-3 14"/></svg>',
+  diff: '<svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M12 7v6M9 10h6M9 16h6"/></svg>',
   climb: '<svg viewBox="0 0 24 24"><path d="M3 20h5v-5h5v-5h5V5h3"/></svg>',
   shield: '<svg viewBox="0 0 24 24"><path d="M12 3 5 6v6c0 4.5 3 7.7 7 9 4-1.3 7-4.5 7-9V6z"/></svg>',
   brain: '<svg viewBox="0 0 24 24"><path d="M9 4a3 3 0 0 0-3 3 3 3 0 0 0-2 5 3 3 0 0 0 2 5 3 3 0 0 0 6 1V5a3 3 0 0 0-3-1zM15 4a3 3 0 0 1 3 3 3 3 0 0 1 2 5 3 3 0 0 1-2 5 3 3 0 0 1-6 1"/></svg>',
@@ -571,6 +575,7 @@ async function refreshWorkspace(path) {
 }
 
 function renderWorkspace() {
+  renderPanel();
   const el = $('#ws-card');
   if (!el) return;
   const cwd = workspaceCwd();
@@ -602,6 +607,176 @@ async function chooseWorkspace() {
   const next = v.trim();
   if (S.chat) await setField('cwd', next);
   else { S.draft.cwd = next; renderHeader(); renderThread(); }
+}
+
+// ------------------------------------------------------------------ side panel
+
+/// The panel on the right, as in Claude Desktop: where the chat works, how full
+/// its context is, its connectors, and the files it made and changed.
+const PANEL_WIDE = matchMedia('(min-width: 1100px)'); // narrower, it lies over the chat
+
+const panelOpen = () => document.body.classList.contains('panel-open');
+
+function showPanel(on, remember = true) {
+  const sc = $('#messages');
+  const atBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 120;
+  document.body.classList.toggle('panel-open', on);
+  if (remember && PANEL_WIDE.matches) localStorage.setItem('lumen.panel', on ? '1' : '0');
+  renderPanel();
+  if (on) { loadConnectors(); loadDiff(); }
+  if (atBottom) scrollBottom();
+}
+
+/// What the chat's replies changed on disk, all together.
+async function loadDiff() {
+  const id = S.chat && S.chat.id;
+  if (!id || !panelOpen()) return;
+  const req = S.diffReq = (S.diffReq || 0) + 1;
+  try {
+    const { files } = await api(`/api/chats/${id}/diff`);
+    if (req === S.diffReq) S.diff = { id, files };
+  } catch { return; } // what is shown stays
+  renderPanel();
+}
+
+let connectorTimer;
+async function loadConnectors() {
+  clearTimeout(connectorTimer);
+  if (!panelOpen()) return;
+  try { S.mcp = (await api('/api/mcp')).servers; } catch { return; }
+  renderPanel();
+  if (S.mcp.some((s) => s.status === 'connecting')) connectorTimer = setTimeout(loadConnectors, 1500);
+}
+
+const plusMinus = (f) => [h('span', { class: 'pl-add' }, '+' + f.added), ' ', h('span', { class: 'pl-del' }, '−' + f.removed)];
+
+function renderPanel() {
+  const shown = panelOpen() && S.view === 'chat';
+  const panel = $('#panel'), btn = $('#panel-btn');
+  $('#main').classList.toggle('has-panel', shown);
+  btn.hidden = S.view !== 'chat';
+  btn.classList.toggle('on', shown);
+  btn.setAttribute('aria-expanded', String(shown));
+  panel.hidden = !shown;
+  if (!shown) { panel.innerHTML = ''; return; }
+
+  const focused = panel.contains(document.activeElement) ? document.activeElement.dataset.k : null;
+  const c = current(), agent = c.mode !== 'chat';
+  const open = S.panelParts = S.panelParts || {};
+  const row = (k, icon, label, { sub, right, title, run } = {}) =>
+    h(run ? 'button' : 'div', { class: 'pl-row', 'data-k': k, title: title || null, onclick: run || null, ...(run ? { type: 'button' } : {}) },
+      h('span', { class: 'pl-ic', html: ICON[icon] }), h('span', { class: 'pl-t' }, label, sub ? h('span', { class: 'pl-sub' }, ' · ' + sub) : null),
+      right ? h('span', { class: 'pl-r' }, right) : null);
+  const part = (title, ...kids) => h('section', { class: 'pl-part' }, h('h3', {}, title), ...kids);
+  // A part that opens: its heading shows the short version.
+  const folded = (k, title, right, ...kids) => h('section', { class: 'pl-part' },
+    h('button', { type: 'button', class: 'pl-head' + (open[k] ? ' open' : ''), 'data-k': k, 'aria-expanded': String(!!open[k]), onclick: () => { open[k] = !open[k]; renderPanel(); } },
+      h('h3', {}, title), h('span', { class: 'pl-chev', html: ICON.chev }), h('span', { class: 'pl-r' }, right)),
+    open[k] ? h('div', { class: 'pl-body' }, ...kids) : null);
+
+  // Environment
+  const cwd = workspaceCwd(), w = S.workspace && S.workspace.key === cwd ? S.workspace : {};
+  const path = w.path || cwd, name = w.name || baseName(cwd);
+  const parent = path.replace(/[\\/]+$/, '').slice(0, -name.length).replace(/(.)[\\/]$/, '$1');
+  const project = S.chat ? S.chat.project : S.draft.project;
+  const own = w.instructions || [];
+  const env = part('Environment',
+    row('local', 'laptop', 'Local', { title: 'Lumen works on this computer' }),
+    project ? row('project', 'book', projectName(project), { title: 'Open the project', run: () => { location.hash = '#/p/' + project; } }) : null,
+    agent ? row('folder', 'folder', name || 'Working folder', { sub: parent, title: `${path}\nClick to change the working folder`, run: chooseWorkspace }) : null,
+    agent && w.git_branch ? row('branch', 'branch', w.git_branch, { title: 'Git branch' }) : null,
+    agent ? row('instructions', 'note', 'Instructions', { right: own.length ? (own.length === 1 ? baseName(own[0]) : plural(own.length, 'file')) : 'Add',
+      title: own.length ? 'The agent follows:\n' + own.join('\n') : 'Tell the agent what to know and follow in this folder', run: editFolderInstructions }) : null,
+    row('memory', 'brain', 'Memory', { title: 'What Lumen remembers about you', run: () => openSettings('personalization') }));
+
+  // Context
+  const ctx = S.context;
+  const pct = ctx && ctx.window ? Math.min(100, Math.round((ctx.used / ctx.window) * 100)) : 0;
+  const known = !!ctx || !S.chat;
+  const u = S.usage || {};
+  const context = folded('context', 'Context',
+    [known ? pct + '%' : '–', h('span', { class: 'pl-bar' + (pct > 85 ? ' hi' : '') }, h('i', { style: `width:${pct}%` }))],
+    h('div', { class: 'pl-kv' },
+      h('span', {}, 'In use'), h('b', {}, ctx ? `${fmtN(ctx.used)} of ${fmtN(ctx.window)} tokens` : S.chat ? 'Known after the reply' : 'Nothing yet'),
+      h('span', {}, 'Sent in total'), h('b', {}, `${fmtN(u.input_tokens)} tokens`),
+      h('span', {}, 'Received'), h('b', {}, `${fmtN(u.output_tokens)} tokens`)),
+    S.chat && S.items.length > 2 ? h('button', { type: 'button', class: 'btn pl-btn', 'data-k': 'compact', disabled: S.busy, title: 'Summarise the chat to free up context', onclick: () => compactChat(S.chat) }, 'Compact') : null);
+
+  // Connectors
+  const servers = S.mcp || [];
+  const ready = servers.filter((s) => s.status === 'ready').length, broken = servers.filter((s) => s.status === 'error').length;
+  const manage = () => openSettings('mcp');
+  const connectors = !agent ? null : folded('connectors', 'Connectors', servers.length ? `${ready} connected${broken ? ` · ${broken} failed` : ''}` : 'None',
+    ...servers.map((s) => h('div', { class: 'pl-conn', title: s.error || (s.status === 'ready' ? plural(s.tools.filter((t) => t.enabled).length, 'tool') : '') },
+      h('span', { class: 'mcp-status ' + s.status }, h('i')), h('span', { class: 'pl-t' }, s.name),
+      Object.assign(toggle(!s.config.disabled, async (on) => {
+        try { S.mcp = (await api('/api/mcp/servers/' + encodeURIComponent(s.name), { method: 'PUT', body: { config: { ...s.config, disabled: !on } } })).servers; } catch (e) { toast(e.message, true); return false; }
+        renderPanel();
+        loadConnectors();
+        return true;
+      }), { ariaLabel: s.name }))),
+    h('button', { type: 'button', class: 'btn pl-btn', 'data-k': 'manage', onclick: manage }, servers.length ? 'Manage' : 'Add a connector'));
+
+  // Outputs and changes
+  const files = S.diff && S.chat && S.diff.id === S.chat.id ? S.diff.files : [];
+  const made = files.filter((f) => f.kind === 'created' && f.exists);
+  const sum = files.reduce((a, f) => ({ added: a.added + f.added, removed: a.removed + f.removed }), { added: 0, removed: 0 });
+  panel.replaceChildren(...[env, context, connectors,
+    made.length ? part('Outputs', ...made.map((f) => row('out:' + f.path, 'code', baseName(f.path), { title: f.path, run: () => viewOutput(f) }))) : null,
+    files.length ? part('Changes', row('changes', 'diff', plusMinus(sum), { right: plural(files.length, 'file'), title: 'Show what this chat changed', run: () => diffDialog(files) })) : null].filter(Boolean));
+  if (focused) panel.querySelector(`[data-k="${CSS.escape(focused)}"]`)?.focus();
+}
+
+/// Everything the chat changed, file by file.
+function diffDialog(files) {
+  const lines = (f) => h('pre', { class: 'df-lines' }, f.diff.split('\n').map((l) =>
+    h('span', { class: { '+': 'add', '-': 'del', '@': 'at' }[l[0]] || '' }, l[0] === '@' ? l : l || ' ')));
+  const file = (f) => {
+    const d = h('details', { class: 'df-file' }, h('summary', {},
+      h('span', { class: 'pl-chev', html: ICON.chev }), h('span', { class: 'df-path', title: f.path }, f.path),
+      f.kind === 'edited' ? null : h('span', { class: 'badge' }, f.kind), h('span', { class: 'df-n' }, ...plusMinus(f))));
+    const fill = () => { if (d.open && d.children.length < 2) d.append(f.note ? h('p', { class: 'df-note' }, f.note) : lines(f)); };
+    d.addEventListener('toggle', fill);
+    d.open = files.length <= 5;
+    fill();
+    return d;
+  };
+  modal('Changes in this chat', h('div', {},
+    h('p', { class: 'small muted', style: 'margin:0 0 10px' }, 'What the file tools changed, all replies together. Changes made by commands or other tools are not listed. To take changes back, use Revert under a reply.'),
+    ...files.map(file))).el.classList.add('diff-modal');
+}
+
+/// A file the chat made, as its last reply left it.
+function viewOutput(f) {
+  const rows = f.diff.split('\n');
+  const text = rows.filter((l) => l[0] === '+').map((l) => l.slice(1)).join('\n');
+  const cut = rows.length > 1 && rows[rows.length - 1].startsWith('@@');
+  modal(baseName(f.path), h('div', {},
+    h('div', { class: 'out-head' }, h('span', { class: 'df-path', title: f.path }, f.path), f.note || cut ? null : h('button', { class: 'btn', onclick: () => copyText(text, null) }, 'Copy')),
+    f.note ? h('p', { class: 'df-note' }, f.note) : h('pre', { class: 'kview box' }, text),
+    cut ? h('p', { class: 'df-note' }, 'This file is long: the rest is not shown.') : null)).el.classList.add('diff-modal');
+}
+
+/// Edit the instruction file of the working folder.
+async function editFolderInstructions() {
+  const cwd = workspaceCwd();
+  let v;
+  try { v = await api('/api/instructions?path=' + encodeURIComponent(cwd)); } catch (e) { toast(e.message, true); return; }
+  const ta = h('textarea', { class: 'st-textarea', rows: '14', spellcheck: 'false', 'aria-label': 'Instructions', placeholder: 'e.g. "Run npm test after every change. Use TypeScript. Never edit the files in dist."' }, v.text || '');
+  const m = modal('Instructions for this folder', h('div', {},
+    h('p', { class: 'small muted', style: 'margin:0 0 10px' }, 'The agent reads them with every message. ' + (v.text == null ? 'They will be saved in a new file: ' : 'They are in ') + v.path),
+    ta,
+    v.others.length ? h('p', { class: 'small muted' }, 'These also apply: ' + v.others.join(', ')) : null,
+    h('div', { class: 'modal-actions' },
+      h('button', { class: 'btn', onclick: () => m.close() }, 'Cancel'),
+      h('button', { class: 'btn primary', onclick: async () => {
+        try { await api('/api/instructions', { method: 'PUT', body: { path: cwd, text: ta.value, was: v.text } }); } catch (e) { toast(e.message, true); return; }
+        m.close();
+        toast('Instructions saved');
+        if (S.workspace) S.workspace.at = 0;
+        refreshWorkspace(workspaceCwd());
+      } }, 'Save'))));
+  setTimeout(() => ta.focus(), 30);
 }
 
 // ------------------------------------------------------------------ status strip
@@ -656,6 +831,7 @@ function renderHeader() {
   if (pid) { $('#crumb').href = '#/p/' + pid; $('#crumb-label').textContent = projectName(pid); }
   $('#nav-projects').classList.toggle('active', S.view !== 'chat');
   $('#new-chat').classList.toggle('active', S.view === 'chat' && !S.chat);
+  renderPanel();
   document.title = S.view === 'projects' ? 'Projects · Lumen'
     : S.view === 'project' && S.project ? `${S.project.project.name} · Lumen`
     : S.chat ? `${S.chat.title} · Lumen` : 'Lumen';
@@ -991,11 +1167,9 @@ function renderMemoryTool(p) {
 function renderTool(p) {
   if (p.name === 'Memory') return renderMemoryTool(p);
   const running = p.result == null && S.busy;
-  const status = running ? h('span', { class: 'status run', html: ICON.spin })
-    : p.result == null ? h('span', { class: 'status', html: '' })
-    : h('span', { class: 'status ' + (p.is_error ? 'err' : 'ok'), html: p.is_error ? ICON.x : ICON.check });
+  // A quiet line of text, as in Claude; only what still runs or went wrong stands out.
   const det = h('details', { class: 'tool' },
-    h('summary', {}, status, p.name.startsWith('mcp__') ? h('span', { class: 'mcp-ic', html: ICON.plug, title: 'MCP tool' }) : null, h('span', { class: 'name' }, toolLabel(p.name)), h('span', { class: 'arg' }, toolArg(p)), h('span', { class: 'chev', html: ICON.chev })));
+    h('summary', {}, running ? h('span', { class: 'run', html: ICON.spin }) : null, p.name.startsWith('mcp__') ? h('span', { class: 'mcp-ic', html: ICON.plug, title: 'MCP tool' }) : null, h('span', { class: 'name' }, toolLabel(p.name)), h('span', { class: 'arg' }, toolArg(p)), p.is_error ? h('span', { class: 'failed' }, 'failed') : null, h('span', { class: 'chev', html: ICON.chev })));
   if (p.open ?? S.ui.expand_details) det.open = true;
   det.addEventListener('toggle', () => {
     p.open = det.open;
@@ -1228,6 +1402,7 @@ async function revertDialog(c, item, undo) {
     } catch (e) { toast(e.message, true); }
     m.close();
     scheduleRender(true);
+    loadDiff();
   };
   const go = h('button', { class: 'btn primary', disabled: !todo, onclick: run }, undo ? 'Bring back' : 'Revert');
   const m = modal(undo ? 'Undo the revert?' : 'Revert this reply\'s changes?', h('div', {},
@@ -1239,8 +1414,7 @@ async function revertDialog(c, item, undo) {
 }
 
 function renderAssistant(item, isLast) {
-  const tried = item.climb && (item.climb.model || (item.climb.attempts.at(-1) || {}).model);
-  const body = h('div', { class: 'body' }, h('div', { class: 'who' }, tried || (S.chat && S.chat.model) || current().model || 'Lumen'));
+  const body = h('div', { class: 'body' });
   const climbing = !!(item.climb && item.climb.model && S.busy);
   if (climbing && !item.climb.checking) body.append(renderClimb(item.climb));
   for (const p of item.parts) {
@@ -1265,11 +1439,11 @@ function renderAssistant(item, isLast) {
     for (const c of item.changes || []) body.append(...[renderChanges(c, item), c.proof && renderProof(c)].filter(Boolean));
     const text = item.parts.filter((p) => p.type === 'text').map((p) => p.text).join('\n\n');
     body.append(h('div', { class: 'actions' },
-      item.tps > 0 && S.ui.show_usage !== false ? h('span', { class: 'msg-speed', title: 'Tokens per second' }, `${item.tps.toFixed(1)} tok/s`) : null,
       text ? h('button', { title: 'Copy', html: ICON.copy, onclick: (e) => copyText(text, e.currentTarget) }) : null,
-      isLast && !S.busy && canRegenerate() ? h('button', { title: 'Regenerate', html: ICON.redo, onclick: regenerate }) : null));
+      isLast && !S.busy && canRegenerate() ? h('button', { title: 'Regenerate', html: ICON.redo, onclick: regenerate }) : null,
+      item.tps > 0 && S.ui.show_usage !== false ? h('span', { class: 'msg-speed', title: 'Tokens per second' }, `${item.tps.toFixed(1)} tok/s`) : null));
   }
-  return h('div', { class: 'msg assistant' }, h('img', { class: 'avatar', src: '/assets/icon.png', alt: '' }), body);
+  return h('div', { class: 'msg assistant', role: 'group', 'aria-label': 'Reply' }, body);
 }
 
 function renderThread() {
@@ -1432,6 +1606,7 @@ async function openChat(id, { follow = true, after = null } = {}) {
   renderSidebar();
   renderThread();
   scrollBottom();
+  loadDiff();
   if (!running) return;
   // A reply still running (page reloaded, or opened in another tab): follow it here.
   if (follow && v.live) followChat(id);
@@ -2764,6 +2939,7 @@ function aboutTab(el) {
       kv('Search chats', 'Ctrl+K'),
       kv('Projects', 'Ctrl+Shift+P'),
       kv('Toggle sidebar', 'Ctrl+Shift+S'),
+      kv('Toggle side panel', 'Ctrl+Shift+E'),
       kv('Stop the reply', 'Esc')));
 }
 
@@ -3440,6 +3616,8 @@ function mcpTab(el) {
   const enc = encodeURIComponent;
   const paint = () => {
     if (!el.isConnected) { clearTimeout(poll); return; }
+    S.mcp = v.servers;
+    renderPanel();
     pathNote.textContent = `Saved in ${v.path}, in the mcpServers format of Claude Desktop and Claude Code. Agent mode only: MCP tools ask before running unless the server marks them read-only.`;
     listBox.innerHTML = '';
     if (!v.servers.length) {
@@ -3621,6 +3799,7 @@ function route() {
   else if ((m = hash.match(/^#\/p\/([\w-]+)/))) openProject(m[1]);
   else if (S.chat || S.view !== 'chat' || S.draft.project) newChat();
   if (innerWidth <= 860) document.body.classList.add('sb-closed');
+  if (!PANEL_WIDE.matches) showPanel(false);
 }
 
 // Desktop app (lumen app on Windows): the OS title bar is off, so the header
@@ -3678,6 +3857,8 @@ function bind() {
   $('#new-chat').onclick = newChat;
   $('#collapse').onclick = () => document.body.classList.add('sb-closed');
   $('#expand').onclick = () => document.body.classList.remove('sb-closed');
+  $('#panel-btn').onclick = () => showPanel(!panelOpen());
+  PANEL_WIDE.addEventListener('change', () => showPanel(PANEL_WIDE.matches && localStorage.getItem('lumen.panel') !== '0', false));
   $('#scrim').onclick = () => document.body.classList.add('sb-closed');
   $('#user-btn').onclick = (e) => userMenu(e.currentTarget);
   $('#theme-btn').onclick = cycleTheme;
@@ -3769,6 +3950,7 @@ function bind() {
     if (mod && e.shiftKey && !e.altKey && k === 'p') { e.preventDefault(); location.hash = '#/projects'; }
     if (mod && e.shiftKey && !e.altKey && k === 'o') { e.preventDefault(); newChat(); }
     if (mod && e.shiftKey && !e.altKey && k === 's') { e.preventDefault(); document.body.classList.toggle('sb-closed'); }
+    if (mod && e.shiftKey && !e.altKey && k === 'e' && S.view === 'chat') { e.preventDefault(); showPanel(!panelOpen()); }
     if (e.key === 'Escape') {
       const menuOpen = $('#menu-root').children.length;
       const top = $('#modal-root').lastElementChild;
@@ -3798,6 +3980,7 @@ async function boot() {
   renderHeader();
   // Open a linked chat or project right away instead of flashing the new-chat screen first.
   if (!/^#\/(c|p|projects)/.test(location.hash)) renderThread();
+  if (PANEL_WIDE.matches) showPanel(localStorage.getItem('lumen.panel') !== '0', false);
   const lists = Promise.all([loadChats(), refreshModels(), loadProjects()]);
   route();
   await lists;
