@@ -147,6 +147,12 @@ pub struct Config {
     pub max_steps: u32,
     #[serde(default)]
     pub aliases: BTreeMap<String, String>,
+    /// The models that the model "climb" tries, cheapest first (see climb.rs).
+    #[serde(default)]
+    pub climb: crate::climb::Ladder,
+    /// What models cost: "provider/model" or alias -> dollars per million tokens.
+    #[serde(default)]
+    pub prices: BTreeMap<String, crate::climb::Price>,
     /// Route-level fallbacks: "provider/model" -> ["other/model", ...].
     #[serde(default)]
     pub fallbacks: BTreeMap<String, Vec<String>>,
@@ -187,6 +193,15 @@ retries = 2
 # Models with another context size, such as a local one (tokens):
 # [context_windows]
 # "ollama/llama3.2" = 8192
+
+# The model "climb" starts with the first of these and moves up when the tests fail:
+# [climb]
+# models = ["local", "sonnet", "opus"]
+
+# Dollars per million tokens, for models whose price Lumen doesn't know:
+# [prices."openai/gpt-5"]
+# input = 1.25
+# output = 10
 
 [aliases]
 opus   = "anthropic/claude-opus-5-5"
@@ -381,7 +396,11 @@ impl Config {
             if let Some(n) = self.context_windows.get(name) {
                 return Some(*n);
             }
-            name = self.aliases.get(name)?;
+            name = match self.aliases.get(name) {
+                Some(target) => target,
+                None if name == crate::climb::NAME => self.climb.models.first()?,
+                None => return None,
+            };
         }
         None
     }

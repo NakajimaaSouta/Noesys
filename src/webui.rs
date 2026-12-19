@@ -4,6 +4,7 @@
 
 use crate::agent::{Agent, AgentEvent, Sink, COMPACT_MARKER};
 use crate::changes::{self, TurnMark};
+use crate::climb::{self, Attempt, Climb, Ended};
 use crate::config;
 use crate::permissions::{self, Answer, Approver, Permissions};
 use crate::proof;
@@ -87,6 +88,9 @@ struct ChatFile {
     /// Replies that changed files; what they changed is kept by changes.rs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     turns: Vec<TurnMark>,
+    /// How the replies to a chat with the model "climb" came about.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    climbs: Vec<Climb>,
 }
 
 pub struct ChatHandle {
@@ -402,7 +406,7 @@ fn now_ms() -> i64 {
 }
 
 fn save_chat(meta: &ChatMeta, agent: &Agent) -> anyhow::Result<()> {
-    write_chat(&ChatFile { meta: meta.clone(), usage: agent.usage, tps: agent.last_tps, messages: agent.messages.clone(), turns: agent.turns.clone() })
+    write_chat(&ChatFile { meta: meta.clone(), usage: agent.usage, tps: agent.last_tps, messages: agent.messages.clone(), turns: agent.turns.clone(), climbs: agent.climbs.clone() })
 }
 
 fn write_chat(file: &ChatFile) -> anyhow::Result<()> {
@@ -483,6 +487,7 @@ async fn get_chat(st: &Shared, id: &str) -> Result<Arc<ChatHandle>, Response> {
     let mut agent = build_agent(st, &f.meta, cancel.clone(), f.messages, f.usage);
     agent.last_tps = f.tps;
     agent.turns = f.turns;
+    agent.climbs = f.climbs;
     let h = ChatHandle::new(agent, f.meta, cancel);
     chats.insert(id.to_string(), h.clone());
     Ok(h)
@@ -536,6 +541,9 @@ enum Item {
         /// failed can have two.
         #[serde(skip_serializing_if = "Vec::is_empty")]
         changes: Vec<changes::View>,
+        /// The models that tried, when the chat's model is "climb".
+        #[serde(skip_serializing_if = "Option::is_none")]
+        climb: Option<Climb>,
     },
     Notice { text: String },
 }
@@ -546,15 +554,23 @@ fn change_views(id: &str, turns: &[TurnMark], cwd: &str) -> Vec<(TurnMark, chang
     turns.iter().filter_map(|t| Some((t.clone(), changes::view(&dir, &t.id, cwd.as_ref())?))).collect()
 }
 
-fn transcript(messages: &[Message], mut turns: Vec<(TurnMark, changes::View)>) -> Vec<Item> {
+fn transcript(messages: &[Message], mut turns: Vec<(TurnMark, changes::View)>, climbs: &[Climb]) -> Vec<Item> {
     let mut items: Vec<Item> = Vec::new();
+    let mut climbs = climbs.to_vec();
     // Show the changes of the replies that end at message `i` under the reply.
     let mut attach = |items: &mut Vec<Item>, i: usize, earlier_only: bool| {
         while let Some(k) = turns.iter().position(|(t, _)| t.end == i && (!earlier_only || t.start < i)) {
             let view = turns.remove(k).1;
             match items.last_mut() {
                 Some(Item::Assistant { changes, .. }) => changes.push(view),
-                _ => items.push(Item::Assistant { parts: Vec::new(), changes: vec![view] }),
+                _ => items.push(Item::Assistant { parts: Vec::new(), changes: vec![view], climb: None }),
+            }
+        }
+        while let Some(k) = climbs.iter().position(|c| c.end == i && (!earlier_only || c.start < i)) {
+            let c = climbs.remove(k);
+            match items.last_mut() {
+                Some(Item::Assistant { climb, .. }) => *climb = Some(c),
+                _ => items.push(Item::Assistant { parts: Vec::new(), changes: Vec::new(), climb: Some(c) }),
             }
         }
     };
@@ -636,7 +652,7 @@ fn add_message(items: &mut Vec<Item>, i: usize, m: &Message) {
                 .collect();
             match items.last_mut() {
                 Some(Item::Assistant { parts: p, .. }) => p.extend(parts),
-                _ => items.push(Item::Assistant { parts, changes: Vec::new() }),
+                _ => items.push(Item::Assistant { parts, changes: Vec::new(), climb: None }),
             }
         }
     }
@@ -662,6 +678,10 @@ async fn models(State(st): State<Shared>) -> Response {
     let router = st.router();
     let mut out: Vec<Value> = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    let ladder = router.ladder(climb::NAME);
+    if ladder.len() > 1 {
+        out.push(json!({"id": climb::NAME, "provider": "Lumen", "label": ladder.join(" → "), "kind": "climb"}));
+    }
     for (alias, target) in &router.aliases {
         if router.canonical(alias).is_ok() {
             out.push(json!({"id": alias, "provider": target.split('/').next().unwrap_or(""), "label": format!("{alias} → {target}"), "kind": "alias"}));
@@ -889,10 +909,10 @@ async fn get_chat_view(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -
                 refresh_config(&st, &mut a); // the context size may have been changed
             }
             context = context_view(&a);
-            (transcript(&a.messages, change_views(&id, &a.turns, &meta.cwd)), a.usage, a.last_tps, a.ctx.todos.lock().unwrap().clone())
+            (transcript(&a.messages, change_views(&id, &a.turns, &meta.cwd), &a.climbs), a.usage, a.last_tps, a.ctx.todos.lock().unwrap().clone())
         }
         Err(_) => match std::fs::read(chat_path(&id)).ok().and_then(|d| serde_json::from_slice::<ChatFile>(&d).ok()) {
-            Some(f) => (transcript(&f.messages, change_views(&id, &f.turns, &meta.cwd)), f.usage, f.tps, Vec::new()),
+            Some(f) => (transcript(&f.messages, change_views(&id, &f.turns, &meta.cwd), &f.climbs), f.usage, f.tps, Vec::new()),
             None => (Vec::new(), Usage::default(), None, Vec::new()),
         },
     };
@@ -983,9 +1003,11 @@ async fn patch_chat(State(st): State<Shared>, UrlPath(id): UrlPath<String>, Json
                 meta.cwd = c;
                 let (messages, usage, tps) = (std::mem::take(&mut agent.messages), agent.usage, agent.last_tps);
                 let turns = std::mem::take(&mut agent.turns);
+                let climbs = std::mem::take(&mut agent.climbs);
                 *agent = build_agent(&st, &meta, h.cancel.clone(), messages, usage);
                 agent.last_tps = tps;
                 agent.turns = turns;
+                agent.climbs = climbs;
             }
         }
         meta.updated = now_ms();
@@ -1148,7 +1170,7 @@ async fn approve(State(st): State<Shared>, UrlPath(id): UrlPath<String>, Json(b)
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct ImageIn {
     media_type: String,
     /// Base64, without the data: prefix.
@@ -1283,6 +1305,7 @@ fn rewind(agent: &mut Agent, idx: usize) -> Vec<String> {
     }
     let (kept, dropped): (Vec<_>, Vec<_>) = std::mem::take(&mut agent.turns).into_iter().partition(|t| t.start < idx);
     agent.turns = kept;
+    agent.climbs.retain(|c| c.start < idx);
     agent.messages.truncate(idx + 1);
     if let Some(last) = agent.messages.last_mut() {
         // Keep only results of earlier tool calls; the edited text and images are resent.
@@ -1295,6 +1318,7 @@ fn rewind(agent: &mut Agent, idx: usize) -> Vec<String> {
     // A message added to a running reply cuts that reply short, not away.
     let last = agent.messages.len().saturating_sub(1);
     agent.turns.iter_mut().for_each(|t| t.end = t.end.min(last));
+    agent.climbs.iter_mut().for_each(|c| c.end = c.end.min(last));
     agent.last_prompt_tokens = 0; // was counted with the dropped messages
     dropped.into_iter().map(|t| t.id).collect()
 }
@@ -1464,6 +1488,61 @@ async fn send(State(st): State<Shared>, UrlPath(id): UrlPath<String>, Json(b): J
     sse(rx)
 }
 
+/// The messages that joined the running reply. When Climb starts the reply over,
+/// the next model gets them again.
+#[derive(Default)]
+struct Joined {
+    given: Vec<(String, Vec<ImageIn>)>,
+    again: std::collections::VecDeque<(String, Vec<ImageIn>)>,
+}
+
+/// Run the turn with one model after the other until one's work passes the tests.
+async fn climb_up(h: &Arc<ChatHandle>, agent: &mut Agent, ladder: &[String], system: &str, text: &str, images: Vec<Block>, joined: &Mutex<Joined>) -> anyhow::Result<String> {
+    let (cfg, router) = (agent.ctx.config.clone(), agent.ctx.router());
+    let mut attempts: Vec<Attempt> = Vec::new();
+    let mut notes = String::new();
+    let result = loop {
+        let model = ladder[attempts.len()].clone();
+        agent.set_user_system(format!("{system}\n\n{notes}").trim());
+        agent.set_model(model.clone());
+        h.emit(json!({"type": "climb", "attempts": attempts, "model": model}));
+        let start = agent.snapshot();
+        let before = agent.messages.len();
+        let result = agent.run_turn_with(text.to_string(), images.clone()).await;
+        if result.is_err() && agent.messages.len() == before {
+            agent.set_model(climb::NAME.into());
+            return result; // no model was asked: a broken skill, for example
+        }
+        let stopped = || h.cancel.load(Ordering::SeqCst);
+        let verdict = match &result {
+            Ok(_) => climb::check(&agent.ctx, &agent.sink, |command| h.emit(json!({"type": "climb_check", "command": command}))).await,
+            Err(_) if stopped() => climb::Verdict { ended: Ended::Stopped, why: String::new(), output: String::new() },
+            Err(e) => climb::Verdict { ended: Ended::Error, why: format!("{e:#}"), output: String::new() },
+        };
+        let cost = climb::cost(&cfg, &router, &model, &agent.calls);
+        attempts.push(Attempt { model: model.clone(), ended: verdict.ended, why: verdict.why.clone(), cost });
+        let next = matches!(verdict.ended, Ended::Failed | Ended::Error) && attempts.len() < ladder.len() && !stopped();
+        if !next {
+            break result;
+        }
+        let problems = agent.ctx.changes.lock().unwrap().as_mut().map(|r| r.rollback()).unwrap_or_default();
+        agent.restore(start);
+        let mut j = joined.lock().unwrap();
+        let given = std::mem::take(&mut j.given);
+        given.into_iter().rev().for_each(|m| j.again.push_front(m));
+        notes.push_str(&climb::note(&model, &verdict));
+        notes.push_str("\n\n");
+        for p in problems {
+            h.emit(json!({"type": "notice", "text": p}));
+            notes.push_str(&format!("{p}\n\n"));
+        }
+    };
+    let end = agent.messages.len().saturating_sub(1);
+    agent.climbs.push(Climb::new(&cfg, &router, ladder, attempts, &agent.calls, agent.turn_start, end));
+    agent.set_model(climb::NAME.into());
+    result
+}
+
 /// Answer one message and save the chat. False when the reply failed or was stopped.
 async fn answer(st: &Shared, h: &Arc<ChatHandle>, id: &str, text: &str, images: Vec<Block>, rewind_to: Option<usize>) -> bool {
     let mut agent = h.agent.lock().await;
@@ -1472,12 +1551,16 @@ async fn answer(st: &Shared, h: &Arc<ChatHandle>, id: &str, text: &str, images: 
         let h = h.clone();
         Arc::new(move |ev: AgentEvent| h.emit(serde_json::to_value(&ev).unwrap_or(Value::Null)))
     };
+    let joined: Arc<Mutex<Joined>> = Arc::default();
     agent.inbox = Some({
-        let h = h.clone();
+        let (h, joined) = (h.clone(), joined.clone());
         Arc::new(move || {
-            let m = h.next_queued()?;
-            h.emit_user(&m.text, &m.images, None, true);
-            Some((m.text, to_blocks(&m.images)))
+            let again = joined.lock().unwrap().again.pop_front();
+            let (text, images) = again.or_else(|| h.next_queued().map(|m| (m.text, m.images)))?;
+            h.emit_user(&text, &images, None, true);
+            let blocks = to_blocks(&images);
+            joined.lock().unwrap().given.push((text.clone(), images));
+            Some((text, blocks))
         })
     });
     let settings = turn_settings();
@@ -1501,7 +1584,21 @@ async fn answer(st: &Shared, h: &Arc<ChatHandle>, id: &str, text: &str, images: 
     }
     agent.set_user_system(&system);
     start_recording(h, &agent, id, &dropped);
-    let result = agent.run_turn_with(text.to_string(), images).await;
+    let ladder = st.router().ladder(&agent.model);
+    let result = match ladder.is_empty() {
+        true => agent.run_turn_with(text.to_string(), images).await,
+        false => climb_up(h, &mut agent, &ladder, &system, text, images, &joined).await,
+    };
+    // The last model ended before it took these: they are the next messages.
+    let left = std::mem::take(&mut joined.lock().unwrap().again);
+    if !left.is_empty() {
+        let mut q = h.queue();
+        for (text, images) in left.into_iter().rev() {
+            q.items.insert(0, Queued { id: crate::providers::new_id("q"), text, images, held: false });
+        }
+        drop(q);
+        h.emit_queue();
+    }
     let answer = match &result {
         Ok(t) => t.clone(),
         Err(e) => {
@@ -1558,7 +1655,7 @@ async fn answer(st: &Shared, h: &Arc<ChatHandle>, id: &str, text: &str, images: 
     agent.inbox = None;
     drop(agent);
     h.emit(json!({"type": "done", "usage": usage, "tps": tps, "title": title, "todos": todos, "context": context}));
-    result.is_ok()
+    result.is_ok() && !h.cancel.load(Ordering::SeqCst)
 }
 
 /// Follow the running turn (from its start), e.g. after the page was reloaded.
@@ -1589,7 +1686,7 @@ async fn export(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -> Respo
         Err(_) => return err(StatusCode::CONFLICT, "wait for the current reply to finish"),
     };
     let mut md = format!("# {}\n\n_Model: {} · Folder: {}_\n\n", meta.title, meta.model, meta.cwd);
-    for item in transcript(&messages, Vec::new()) {
+    for item in transcript(&messages, Vec::new(), &[]) {
         match item {
             Item::User { text, images, .. } => {
                 md.push_str(&format!("## User\n\n{text}\n\n"));
@@ -1751,8 +1848,15 @@ async fn get_settings(State(st): State<Shared>) -> Response {
     let cfg = st.config();
     Json(json!({"model": cfg.model, "fast_model": cfg.fast_model(),
                 "permission_mode": permissions::mode_name(&cfg.permissions.mode),
-                "context_window": cfg.context_window, "context_windows": cfg.context_windows}))
+                "context_window": cfg.context_window, "context_windows": cfg.context_windows,
+                "climb": climb_view(&cfg, &st.router())}))
     .into_response()
+}
+
+/// The models of Climb, each with the price that was set and the one Lumen knows.
+fn climb_view(cfg: &config::Config, router: &Router) -> Vec<Value> {
+    let view = |m: &String| json!({"model": m, "price": cfg.prices.get(m), "known": climb::known_price(router, m), "usable": router.canonical(m).is_ok()});
+    cfg.climb.models.iter().map(view).collect()
 }
 
 /// A context smaller than this doesn't even hold the agent's instructions.
@@ -1767,6 +1871,11 @@ struct SettingsBody {
     model: Option<String>,
     fast_model: Option<String>,
     permission_mode: Option<String>,
+    /// The models of Climb, cheapest first.
+    climb: Option<Vec<String>>,
+    /// Dollars per million tokens per model; null goes back to the known price.
+    #[serde(default)]
+    prices: std::collections::BTreeMap<String, Option<climb::Price>>,
 }
 
 async fn put_settings(State(st): State<Shared>, Json(b): Json<SettingsBody>) -> Response {
@@ -1808,6 +1917,48 @@ async fn put_settings(State(st): State<Shared>, Json(b): Json<SettingsBody>) -> 
         }
         if sizes.is_empty() {
             t.remove("context_windows");
+        }
+    }
+    if let Some(models) = b.climb {
+        for (i, m) in models.iter().enumerate() {
+            if m.trim() == climb::NAME || models[..i].contains(m) {
+                return err(StatusCode::BAD_REQUEST, format!("{m} can't be added to Climb twice or as itself"));
+            }
+            if let Err(e) = router.canonical(m) {
+                // One that stopped working may stay, or nothing else could be changed.
+                if !st.config().climb.models.contains(m) {
+                    return err(StatusCode::BAD_REQUEST, e.to_string());
+                }
+            }
+        }
+        if models.len() > climb::MAX_MODELS {
+            return err(StatusCode::BAD_REQUEST, format!("Climb takes at most {} models", climb::MAX_MODELS));
+        }
+        if models.is_empty() && st.config().model == climb::NAME {
+            return err(StatusCode::CONFLICT, "Climb is the default model: choose another one first");
+        }
+        let list = models.into_iter().map(toml::Value::String).collect();
+        t.insert("climb".into(), toml::Value::Table(toml::Table::from_iter([("models".to_string(), toml::Value::Array(list))])));
+    }
+    if !b.prices.is_empty() {
+        let prices = t.entry("prices").or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        let Some(prices) = prices.as_table_mut() else {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "webui.toml: prices is not a table");
+        };
+        for (model, price) in b.prices {
+            match price {
+                Some(p) if p.valid() => {
+                    let value = toml::Value::try_from(p).expect("a price is a table");
+                    prices.insert(model, value);
+                }
+                Some(_) => return err(StatusCode::BAD_REQUEST, "a price must be a number of dollars, 0 or more"),
+                None => {
+                    prices.remove(&model);
+                }
+            }
+        }
+        if prices.is_empty() {
+            t.remove("prices");
         }
     }
     tri!(save_overrides(&st, &t, "").await);

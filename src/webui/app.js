@@ -38,6 +38,8 @@ const ICON = {
   pin: '<svg viewBox="0 0 24 24"><path d="M9 4h6l-1 5 4 4H6l4-4zM12 13v7"/></svg>',
   trash: '<svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>',
   down: '<svg viewBox="0 0 24 24"><path d="M12 4v12M6 10l6 6 6-6M5 20h14"/></svg>',
+  up: '<svg viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></svg>',
+  climb: '<svg viewBox="0 0 24 24"><path d="M3 20h5v-5h5v-5h5V5h3"/></svg>',
   shield: '<svg viewBox="0 0 24 24"><path d="M12 3 5 6v6c0 4.5 3 7.7 7 9 4-1.3 7-4.5 7-9V6z"/></svg>',
   brain: '<svg viewBox="0 0 24 24"><path d="M9 4a3 3 0 0 0-3 3 3 3 0 0 0-2 5 3 3 0 0 0 2 5 3 3 0 0 0 6 1V5a3 3 0 0 0-3-1zM15 4a3 3 0 0 1 3 3 3 3 0 0 1 2 5 3 3 0 0 1-2 5 3 3 0 0 1-6 1"/></svg>',
   file: '<svg viewBox="0 0 24 24"><path d="M14 3H6v18h12V7zM14 3v4h4"/></svg>',
@@ -111,7 +113,8 @@ async function api(path, opts = {}) {
   const token = S.token;
   if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
   if (token) headers.Authorization = 'Bearer ' + token;
-  const res = await fetch(path, { ...opts, headers, body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined });
+  // Past the browser's cache: there, a request waits for those of an earlier, reloaded page.
+  const res = await fetch(path, { cache: 'no-store', ...opts, headers, body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined });
   if (res.status === 401) {
     if (token === S.token) await askToken(); // else another request just asked for it
     return api(path, opts);
@@ -626,7 +629,7 @@ function renderStatus() {
 
 function renderHeader() {
   const c = current();
-  $('#model-label').textContent = c.model || 'Select a model';
+  $('#model-label').textContent = c.model === 'climb' ? 'Climb' : c.model || 'Select a model';
   $('#set-default').hidden = !c.model || !S.info || c.model === S.info.default_model;
   document.querySelectorAll('#mode-seg button').forEach((b) => {
     b.classList.toggle('on', b.dataset.mode === c.mode);
@@ -675,7 +678,7 @@ function modelPicker(anchor) {
     rows = shown.map((m) => {
       const b = h('button', { type: 'button', class: 'mi', role: 'option', 'aria-selected': String(m.id === cur), onclick: () => choose(m.id) },
         avatarEl(m.provider || m.id, 'sm'),
-        h('span', { class: 'txt' }, h('span', { class: 'id' }, m.id), h('span', { class: 'sub' }, m.kind === 'alias' ? `alias for ${String(m.label || '').split('→').pop().trim()}` : m.provider)),
+        h('span', { class: 'txt' }, h('span', { class: 'id' }, m.kind === 'climb' ? 'Climb' : m.id), h('span', { class: 'sub' }, m.kind === 'climb' ? m.label : m.kind === 'alias' ? `alias for ${String(m.label || '').split('→').pop().trim()}` : m.provider)),
         m.id === cur ? h('span', { class: 'tick', html: ICON.check }) : null);
       b.dataset.id = m.id;
       return b;
@@ -685,6 +688,11 @@ function modelPicker(anchor) {
       const b = h('button', { type: 'button', class: 'mi', onclick: () => choose(typed) },
         h('span', { html: ICON.plus }), h('span', { class: 'txt' }, h('span', { class: 'id' }, `Use “${typed}”`), h('span', { class: 'sub' }, 'Any provider/model or alias from your config')));
       b.dataset.id = typed;
+      rows.push(b);
+    }
+    if (!needle && S.models.length > 1 && !S.models.some((m) => m.kind === 'climb')) {
+      const b = h('button', { type: 'button', class: 'mi', onclick: () => { closeMenu(); openSettings('models'); } },
+        h('span', { html: ICON.climb }), h('span', { class: 'txt' }, h('span', { class: 'id' }, 'Set up Climb…'), h('span', { class: 'sub' }, 'Start cheap, move up only when the tests fail')));
       rows.push(b);
     }
     if (!rows.length) list.append(h('div', { class: 'empty' }, 'No models. Add a connection in Settings → Connections.'));
@@ -698,7 +706,7 @@ function modelPicker(anchor) {
   q.onkeydown = (e) => {
     if (e.key === 'ArrowDown') { e.preventDefault(); hl = Math.min(rows.length - 1, hl + 1); mark(); }
     else if (e.key === 'ArrowUp') { e.preventDefault(); hl = Math.max(0, hl - 1); mark(); }
-    else if (e.key === 'Enter') { e.preventDefault(); if (rows[hl]) choose(rows[hl].dataset.id); }
+    else if (e.key === 'Enter') { e.preventDefault(); if (rows[hl]) rows[hl].click(); }
   };
   const el = h('div', { class: 'menu model-menu' }, h('div', { class: 'mm-search', html: ICON.search }, q), list);
   popup(anchor, el);
@@ -1148,6 +1156,56 @@ async function prove(c, url, command) {
   scheduleRender(true);
 }
 
+const shortModel = (m) => String(m || '').split('/').pop();
+
+/// Dollars: cents when there are some, else two digits that say something.
+const money = (n) => '$' + (n === 0 ? '0' : n >= 0.01 ? n.toFixed(2) : n >= 0.000001 ? String(Number(n.toPrecision(2))) : '0.000001');
+
+/// How a reply came about with Climb: which models tried, and what it cost.
+/// `c.model` is set while it runs.
+function renderClimb(c) {
+  const line = (kind, icon, ...text) => h('div', { class: 'pf-line ' + kind }, h('span', { class: 'pf-ic', html: ICON[icon] }), h('span', {}, ...text));
+  const name = (m) => h('b', { title: m }, shortModel(m));
+  const kept = c.model ? null : c.attempts[c.attempts.length - 1];
+  const lines = c.attempts.filter((a) => a !== kept || a.ended === 'failed').map((a) => {
+    const undone = a === kept ? '' : ', so its changes were undone';
+    return a.ended === 'failed' ? line('bad', 'x', name(a.model), ': ', h('code', {}, a.why), ' failed' + undone) : line('bad', 'x', name(a.model), ' could not answer: ' + a.why);
+  });
+  let title;
+  if (c.checking) title = h('span', {}, 'Checking the work of ', name(c.model), ': ', h('code', {}, c.checking));
+  else if (c.model) title = h('span', {}, c.attempts.length ? 'Moved up to ' : 'Starting with ', name(c.model));
+  else if (!kept) title = 'No model answered';
+  else if (kept.ended === 'failed') title = 'No model on the list passed the tests';
+  else if (kept.ended === 'error') title = 'No model on the list could answer';
+  else if (kept.ended === 'stopped') title = h('span', {}, 'Stopped at ', name(kept.model));
+  else title = h('span', {}, c.attempts.length > 1 ? 'Moved up to ' : 'Answered by ', name(kept.model),
+    kept.ended === 'passed' ? ', tests pass' : '', kept.ended === 'unchecked' ? h('span', { class: 'cl-why' }, ` · not checked: ${kept.why.replaceAll('`', '')}`) : '');
+  const known = kept && c.attempts.every((a) => a.cost != null);
+  const total = known ? c.attempts.reduce((sum, a) => sum + a.cost, 0) : 0;
+  return h('div', { class: 'proof climb' },
+    h('div', { class: 'pf-head' },
+      h('span', { class: 'pf-ic', html: c.model ? ICON.spin : ICON.climb }),
+      h('span', { class: 'pf-title' }, title),
+      known ? h('span', { class: 'cl-cost', title: 'Estimated from the price per token of each model that tried, without sub-agents.' + (c.saved ? ` The saving assumes that ${c.top} would have used as many tokens.` : '') },
+        money(total), c.saved ? h('span', { class: 'cl-saved' }, ` · about ${money(c.saved)} less than ${shortModel(c.top)}`) : null) : null),
+    ...lines);
+}
+
+/// Climb starts (or starts over, with the next model). Returns the reply to fill.
+function beginClimb(item, ev) {
+  if (ev.attempts.length && S.climbItem && S.items.includes(S.climbItem)) {
+    // The failed attempt is gone, and so are the messages that joined it: they come again.
+    item = S.climbItem;
+    S.items.splice(S.items.indexOf(item) + 1);
+    item.parts = [];
+  }
+  S.climbItem = item;
+  S.streamItem = item;
+  item.climb = { attempts: ev.attempts, model: ev.model };
+  scheduleRender(true);
+  return item;
+}
+
 const STEP_TEXT = {
   revert: { restore: 'back to its earlier content', create: 'comes back', delete: 'deleted (this reply created it)' },
   undo: { restore: 'changed again', create: 'created again', delete: 'deleted again' },
@@ -1181,7 +1239,10 @@ async function revertDialog(c, item, undo) {
 }
 
 function renderAssistant(item, isLast) {
-  const body = h('div', { class: 'body' }, h('div', { class: 'who' }, (S.chat && S.chat.model) || current().model || 'Lumen'));
+  const tried = item.climb && (item.climb.model || (item.climb.attempts.at(-1) || {}).model);
+  const body = h('div', { class: 'body' }, h('div', { class: 'who' }, tried || (S.chat && S.chat.model) || current().model || 'Lumen'));
+  const climbing = !!(item.climb && item.climb.model && S.busy);
+  if (climbing && !item.climb.checking) body.append(renderClimb(item.climb));
   for (const p of item.parts) {
     if (p.type === 'text') body.append(h('div', { class: 'md', html: md(p.text) }));
     else if (p.type === 'thinking') {
@@ -1195,10 +1256,12 @@ function renderAssistant(item, isLast) {
     else if (p.type === 'error') body.append(h('div', { class: 'error-box' }, p.text));
     else if (p.type === 'image_pending') body.append(h('div', { class: 'img-pending' }, h('span', { html: ICON.spin }), 'Generating image…'));
   }
+  if (climbing && item.climb.checking) body.append(renderClimb(item.climb));
   const streaming = S.busy && item === S.streamItem;
   const lastPart = item.parts[item.parts.length - 1];
   if (streaming && (!lastPart || (lastPart.type !== 'text' && lastPart.type !== 'image_pending'))) body.append(h('div', { class: 'typing' }, h('i'), h('i'), h('i')));
   if (!streaming) {
+    if (item.climb && !item.climb.model) body.append(renderClimb(item.climb));
     for (const c of item.changes || []) body.append(...[renderChanges(c, item), c.proof && renderProof(c)].filter(Boolean));
     const text = item.parts.filter((p) => p.type === 'text').map((p) => p.text).join('\n\n');
     body.append(h('div', { class: 'actions' },
@@ -1421,6 +1484,7 @@ async function followChat(id) {
         item = addTurn(ev);
         return;
       }
+      if (item && ev.type === 'climb') { item = beginClimb(item, ev); return; }
       if (item) { applyEvent(item, ev); scheduleRender(); }
     });
   } catch (e) {
@@ -1554,6 +1618,9 @@ function applyEvent(item, ev) {
       break;
     case 'error':
       parts.push({ type: 'error', text: ev.message });
+      break;
+    case 'climb_check':
+      if (S.climbItem && S.climbItem.climb) S.climbItem.climb.checking = ev.command;
       break;
     case 'queue':
       S.queue = ev.items;
@@ -1705,6 +1772,7 @@ async function send(text, rewindTo, keepImages, typed) {
         if (ev.queued) item = addTurn(ev);
         return;
       }
+      if (ev.type === 'climb') { item = beginClimb(item, ev); return; }
       applyEvent(item, ev);
       scheduleRender();
     });
@@ -2424,7 +2492,7 @@ async function modelsTab(el, m) {
   const draw = () => {
     list.innerHTML = '';
     const needle = q.value.trim().toLowerCase();
-    const shown = S.models.filter((x) => !needle || x.id.toLowerCase().includes(needle) || (x.label || '').toLowerCase().includes(needle));
+    const shown = S.models.filter((x) => x.kind !== 'climb').filter((x) => !needle || x.id.toLowerCase().includes(needle) || (x.label || '').toLowerCase().includes(needle));
     for (const x of shown) list.append(h('div', { class: 'model-row' + (hidden.has(x.id) ? ' off' : '') },
       avatarEl(x.provider || x.id, 'sm'),
       h('div', { class: 'grow' }, h('div', { class: 'mid' }, x.id), x.kind === 'alias' ? h('div', { class: 'st-help' }, x.label) : null),
@@ -2440,7 +2508,55 @@ async function modelsTab(el, m) {
   };
   q.oninput = draw;
   draw();
+
+  // Climb is saved at once, like the context sizes.
+  const ladder = h('div', { class: 'model-list' });
+  const saveLadder = async (body) => {
+    try {
+      s = await api('/api/settings', { method: 'PUT', body });
+      // Asking every connection for its models takes a while: don't wait for it.
+      const now = s;
+      api('/api/models').then((models) => { if (s === now) { S.models = models; fillModelOptions(); } }).catch(() => {});
+    } catch (e) { toast(e.message, true); }
+    drawLadder();
+  };
+  const priceInput = (r, key, label) => {
+    const own = r.price, known = r.known;
+    const input = h('input', { class: 'st-input price', value: own ? own[key] : '', placeholder: known ? String(known[key]) : label, title: `Dollars per million ${label} tokens`,
+      'aria-label': `${label} price of ${r.model}`, spellcheck: 'false', autocomplete: 'off', inputmode: 'decimal' });
+    input.onchange = () => {
+      const text = input.value.trim().replace(/^\$/, '').replace(',', '.');
+      if (!text) { saveLadder({ prices: { [r.model]: null } }); return; }
+      const n = Number(text);
+      if (!(n >= 0)) { toast('Write the price as a number of dollars, such as 0.5', true); drawLadder(); return; }
+      const base = own || known || { input: n, output: n };
+      saveLadder({ prices: { [r.model]: { input: base.input, output: base.output, ...(own && own.cached != null ? { cached: own.cached } : {}), [key]: n } } });
+    };
+    return input;
+  };
+  const add = h('input', { class: 'st-input', list: 'model-options', placeholder: 'Add a model, such as ' + (s.fast_model || 'provider/model'), spellcheck: 'false', autocomplete: 'off', 'aria-label': 'Add a model to Climb' });
+  const drawLadder = () => {
+    ladder.innerHTML = '';
+    const names = s.climb.map((r) => r.model);
+    const move = (i, to) => { const l = [...names]; l.splice(to, 0, l.splice(i, 1)[0]); saveLadder({ climb: l }); };
+    s.climb.forEach((r, i) => ladder.append(h('div', { class: 'model-row climb-row' + (r.usable ? '' : ' off') },
+      h('span', { class: 'cl-n' }, String(i + 1)),
+      h('div', { class: 'grow' }, h('div', { class: 'mid', title: r.model }, r.model), r.usable ? null : h('div', { class: 'st-help' }, 'Not available, so it is skipped')),
+      priceInput(r, 'input', 'input'), priceInput(r, 'output', 'output'),
+      h('button', { class: 'icon-btn sm', type: 'button', title: 'Move up', disabled: i === 0, html: ICON.up, onclick: () => move(i, i - 1) }),
+      h('button', { class: 'icon-btn sm', type: 'button', title: 'Remove', html: ICON.x, onclick: () => saveLadder({ climb: names.filter((_, k) => k !== i) }) }))));
+    if (s.climb.length === 1) ladder.append(h('div', { class: 'st-help' }, 'Add a stronger model to turn Climb on.'));
+  };
+  drawLadder();
+  const addModel = () => { const m = add.value.trim(); if (m) { add.value = ''; saveLadder({ climb: [...s.climb.map((r) => r.model), m] }); } };
+  add.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); addModel(); } };
+
   el.append(
+    section('Climb',
+      h('div', { class: 'st-help', style: 'margin-bottom:6px' }, 'List models from cheap to strong, then choose Climb in the model selector. Every message starts with the first one. When its code changes fail the tests, Lumen undoes them and the next model tries. The two numbers are dollars per million input and output tokens.'),
+      ladder,
+      h('div', { class: 'climb-add' }, add, h('button', { class: 'btn', type: 'button', onclick: addModel }, 'Add'))),
+    hr(),
     section('Default Models',
       h('div', { class: 'field' }, h('label', {}, 'Default Model'), def, h('div', { class: 'help' }, 'Used for new chats.')),
       h('div', { class: 'field' }, h('label', {}, 'Task Model'), fast, h('div', { class: 'help' }, 'Used for chat titles, sub-agents and summarising long conversations. A fast, cheap model works well.'))),

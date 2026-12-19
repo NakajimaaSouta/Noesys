@@ -3,8 +3,8 @@
 ; Produces dist\Lumen-<version>-Setup.exe (per-user install, no admin needed).
 
 #define AppName "Lumen"
-#define AppVersion "0.1.5"
-#define AppVerName "Lumen 0.1.5"
+#define AppVersion "0.1.6"
+#define AppVerName "Lumen 0.1.6"
 #define AppPublisher "Lumen"
 #define AppExe "lumen-desktop.exe"
 #define AppId "{{8F2C1B64-5D3A-4E77-9A1B-6C0E4D2F7A93}"

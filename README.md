@@ -57,7 +57,7 @@ checks to `page-checks.mjs` and API checks to `server-checks.mjs`.
 
 ```powershell
 winget install JRSoftware.InnoSetup      # once
-.\installer.ps1                          # -> .\dist\Lumen-0.1.5-Setup.exe
+.\installer.ps1                          # -> .\dist\Lumen-0.1.6-Setup.exe
 ```
 
 `installer.ps1` runs the release build and then compiles
@@ -65,7 +65,7 @@ winget install JRSoftware.InnoSetup      # once
 user into `%LOCALAPPDATA%\Programs\Lumen` (no admin prompt; an all-users install is
 offered in the dialog), adds Start Menu and optional desktop shortcuts, and
 registers an uninstaller that can also delete `~/.lumen`. It warns when the
-WebView2 Runtime is missing. The current packaged build is version 0.1.5.
+WebView2 Runtime is missing. The current packaged build is version 0.1.6.
 
 ## Configure
 
@@ -86,6 +86,13 @@ local = "llamacpp/default"
 
 [fallbacks]   # tried in order after retries fail (429 / 5xx / network)
 "anthropic/claude-opus-5-5" = ["openrouter/anthropic/claude-opus-5.5", "local"]
+
+[climb]   # cheapest first; choose "Climb" in the web UI
+models = ["haiku", "sonnet", "opus"]
+
+[prices."groq/some-model"]   # dollars per million tokens, for Climb's cost estimate
+input = 0.5
+output = 0.8
 
 [context_windows]   # tokens; for models that differ from context_window (180000)
 "llamacpp/default" = 32768
@@ -211,6 +218,24 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
   and build caches, and can be up to 500 MB. Tests belong in
   their own files, or for Rust in a `#[cfg(test)]` module at the end of the file. Like
   Revert, Proof doesn't see files changed by commands or MCP tools.
+- **Climb**: use a cheap model, and pay for a strong one only when the work needs it.
+  List your models from cheap to strong in Settings → Models → Climb, then choose
+  **Climb** in the model selector. Every message starts with the first model:
+  - When its reply changed code, the tests decide. Lumen runs them itself if the model
+    didn't (with the usual permission): the command the reply used, or the project's
+    own (`cargo test`, `npm test`, `go test ./...`, `python -m pytest`).
+  - When the tests or the build fail, Lumen puts the files back to how the reply found
+    them, and the next model starts over, told what failed. A model that can't be
+    reached is skipped the same way. The last model's work stays, whatever the tests say.
+  - The reply says which models tried, about what it cost, and how much less that was
+    than using the strongest model. Lumen knows the list prices of Claude models and counts
+    models on this computer as free; type other prices next to the model. Sub-agents
+    aren't counted, and the saving assumes the strongest model would use as many tokens.
+
+  Tests can only catch what they test: without any, or for questions, the first model's
+  answer stands. A project whose tests already fail goes up to the last model every time
+  code changes. Files changed by commands or MCP tools aren't put back. In the terminal
+  and the API, `climb` is simply the first model of the list.
 - **Revert** a reply's file changes: a reply that changed files lists them, and
   *Revert* puts them back (files it created are deleted) after showing what happens
   to each. A file changed since is left as it is, so revert the latest reply first.
@@ -339,6 +364,7 @@ src/
   tools/             fs.rs, shell.rs, web.rs, mod.rs (specs + dispatch)
   permissions.rs     ask / accept-edits / bypass + allow/deny rules
   changes.rs         copies of changed files, for Revert
+  climb.rs           tries models from cheap to strong until the tests pass
   proof.rs           what shows that a reply's changes work
   repl.rs            interactive loop and slash commands
   server.rs          HTTP server, auth/host guard, OpenAI-compatible gateway

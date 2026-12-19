@@ -43,6 +43,10 @@ struct FileChange {
     /// Changed by the reply being recorded, not only by one it replaces.
     #[serde(skip)]
     touched: bool,
+    /// Until the reply ends, the `after` copy is the file as the reply found it.
+    /// Otherwise it found the `before` copy.
+    #[serde(skip)]
+    continued: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -95,6 +99,14 @@ fn read(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     }
 }
 
+/// Remove these folders, deepest first; one that holds anything stays.
+fn remove_empty(mut dirs: Vec<PathBuf>) {
+    dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+    for d in dirs {
+        let _ = std::fs::remove_dir(d);
+    }
+}
+
 fn root() -> PathBuf {
     config::home_dir().join("changes")
 }
@@ -133,6 +145,8 @@ pub struct Recorder {
     files: Vec<FileChange>,
     /// The checks that ran, each with the files as it left them.
     runs: Vec<(proof::Run, State)>,
+    /// What the last check that failed printed.
+    failure: String,
 }
 
 /// What the files touched so far look like; None for one that doesn't exist.
@@ -150,7 +164,7 @@ fn fingerprint(content: &Option<Vec<u8>>) -> Option<u64> {
 impl Recorder {
     pub fn new(chat_dir: &Path) -> Self {
         let id = crate::providers::new_id("t");
-        Recorder { dir: chat_dir.join(&id), id, files: Vec::new(), runs: Vec::new() }
+        Recorder { dir: chat_dir.join(&id), id, files: Vec::new(), runs: Vec::new(), failure: String::new() }
     }
 
     pub fn state(&self) -> State {
@@ -158,7 +172,10 @@ impl Recorder {
     }
 
     /// A command ended that ran these checks; `before` is the state it started from.
-    pub fn add_runs(&mut self, runs: Vec<proof::Run>, before: State) {
+    pub fn add_runs(&mut self, runs: Vec<proof::Run>, before: State, output: &str) {
+        if runs.iter().any(|r| r.result == proof::Outcome::Failed) {
+            self.failure = output.to_string();
+        }
         let after = self.state();
         let changed_files = before != after;
         self.runs.extend(runs.into_iter().map(|r| (proof::Run { changed_files, ..r }, after.clone())));
@@ -185,6 +202,7 @@ impl Recorder {
                 };
                 self.keep(&f, Side::After, &after)?;
                 f.after = after.is_some();
+                f.continued = true;
                 match at {
                     Some(i) => self.files[i] = f,
                     None => self.files.push(f),
@@ -224,6 +242,7 @@ impl Recorder {
             dirs: path.ancestors().skip(1).take_while(|d| !d.exists()).map(Path::to_path_buf).collect(),
             reverted: false,
             touched: true,
+            continued: false,
             path,
         };
         self.keep(&f, Side::Before, &now)?;
@@ -232,6 +251,65 @@ impl Recorder {
             None => self.files.push(f),
         }
         Ok(())
+    }
+
+    /// What shows so far that the running reply works, and what the last failed
+    /// check printed. None when it has changed no code.
+    pub fn evidence(&self) -> Option<(Proof, String)> {
+        let (mut changes, mut changed) = (Vec::new(), false);
+        for f in &self.files {
+            let now = read(&f.path).ok()?;
+            changed |= f.touched && now != self.found(f).ok()?;
+            let before = f.content(&self.dir, Side::Before).ok()?;
+            if now != before {
+                changes.push(Change { path: f.path.clone(), before, after: now });
+            }
+        }
+        if !changed {
+            return None;
+        }
+        Some((Proof::new(self.checks(&changes), &changes, "")?, self.failure.clone()))
+    }
+
+    /// The file as the running reply found it.
+    fn found(&self, f: &FileChange) -> Result<Option<Vec<u8>>> {
+        f.content(&self.dir, if f.continued { Side::After } else { Side::Before })
+    }
+
+    /// Undo what the reply did so far, to start it over. Returns what couldn't be undone.
+    pub fn rollback(&mut self) -> Vec<String> {
+        self.runs.clear();
+        self.failure.clear();
+        let (mut problems, mut dirs) = (Vec::new(), Vec::new());
+        for i in 0..self.files.len() {
+            let f = &self.files[i];
+            if !f.touched {
+                continue;
+            }
+            let undo = || -> Result<bool> {
+                let found = self.found(f)?;
+                if read(&f.path)? != found {
+                    match &found {
+                        Some(bytes) => std::fs::write(&f.path, bytes)?,
+                        None => std::fs::remove_file(&f.path)?,
+                    }
+                }
+                self.keep(f, Side::After, &found)?;
+                Ok(found.is_some())
+            };
+            match undo() {
+                Ok(exists) => {
+                    let f = &mut self.files[i];
+                    (f.after, f.continued, f.touched) = (exists, true, false);
+                    if !exists {
+                        dirs.extend(f.dirs.iter().cloned());
+                    }
+                }
+                Err(e) => problems.push(format!("{} could not be put back: {e:#}", config::plain_path(&f.path).display())),
+            }
+        }
+        remove_empty(dirs);
+        problems
     }
 
     /// The reply has ended with the words `said`: its id when it changed anything,
@@ -259,15 +337,19 @@ impl Recorder {
     }
 
     /// The checks that ran. One is stale when a file looks different now.
-    fn checks(&mut self, changes: &[Change]) -> Vec<proof::Run> {
+    fn checks(&self, changes: &[Change]) -> Vec<proof::Run> {
         let now: State = changes.iter().map(|c| (c.path.clone(), fingerprint(&c.after))).collect();
-        std::mem::take(&mut self.runs).into_iter().map(|(r, then)| proof::Run { stale: !now.iter().all(|f| then.contains(f)), ..r }).collect()
+        self.runs.iter().map(|(r, then)| proof::Run { stale: !now.iter().all(|f| then.contains(f)), ..r.clone() }).collect()
     }
 
     /// Keep the file as the reply leaves it. False when nothing changed in the end.
     fn close(&self, f: &mut FileChange) -> Result<bool> {
         let now = read(&f.path)?;
         if now == f.content(&self.dir, Side::Before)? {
+            return Ok(false);
+        }
+        // Only an attempt that was undone changed it.
+        if !f.touched && f.content(&self.dir, Side::After)? == f.content(&self.dir, Side::Before)? {
             return Ok(false);
         }
         // Left alone by this reply: keep what the replaced one left, so that a
@@ -339,12 +421,7 @@ pub fn revert(chat_dir: &Path, turn: &str, cwd: &Path, undo: bool, dry: bool) ->
     }
     if !dry {
         if !undo {
-            // Deepest first; a folder that holds anything stays.
-            let mut dirs: Vec<&PathBuf> = record.files.iter().filter(|f| f.reverted).flat_map(|f| &f.dirs).collect();
-            dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
-            for d in dirs {
-                let _ = std::fs::remove_dir(d);
-            }
+            remove_empty(record.files.iter().filter(|f| f.reverted).flat_map(|f| f.dirs.iter().cloned()).collect());
         }
         save(&dir, &record)?;
     }
@@ -584,6 +661,52 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_attempt_is_undone_exactly() {
+        let (base, chat, ws) = setup("attempt");
+        let (a, b, c) = (ws.join("a.py"), ws.join("b.py"), ws.join("new/deep/c.py"));
+        let get = |p: &Path| std::fs::read_to_string(p).ok();
+        let write = |r: &mut Recorder, p: &Path, t: &str| {
+            r.touch(p).unwrap();
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, t).unwrap();
+        };
+        std::fs::write(&a, "a0").unwrap();
+        std::fs::write(&b, "b0").unwrap();
+        // The reply that is being replaced changed a.
+        let mut old = Recorder::new(&chat);
+        write(&mut old, &a, "a1");
+        let old = old.finish("").0.unwrap();
+
+        let mut r = Recorder::new(&chat);
+        r.take_over(&chat, &[old]).unwrap();
+        assert!(r.evidence().is_none(), "nothing of its own yet");
+        for p in [&a, &b, &c] {
+            write(&mut r, p, "bad");
+        }
+        let before = r.state();
+        r.add_runs(proof::runs("pytest", Some(1), "1 failed"), before, "boom");
+        let (p, output) = r.evidence().unwrap();
+        assert_eq!((p.status(), output.as_str()), ("failed", "boom"));
+        assert!(r.rollback().is_empty());
+        // Back to what this reply found, not to what the replaced one did.
+        assert_eq!((get(&a), get(&b), c.exists(), ws.join("new").exists()), (Some("a1".into()), Some("b0".into()), false, false));
+        assert!(r.evidence().is_none());
+
+        // The next attempt changes b alone. The user edits c meanwhile.
+        write(&mut r, &b, "good");
+        std::fs::create_dir_all(c.parent().unwrap()).unwrap();
+        std::fs::write(&c, "mine").unwrap();
+        assert_eq!(r.evidence().unwrap().0.status(), "none", "the old run is forgotten");
+        let id = r.finish("").0.unwrap();
+        let mut seen: Vec<_> = view(&chat, &id, &ws).unwrap().files.into_iter().map(|f| f.path).collect();
+        seen.sort();
+        assert_eq!(seen, ["a.py", "b.py"]);
+        revert(&chat, &id, &ws, false, false).unwrap();
+        assert_eq!((get(&a), get(&b), get(&c)), (Some("a0".into()), Some("b0".into()), Some("mine".into())));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn a_check_is_stale_once_a_file_looks_different() {
         let (base, chat, ws) = setup("stale");
         let (a, b) = (ws.join("a.py"), ws.join("b.py"));
@@ -595,7 +718,7 @@ mod tests {
         };
         let check = |r: &mut Recorder, command: &str| {
             let before = r.state();
-            r.add_runs(proof::runs(command, Some(0), ""), before);
+            r.add_runs(proof::runs(command, Some(0), ""), before, "");
         };
         write(&mut r, &a, "a1");
         check(&mut r, "pytest one");
@@ -605,7 +728,7 @@ mod tests {
         check(&mut r, "pytest three");
         let before = r.state();
         std::fs::write(&a, "a1 ").unwrap(); // the command's own doing
-        r.add_runs(proof::runs("pytest four", Some(0), ""), before);
+        r.add_runs(proof::runs("pytest four", Some(0), ""), before, "");
         std::fs::write(&a, "a1").unwrap();
         let (id, _) = r.finish("");
         let p = view(&chat, &id.unwrap(), &ws).unwrap().proof.unwrap().proof;

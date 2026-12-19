@@ -1,6 +1,7 @@
 //! Model router: resolves aliases to "provider/model", retries transient
 //! failures with backoff, then walks the configured fallback chain.
 
+use crate::climb;
 use crate::config::Config;
 use crate::providers::{Provider, ProviderError};
 use crate::types::{Completion, Event, OnEvent, Request};
@@ -14,6 +15,8 @@ pub struct Router {
     pub providers: BTreeMap<String, Arc<Provider>>,
     pub aliases: BTreeMap<String, String>,
     pub fallbacks: BTreeMap<String, Vec<String>>,
+    /// The models that "climb" tries, cheapest first.
+    pub climb: Vec<String>,
     pub retries: u32,
 }
 
@@ -27,13 +30,28 @@ impl Router {
             providers,
             aliases: cfg.aliases.clone(),
             fallbacks: cfg.fallbacks.clone(),
+            climb: cfg.climb.models.clone(),
             retries: cfg.retries,
         })
+    }
+
+    /// The models to try one after the other when `spec` is "climb", else nothing.
+    pub fn ladder(&self, spec: &str) -> Vec<String> {
+        if spec.trim() != climb::NAME || self.aliases.contains_key(climb::NAME) {
+            return Vec::new();
+        }
+        self.climb.iter().filter(|m| m.trim() != climb::NAME && self.canonical(m).is_ok()).cloned().collect()
     }
 
     /// Expand aliases (recursively, bounded) and normalise to "provider/model".
     pub fn canonical(&self, spec: &str) -> Result<String> {
         let mut s = spec.trim().to_string();
+        if s == climb::NAME && !self.aliases.contains_key(climb::NAME) {
+            match self.ladder(climb::NAME).into_iter().next() {
+                Some(first) => s = first,
+                None => bail!("Climb has no models it can use (Settings → Models → Climb)"),
+            }
+        }
         for _ in 0..8 {
             match self.aliases.get(&s) {
                 Some(next) => s = next.clone(),

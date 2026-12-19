@@ -737,6 +737,18 @@ textarea.mono { font-family: var(--mono); font-size: 12.5px; }
 .proof.ok > .pf-head .pf-ic, .pf-line.ok .pf-ic { color: var(--ok); }
 .proof.warn > .pf-head .pf-ic, .pf-line.warn .pf-ic { color: var(--warn); }
 .proof.bad > .pf-head .pf-ic, .pf-line.bad .pf-ic { color: var(--danger, #e5484d); }
+.climb .pf-title { font-weight: 400; color: var(--text-2); }
+.climb .pf-title b, .climb .pf-line b { font-weight: 500; color: var(--text); }
+.climb .pf-title code { font: 12px var(--mono); color: var(--text); }
+.cl-why { color: var(--text-3); }
+.cl-cost { flex: none; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.cl-saved { color: var(--ok); }
+.cl-n { flex: none; width: 18px; text-align: center; color: var(--text-3); font-size: 12.5px; }
+.st-input.price { width: 64px; flex: none; padding: 4px 8px; font-size: 12.5px; text-align: right; font-variant-numeric: tabular-nums; }
+.climb-row .icon-btn:disabled { opacity: .3; pointer-events: none; }
+.climb-add { display: flex; gap: 8px; margin-top: 10px; }
+.climb-add .st-input { flex: 1; min-width: 0; }
+@media (max-width: 640px) { .climb-row { flex-wrap: wrap; } .climb-row .grow { flex: 1 1 calc(100% - 40px); } .climb-row .price:first-of-type { margin-left: auto; } .climb .pf-head { flex-wrap: wrap; } .cl-cost { flex: 1 1 100%; margin-left: 23px; } }
 .pf-out { margin: 6px 0 2px 23px; }
 .pf-out summary { cursor: pointer; color: var(--text-3); }
 .pf-out pre { max-height: 260px; overflow: auto; margin-top: 6px; }

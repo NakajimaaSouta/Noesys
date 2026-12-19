@@ -171,6 +171,7 @@ pub async fn complete(
                     + m["usage"]["cache_creation_input_tokens"].as_u64().unwrap_or(0)
                     + m["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
                 usage.cache_read_tokens = m["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+                usage.cache_write_tokens = m["usage"]["cache_creation_input_tokens"].as_u64().unwrap_or(0);
             }
             "content_block_start" => {
                 let idx = v["index"].as_u64().unwrap_or(parts.len() as u64) as usize;

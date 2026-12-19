@@ -227,7 +227,7 @@ pub async fn bash(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
     };
     let ran = run(cmd, &ctx.cwd, &ctx.config.env, Duration::from_millis(timeout_ms)).await?;
     if let (Some(before), Some(r)) = (before, ctx.changes.lock().unwrap().as_mut()) {
-        r.add_runs(crate::proof::runs(cmd, ran.code, &ran.text), before);
+        r.add_runs(crate::proof::runs(cmd, ran.code, &ran.text), before, &ran.text);
     }
     let mut s = ran.text;
     if s.is_empty() {

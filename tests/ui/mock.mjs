@@ -2,6 +2,7 @@
 // what it does: #hang, #fail, #empty, #flaky, #slow N, #md text, or
 // #tool Name {json}, with #thenhang to hang once the tool has run, or
 // #steps [["Name", {json}], …] #then text, which ends with that text.
+// #by {"m1": "…", "m2": "…"} gives each model words of its own.
 import http from 'node:http';
 
 const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
@@ -52,7 +53,7 @@ export async function startMock() {
     }
     if (!req.url.endsWith('/chat/completions')) return json(404, {});
 
-    const { messages, max_tokens } = JSON.parse(raw);
+    const { model, messages, max_tokens } = JSON.parse(raw);
     // Real providers refuse this too.
     if (messages.some((m) => m.role === 'assistant' && m.content === null && !m.tool_calls)) return fail('assistant content is null');
     const last = messages[messages.length - 1];
@@ -61,6 +62,8 @@ export async function startMock() {
 
     systems.set(text, messages.find((m) => m.role === 'system')?.content || '');
     limits.set(text, max_tokens);
+    const by = /^#by (\{[\s\S]*\})$/.exec(text);
+    if (by) text = JSON.parse(by[1])[model];
     let ended = false;
     res.on('close', () => { if (!ended) cancelled.add(text); });
     const start = () => res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -72,6 +75,7 @@ export async function startMock() {
       res.end();
     };
     const say = (content) => { start(); send({ content }); done(); };
+    if (text.includes('#by ')) return say('A title'); // the request to write one quotes the prompt
 
     let m;
     if ((m = /#steps (\[[\s\S]*\]) #then ([\s\S]*)/.exec(text))) {

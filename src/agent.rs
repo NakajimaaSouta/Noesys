@@ -115,10 +115,14 @@ pub struct Agent {
     pub messages: Vec<Message>,
     /// Earlier replies in `messages` that changed files (web UI).
     pub turns: Vec<crate::changes::TurnMark>,
+    /// How earlier replies came about when the chat's model is "climb" (web UI).
+    pub climbs: Vec<crate::climb::Climb>,
     /// Index of the message the current reply answers.
     pub turn_start: usize,
     pub model: String,
     pub usage: Usage,
+    /// The tokens of each call the current reply made to `model`.
+    pub calls: Vec<Usage>,
     pub last_prompt_tokens: u64,
     /// Decode speed of the last turn's output, in tokens per second.
     pub last_tps: Option<f64>,
@@ -133,9 +137,22 @@ pub struct Agent {
     user_system: String,
     system: String,
     tools: Vec<ToolSpec>,
+    /// The instructions and tools that the thinking in `messages` was made with.
+    thinking_for: Option<u64>,
     sub_agent: bool,
     /// Chat mode: the model rejected tools once (the Memory tool), so send none.
     no_tools: bool,
+}
+
+/// An agent's conversation at one moment.
+pub struct Snapshot {
+    messages: Vec<Message>,
+    turns: Vec<crate::changes::TurnMark>,
+    climbs: Vec<crate::climb::Climb>,
+    last_prompt_tokens: u64,
+    thinking_for: Option<u64>,
+    read_files: std::collections::HashSet<std::path::PathBuf>,
+    todos: Vec<tools::Todo>,
 }
 
 fn memory_files(cwd: &Path) -> String {
@@ -234,9 +251,11 @@ impl Agent {
             ctx,
             messages: Vec::new(),
             turns: Vec::new(),
+            climbs: Vec::new(),
             turn_start: 0,
             model,
             usage: Usage::default(),
+            calls: Vec::new(),
             last_prompt_tokens: 0,
             last_tps: None,
             sink,
@@ -246,6 +265,7 @@ impl Agent {
             user_system: String::new(),
             system: String::new(),
             tools: Vec::new(),
+            thinking_for: None,
             sub_agent,
             no_tools: false,
         };
@@ -307,6 +327,48 @@ impl Agent {
 
     fn emit(&self, ev: AgentEvent) {
         (self.sink)(ev)
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            messages: self.messages.clone(),
+            turns: self.turns.clone(),
+            climbs: self.climbs.clone(),
+            last_prompt_tokens: self.last_prompt_tokens,
+            thinking_for: self.thinking_for,
+            read_files: self.ctx.read_files.lock().unwrap().clone(),
+            todos: self.ctx.todos.lock().unwrap().clone(),
+        }
+    }
+
+    /// Forget everything since `s`, except the tokens used.
+    pub fn restore(&mut self, s: Snapshot) {
+        self.messages = s.messages;
+        self.turns = s.turns;
+        self.climbs = s.climbs;
+        self.last_prompt_tokens = s.last_prompt_tokens;
+        self.thinking_for = s.thinking_for;
+        *self.ctx.read_files.lock().unwrap() = s.read_files;
+        *self.ctx.todos.lock().unwrap() = s.todos;
+    }
+
+    /// Claude refuses thinking from earlier replies when the instructions or tools
+    /// have changed since: another model, a new day, an edited memory file. The
+    /// replies make sense without it, so leave it out then.
+    fn drop_outdated_thinking(&mut self) {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        self.system.hash(&mut h);
+        for t in &self.tools {
+            (&t.name, &t.description, t.input_schema.to_string()).hash(&mut h);
+        }
+        let now = Some(h.finish());
+        if self.thinking_for != now {
+            for m in &mut self.messages {
+                m.content.retain(|b| !matches!(b, Block::Opaque { .. }));
+            }
+            self.thinking_for = now;
+        }
     }
 
     fn push_user(&mut self, blocks: Vec<Block>) {
@@ -389,6 +451,7 @@ impl Agent {
         self.last_prompt_tokens = 0;
         // The replies these belong to are gone from the history.
         self.turns.clear();
+        self.climbs.clear();
         self.turn_start = 0;
         Ok(())
     }
@@ -420,6 +483,7 @@ impl Agent {
     /// lose a Stop that arrives while the turn is being set up.
     pub async fn run_turn_with(&mut self, input: String, images: Vec<Block>) -> Result<String> {
         self.last_tps = None;
+        self.calls.clear();
         self.turn_start = self.messages.len();
         if !self.sub_agent {
             // MCP servers still starting (e.g. right after launch) get a moment.
@@ -429,6 +493,7 @@ impl Agent {
             }
             self.rebuild_prompt(); // picks up skills and memory files added since the last turn
         }
+        self.drop_outdated_thinking();
         // `/name args` runs a skill: its instructions travel with the user's text.
         let skill = match crate::skills::expand(&self.ctx.cwd, &input) {
             Some(r) => Some(r?),
@@ -534,6 +599,7 @@ impl Agent {
                 }
             };
             self.usage.add(&completion.usage);
+            self.calls.push(completion.usage);
             self.last_prompt_tokens = completion.usage.input_tokens + completion.usage.output_tokens;
             // Decode speed: output tokens over the time from the first streamed
             // token to the end of the call. When a server sends everything in
@@ -720,6 +786,28 @@ pub fn run_sub_agent(ctx: Arc<ToolCtx>, input: Value, parent: Sink) -> Pin<Box<d
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thinking_goes_when_the_instructions_change() {
+        let (ctx, dir) = tools::test_ctx("thinking");
+        let mut a = Agent::new(Arc::new(ctx), "x/one".into(), false, Arc::new(|_| {}));
+        a.drop_outdated_thinking();
+        let think = Block::Opaque { provider: "x".into(), value: serde_json::json!({"type": "thinking"}) };
+        a.messages = vec![Message::user_text("hi"), Message { role: Role::Assistant, content: vec![think, Block::Text { text: "ok".into() }] }];
+        let blocks = |a: &Agent| a.messages[1].content.len();
+        a.rebuild_prompt();
+        a.drop_outdated_thinking();
+        assert_eq!(blocks(&a), 2, "nothing changed");
+        let before = a.snapshot();
+        a.set_model("x/two".into());
+        a.drop_outdated_thinking();
+        assert_eq!(blocks(&a), 1);
+        a.restore(before);
+        a.set_model("x/one".into());
+        a.drop_outdated_thinking();
+        assert_eq!(blocks(&a), 2, "back to the model that thought it");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn long_results_are_cut_only_as_far_as_needed() {

@@ -3,6 +3,7 @@
 mod agent;
 mod backup;
 mod changes;
+mod climb;
 mod config;
 mod desktop;
 mod images;

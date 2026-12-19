@@ -62,6 +62,17 @@ const FIX = [['Read', { file_path: 'calc.mjs' }], ['Edit', { file_path: 'calc.mj
 const calcTest = (a, b, sum) => ['Write', { file_path: 'calc.test.mjs', content:
   `import test from 'node:test';\nimport assert from 'node:assert';\nimport { add } from './calc.mjs';\ntest('adds', () => {\n  assert.equal(add(${a}, ${b}), ${sum});\n});\n` }];
 const RUN = ['Bash', { command: 'node --test' }];
+/// The same folder with a test that fails, and the command that runs it.
+function climbProject(ws, name, test = 'node --test') {
+  const cwd = calcProject(ws, name);
+  fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ scripts: { test } }));
+  fs.writeFileSync(path.join(cwd, 'calc.test.mjs'), calcTest(2, 3, 5)[1].content);
+  return cwd;
+}
+const by = (m1, m2) => '#by ' + JSON.stringify({ m1, m2 });
+const BAD_FIX = [FIX[0], ['Edit', { file_path: 'calc.mjs', old_string: 'a - b', new_string: 'a * b' }]];
+const climbs = async (api, id) => (await api.call('/api/chats/' + id)).value.items.flatMap((i) => i.climb || []);
+const calc = (cwd) => fs.readFileSync(path.join(cwd, 'calc.mjs'), 'utf8');
 const proofs = async (api, id) => (await changes(api, id)).map((c) => c.proof);
 
 /// These run at the same time.
@@ -270,14 +281,15 @@ export const serverChecks = {
 
   async 'Messages added to a reply without steps are answered next, in order'({ api }) {
     const id = await api.chat({ mode: 'chat' });
-    const turn = api.turn(id, '#slow 12');
-    await sleep(400);
-    for (const text of ['second', 'third']) await api.call(`/api/chats/${id}/queue`, 'POST', { text });
+    let turn;
+    // Before the reply has begun, there is nothing to add to.
+    await new Promise((begun) => { turn = api.turn(id, '#slow 30', (e) => { if (e.type === 'user') begun(); }); });
+    for (const text of ['second', 'third']) equal((await api.call(`/api/chats/${id}/queue`, 'POST', { text })).status, 200);
     deepEqual((await api.call('/api/chats/' + id)).value.queue.map((m) => [m.text, m.held]), [['second', false], ['third', false]]);
     const events = await turn;
     equal(events.filter((e) => e.type === 'done').length, 3);
     const { items, queue, busy } = (await api.call('/api/chats/' + id)).value;
-    deepEqual(items.filter((i) => i.role === 'user').map((i) => i.text), ['#slow 12', 'second', 'third']);
+    deepEqual(items.filter((i) => i.role === 'user').map((i) => i.text), ['#slow 30', 'second', 'third']);
     deepEqual([queue, busy], [[], false]);
     equal((await api.call(`/api/chats/${id}/queue`, 'POST', { text: 'late' })).status, 409, 'nothing runs that could take it');
   },
@@ -351,6 +363,111 @@ export const serverChecks = {
       'no test was run in this reply', 'files were changed after the last test run', 'the last test run failed, and nothing was run after the next change', undefined]);
     equal(p[0].claims[0].said, said);
     deepEqual(p[3].warnings, ['1 existing assertion was changed or removed']);
+  },
+
+  async 'Climb: a failed attempt is undone and the next model fixes it'({ api, ws, mock }) {
+    const cwd = climbProject(ws, 'climb-up');
+    const id = await api.chat({ model: 'climb', cwd, permission_mode: 'bypass' });
+    const text = by(steps([...BAD_FIX, ['Write', { file_path: 'new/junk.mjs', content: '1' }]], 'Fixed. All tests pass.'), steps(FIX, 'Really fixed.'));
+    const events = await api.turn(id, text);
+    deepEqual(events.filter((e) => /^climb/.test(e.type)).map((e) => e.command || `${e.model} after ${e.attempts.length}`),
+      ['mock/m1 after 0', 'npm test', 'mock/m2 after 1', 'npm test']);
+    match(calc(cwd), /a \+ b/);
+    ok(!fs.existsSync(path.join(cwd, 'new')), 'the first attempt left a file');
+    match(mock.systems.get(text), /\(mock\/m1\) already worked on[\s\S]*`npm test` failed:[\s\S]*6 == 5/);
+
+    const { items, meta } = (await api.call('/api/chats/' + id)).value;
+    equal(meta.model, 'climb');
+    deepEqual(items.map((i) => i.role), ['user', 'assistant'], 'only the attempt that was kept');
+    const { attempts, saved } = items[1].climb;
+    deepEqual(attempts.map((a) => [a.model, a.ended, a.why]), [['mock/m1', 'failed', 'npm test'], ['mock/m2', 'passed', undefined]]);
+    deepEqual(attempts.map((a) => Math.round(a.cost * 1e6)), [80, 600]); // 4 calls and 3
+    equal(saved, undefined);
+    const [c] = items[1].changes;
+    deepEqual([c.files.map((f) => f.path), c.proof.status], [['calc.mjs'], 'passed']);
+    await api.call(`/api/chats/${id}/changes/${c.id}`, 'POST', { undo: false });
+    match(calc(cwd), /a - b/);
+
+    // The next message starts at the bottom again, without the note.
+    await api.turn(id, 'hello');
+    ok(!mock.systems.get('hello').includes('already worked on'));
+    deepEqual((await climbs(api, id)).at(-1).attempts.map((a) => [a.model, a.ended]), [['mock/m1', 'answered']]);
+  },
+
+  async 'Climb: good work stays with the cheap model'({ api, ws }) {
+    const cwd = climbProject(ws, 'climb-cheap');
+    const id = await api.chat({ model: 'climb', cwd, permission_mode: 'bypass' });
+    const events = await api.turn(id, by(steps([...FIX, RUN], 'Fixed.'), 'not me'));
+    ok(!events.some((e) => e.type === 'climb_check'), 'it had run the tests itself');
+    const [{ attempts, saved }] = await climbs(api, id);
+    deepEqual(attempts.map((a) => [a.model, a.ended]), [['mock/m1', 'passed']]);
+    deepEqual([attempts[0].cost, saved].map((n) => Math.round(n * 1e6)), [80, 720]);
+  },
+
+  async 'Climb: no model passes, an error, and a chat'({ api, ws }) {
+    const cwd = climbProject(ws, 'climb-none');
+    const id = await api.chat({ model: 'climb', cwd, permission_mode: 'bypass' });
+    await api.turn(id, by(steps(BAD_FIX, 'Fixed.'), steps(BAD_FIX, 'Fixed.')));
+    match(calc(cwd), /a \* b/, 'the last attempt stays');
+    equal((await proofs(api, id))[0].status, 'failed');
+    const events = await api.turn(id, by('#fail', '#md I can.'));
+    ok(!events.some((e) => e.type === 'error'));
+    const chat = await api.chat({ model: 'climb', mode: 'chat' });
+    ok((await api.turn(chat, by('#fail', '#fail'))).some((e) => e.type === 'error'));
+    deepEqual([...await climbs(api, id), ...await climbs(api, chat)].map((c) => c.attempts.map((a) => a.ended).join()),
+      ['failed,failed', 'error,answered', 'error,error']);
+  },
+
+  async 'Climb: messages that joined a failed attempt are kept'({ api, ws }) {
+    const wait = ['Bash', { command: 'node -e "setTimeout(() => {}, 1500)"' }];
+    const ask = async (name, second) => {
+      const cwd = climbProject(ws, name);
+      const id = await api.chat({ model: 'climb', cwd, permission_mode: 'bypass' });
+      await api.turn(id, by(steps([...BAD_FIX, wait], 'x'), second), async (e) => {
+        if (e.type === 'tool_call' && e.name === 'Bash') await api.call(`/api/chats/${id}/queue`, 'POST', { text: 'and this' });
+      });
+      const { items, queue } = (await api.call('/api/chats/' + id)).value;
+      deepEqual(queue, []);
+      return [items.slice(1).map((i) => (i.role === 'user' ? i.text : i.parts.at(-1).text ?? i.parts.at(-1).name)), calc(cwd)];
+    };
+    const [used, unused] = await Promise.all([ask('climb-queue', steps(FIX, 'x')), ask('climb-queue2', '#md No change.')]);
+    // The second model gets it after its first step.
+    deepEqual(used[0], ['Read', 'and this', 'echo: and this']);
+    match(used[1], /a - b/);
+    // The second model called no tools, so the message follows its answer.
+    deepEqual(unused[0], ['No change.', 'and this', 'echo: and this']);
+    match(unused[1], /a - b/);
+  },
+
+  async 'Climb: Stop, a refusal and missing tests do not move up'({ api, ws }) {
+    const text = by(steps(FIX, 'Fixed.'), 'not me');
+    const slow = climbProject(ws, 'climb-stop', 'node -e "setTimeout(() => {}, 60000)"');
+    const a = await api.chat({ model: 'climb', cwd: slow, permission_mode: 'bypass' });
+    await api.turn(a, text, async (e) => {
+      if (e.type === 'climb_check') { await sleep(500); await api.call(`/api/chats/${a}/stop`, 'POST'); }
+    });
+    match(calc(slow), /a \+ b/);
+
+    const asks = climbProject(ws, 'climb-ask');
+    const b = await api.chat({ model: 'climb', cwd: asks, permission_mode: 'accept-edits' });
+    const events = await api.turn(b, text, { answer: 'n' });
+    equal(events.filter((e) => e.type === 'permission').length, 1, 'running the tests needs permission');
+
+    const c = await api.chat({ model: 'climb', cwd: calcProject(ws, 'climb-untested'), permission_mode: 'bypass' });
+    await api.turn(c, text);
+    const d = await api.chat({ model: 'climb', cwd: climbProject(ws, 'climb-broken', 'no-such-program'), permission_mode: 'bypass' });
+    await api.turn(d, text);
+    const seen = [];
+    for (const id of [a, b, c, d]) seen.push(...(await climbs(api, id)).map((x) => x.attempts.map((y) => `${y.ended} ${y.why || ''}`.trim()).join(' + ')));
+    deepEqual(seen, ['stopped', 'unchecked `npm test` gave no result', 'unchecked no test command was found in this folder', 'unchecked `npm test` could not start']);
+  },
+
+  async 'Climb: its settings are checked'({ api }) {
+    const put = async (body) => (await api.call('/api/settings', 'PUT', body)).status;
+    deepEqual([await put({ climb: ['mock/m1', 'mock/m1'] }), await put({ climb: ['climb'] }), await put({ climb: ['nope/x'] }), await put({ prices: { 'mock/m1': { input: -1, output: 1 } } })], [400, 400, 400, 400]);
+    const { climb } = (await api.call('/api/settings')).value;
+    deepEqual(climb.map((m) => [m.model, m.usable, m.price.input, m.known.input]), [['mock/m1', true, 1, 0], ['mock/m2', true, 10, 0]]);
+    deepEqual((await api.call('/api/models')).value[0], { id: 'climb', kind: 'climb', label: 'mock/m1 → mock/m2', provider: 'Lumen' });
   },
 
   async 'Proof: Stop ends the comparison, and prose needs none'({ api, ws }) {
@@ -455,7 +572,9 @@ export const serverChecks = {
     const prompt = '#slow 50 gateway ' + Date.now();
     const abort = new AbortController();
     const r = await fetch(base + '/v1/chat/completions', { method: 'POST', signal: abort.signal, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'mock/m1', stream: true, messages: [{ role: 'user', content: prompt }] }) });
-    await r.body.getReader().read();
+    // The first chunk comes before the provider is asked: wait for its first word.
+    const reader = r.body.getReader();
+    for (let got = ''; !got.includes('w0');) got += new TextDecoder().decode((await reader.read()).value);
     abort.abort();
     for (let i = 0; i < 30 && !mock.cancelled.has(prompt); i++) await sleep(100);
     ok(mock.cancelled.has(prompt), 'the provider is still generating');

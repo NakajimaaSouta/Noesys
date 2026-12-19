@@ -412,6 +412,51 @@ export const pageChecks = {
     ok(!/The reply says/.test(r.after), 'the words are true by now');
   },
 
+  async 'Climb from the page'({ page, ws }) {
+    const cwd = path.join(ws, 'climb-page');
+    fs.mkdirSync(cwd);
+    fs.writeFileSync(path.join(cwd, 'calc.mjs'), 'export const add = (a, b) => a - b;\n');
+    fs.writeFileSync(path.join(cwd, 'package.json'), '{"scripts":{"test":"node --test"}}');
+    fs.writeFileSync(path.join(cwd, 'calc.test.mjs'), "import test from 'node:test';\nimport assert from 'node:assert';\nimport { add } from './calc.mjs';\ntest('adds', () => {\n  assert.equal(add(2, 3), 5);\n});\n");
+    const fix = (to) => `#steps ${JSON.stringify([['Read', { file_path: 'calc.mjs' }], ['Edit', { file_path: 'calc.mjs', old_string: 'a - b', new_string: to }]])} #then ${to}`;
+    const r = await page.run(async (cwd, prompt) => {
+      const settings = (climb) => api('/api/settings', { method: 'PUT', body: { climb } });
+      // Set it up.
+      await settings([]);
+      await T.until(() => S.models.length > 1, 'the model list');
+      S.models = S.models.filter((m) => m.kind !== 'climb');
+      modelPicker($('#model-btn'));
+      await T.until(() => $('.model-menu'), 'the model menu');
+      [...document.querySelectorAll('.model-menu .mi')].find((b) => /Set up Climb/.test(b.innerText)).click();
+      await T.until(() => $('.climb-add input'), 'the settings');
+      for (const m of ['mock/m2', 'mock/m1']) {
+        const n = document.querySelectorAll('.climb-row').length;
+        $('.climb-add input').value = m;
+        T.button('.climb-add', 'Add').click();
+        await T.until(() => document.querySelectorAll('.climb-row').length === n + 1, m);
+      }
+      document.querySelectorAll('.climb-row')[1].querySelector('[title="Move up"]').click();
+      await T.until(() => /m1/.test($('.climb-row').innerText), 'm1 to move up');
+      const rows = [...document.querySelectorAll('.climb-row')].map((x) => x.innerText.replace(/\s+/g, ' ').trim());
+      await T.until(() => S.models.some((m) => m.kind === 'climb'), 'Climb in the model list');
+      $('.modal .close, .modal [title="Close"], .modal [aria-label="Close"]').click();
+
+      Object.assign(S.draft, { model: 'climb', cwd, permission_mode: 'bypass', mode: 'agent' });
+      const turn = send(prompt);
+      await T.until(() => $('.climb') && /Checking the work of m1/.test($('.climb').innerText), 'the check');
+      await T.until(() => $('.climb') && /Moved up to m2[\s\S]*m1: npm test failed/.test($('.climb').innerText), 'the move');
+      const live = T.thread();
+      await turn;
+      return { rows, live, cards: document.querySelectorAll('.climb').length, card: $('.climb').innerText, thread: T.thread(), label: $('#model-label').textContent };
+    }, cwd, '#by ' + JSON.stringify({ m1: fix('a * b'), m2: fix('a + b') }));
+    deepEqual(r.rows.map((x) => x.slice(0, 9)), ['1 mock/m1', '2 mock/m2']);
+    equal(r.cards, 1);
+    match(r.card, /^Moved up to m2, tests pass\s+\$0\.00066\s+m1: npm test failed, so its changes were undone$/);
+    match(r.thread, /Tests pass/);
+    equal(r.label, 'Climb');
+    match(r.thread, /^[\s\S]*mock\/m2/);
+  },
+
   async 'A reply that changes no files offers no Revert'({ page }) {
     const r = await page.run(async () => {
       S.draft.permission_mode = 'bypass';
