@@ -35,6 +35,44 @@ pub fn read(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
     let path = ctx.resolve(str_arg(input, "file_path")?);
     let text = read_text(&path)?;
     ctx.mark_read(&path);
+    numbered(&path, &text, input)
+}
+
+/// The text of a PDF or Word file. It doesn't count as read: Edit and Write
+/// would replace the document with plain text.
+pub async fn read_document(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
+    let path = ctx.resolve(str_arg(input, "file_path")?);
+    if std::fs::metadata(&path)?.len() > crate::documents::MAX_BYTES as u64 {
+        bail!("{}: {}", path.display(), crate::documents::too_large());
+    }
+    let doc = crate::documents::extract(std::fs::read(&path)?).await.map_err(|e| anyhow!("{}: {e}", path.display()))?;
+    // A paragraph is one line here, and long lines would be cut.
+    let text: Vec<String> = doc.text.lines().flat_map(wrap).collect();
+    let mut out = numbered(&path, &text.join("\n"), input)?;
+    out.content.push_str(&format!("(This is the text of the document{}. Edit and Write can't change it.)\n", doc.note.map(|n| format!("; {n}")).unwrap_or_default()));
+    Ok(out)
+}
+
+/// Split a line into pieces of at most MAX_LINE characters, between words.
+fn wrap(line: &str) -> Vec<String> {
+    let mut pieces = vec![String::new()];
+    let mut chars = 0;
+    for word in line.split_inclusive(' ') {
+        // A "word" can be longer than a line.
+        for part in word.chars().collect::<Vec<_>>().chunks(MAX_LINE) {
+            if chars + part.len() > MAX_LINE {
+                pieces.push(String::new());
+                chars = 0;
+            }
+            chars += part.len();
+            pieces.last_mut().unwrap().extend(part);
+        }
+    }
+    pieces
+}
+
+/// The part of `text` that offset and limit ask for, with line numbers.
+fn numbered(path: &Path, text: &str, input: &Value) -> Result<ToolOutput> {
     let offset = input["offset"].as_u64().unwrap_or(1).max(1) as usize;
     let limit = input["limit"].as_u64().map(|l| l.max(1) as usize).unwrap_or(DEFAULT_LIMIT);
     let total = text.lines().count();
@@ -330,6 +368,31 @@ mod tests {
         std::fs::write(&f, latin).unwrap();
         assert!(edit(&ctx, &json!({"file_path": "a.txt", "old_string": "one", "new_string": "1"})).is_err());
         assert_eq!(std::fs::read(&f).unwrap(), latin);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn documents_are_read_but_not_edited() {
+        let (ctx, dir) = test_ctx("documents");
+        let long = "word ".repeat(1000);
+        std::fs::write(dir.join("a.docx"), crate::documents::tests::docx(&format!("<w:p><w:r><w:t>First</w:t></w:r></w:p><w:p><w:r><w:t>{long}</w:t></w:r></w:p>"), &[])).unwrap();
+        std::fs::write(dir.join("notes.doc"), "plain text").unwrap();
+        let ctx = std::sync::Arc::new(ctx);
+        let sink: crate::agent::Sink = std::sync::Arc::new(|_| {});
+        let run = |name: &'static str, input: Value| {
+            let (ctx, sink) = (ctx.clone(), sink.clone());
+            async move { crate::tools::execute(&ctx, name, &input, &sink).await }
+        };
+        let all = run("Read", json!({"file_path": "a.docx"})).await;
+        assert!(all.content.starts_with("     1\tFirst\n") && all.content.contains("can't change it"), "{}", all.content);
+        assert_eq!((all.content.matches("word").count(), all.content.contains("truncated")), (1000, false));
+        let part = run("Read", json!({"file_path": "a.docx", "offset": 3, "limit": 1})).await;
+        assert!(!part.content.contains("First") && part.content.contains("use offset=4"), "{}", part.content);
+        assert!(run("Write", json!({"file_path": "a.docx", "content": "x"})).await.is_error);
+        assert!(run("Read", json!({"file_path": "notes.doc"})).await.content.contains("plain text"));
+        std::fs::write(dir.join("bad.pdf"), "%PDF-1.4 nothing").unwrap();
+        let bad = run("Read", json!({"file_path": "bad.pdf"})).await;
+        assert!(bad.is_error && bad.content.contains("damaged"), "{}", bad.content);
         let _ = std::fs::remove_dir_all(dir);
     }
 

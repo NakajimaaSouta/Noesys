@@ -132,7 +132,7 @@ pub fn shell_name() -> &'static str {
 pub fn specs(sub_agent: bool) -> Vec<ToolSpec> {
     let mut v = vec![
         spec("Read",
-            "Read a text file. Returns lines prefixed with line numbers (cat -n style). Use offset/limit for large files. You must Read a file before you Edit or overwrite it.",
+            "Read a text file, or the text of a PDF or Word (.docx) file. Returns lines prefixed with line numbers (cat -n style). Use offset/limit for large files. You must Read a file before you Edit or overwrite it.",
             json!({"type":"object","properties":{
                 "file_path":{"type":"string","description":"Absolute or cwd-relative path"},
                 "offset":{"type":"integer","description":"1-based line to start from"},
@@ -306,6 +306,7 @@ pub async fn execute(ctx: &Arc<ToolCtx>, name: &str, input: &Value, sink: &Sink)
         return ToolOutput::err(reason);
     }
     let result = match name {
+        "Read" if path.as_deref().is_some_and(crate::documents::is_document) => fs::read_document(ctx, input).await,
         "Read" => fs::read(ctx, input),
         "Write" => fs::write(ctx, input),
         "Edit" => fs::edit(ctx, input),
