@@ -7,6 +7,17 @@ use serde_json::Value;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+/// The characters behind HTML's most common codes.
+pub fn unescape(s: &str) -> String {
+    s.replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&amp;", "&")
+}
+
 fn html_to_text(html: &str) -> String {
     static RES: OnceLock<[Regex; 5]> = OnceLock::new();
     let [drop, br, tag, blank, spaces] = RES.get_or_init(|| {
@@ -22,13 +33,7 @@ fn html_to_text(html: &str) -> String {
     let s = drop.replace_all(html, "");
     let s = br.replace_all(&s, "\n");
     let s = tag.replace_all(&s, "");
-    let s = s
-        .replace("&nbsp;", " ")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&amp;", "&");
+    let s = unescape(&s);
     let s = spaces.replace_all(&s, " ");
     blank.replace_all(&s, "\n\n").trim().to_string()
 }

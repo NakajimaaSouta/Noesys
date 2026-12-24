@@ -3,6 +3,8 @@
 // #tool Name {json}, with #thenhang to hang once the tool has run, or
 // #steps [["Name", {json}], …] #then text, which ends with that text.
 // #by {"m1": "…", "m2": "…"} gives each model words of its own.
+// It is also a web search service, of each kind Lumen knows: the query #searchhang
+// gets no answer, #searchlimit is too many, and the key "bad" is refused.
 import http from 'node:http';
 
 const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
@@ -10,13 +12,14 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /// Start it on a free port. `cancelled` holds the prompts whose client left early,
 /// `systems` the system prompt that came with each prompt, `limits` its max_tokens,
-/// `anthropic` every request made to it as an Anthropic server.
+/// `anthropic` every request made to it as an Anthropic server, `searches` every search.
 export async function startMock() {
   const attempts = new Map();
   const cancelled = new Set();
   const systems = new Map();
   const limits = new Map();
   const anthropic = [];
+  const searches = [];
 
   const server = http.createServer(async (req, res) => {
     let raw = '';
@@ -50,6 +53,20 @@ export async function startMock() {
         { type: 'message_stop' },
       ]) res.write(`event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`);
       return res.end();
+    }
+    const { pathname, searchParams } = new URL(req.url, 'http://mock');
+    if (pathname.endsWith('/search')) {
+      const brave = pathname.endsWith('/res/v1/web/search'), tavily = !brave && req.method === 'POST';
+      const query = tavily ? JSON.parse(raw).query : searchParams.get('q');
+      const key = brave ? req.headers['x-subscription-token'] : tavily ? req.headers.authorization?.replace('Bearer ', '') : null;
+      const search = { service: brave ? 'brave' : tavily ? 'tavily' : 'searxng', query, key, left: false };
+      searches.push(search);
+      res.on('close', () => { search.left = !res.writableEnded; });
+      if (query.includes('#searchhang')) return;
+      if (key === 'bad') return json(401, { detail: { error: 'Unauthorized: invalid API key.' } });
+      if (query.includes('#searchlimit')) return json(429, { detail: { error: 'Too fast.' } });
+      const results = ['One', 'Two', 'Three'].map((n) => ({ title: `${n} by ${search.service}`, url: 'https://example.test/' + n, content: 'About ' + query, description: 'About ' + query }));
+      return json(200, brave ? { type: 'search', web: { results } } : { query, results });
     }
     if (!req.url.endsWith('/chat/completions')) return json(404, {});
 
@@ -127,6 +144,7 @@ export async function startMock() {
     systems,
     limits,
     anthropic,
+    searches,
     close() { server.closeAllConnections(); server.close(); },
   };
 }

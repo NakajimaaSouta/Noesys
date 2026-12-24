@@ -1,6 +1,6 @@
 // Checks of the API behind the page: approvals, Stop, retries, damaged files.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -48,6 +48,13 @@ const result = (events) => String(events.find((e) => e.type === 'tool_result')?.
 
 /// The file changes listed in a chat, oldest first.
 const changes = async (api, id) => (await api.call('/api/chats/' + id)).value.items.flatMap((i) => i.changes || []);
+
+/// Everything in a backup .zip, as one piece.
+function unzipped(root, name, bytes) {
+  const zip = path.join(root, name);
+  fs.writeFileSync(zip, Buffer.from(bytes));
+  return execFileSync(path.join(process.env.SystemRoot, 'System32', 'tar.exe'), ['-xOf', zip], { maxBuffer: 1e9 });
+}
 
 const steps = (list, text) => `#steps ${JSON.stringify(list)} #then ${text}`;
 
@@ -674,6 +681,95 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     equal((await api.call('/api/instructions?path=' + encodeURIComponent(path.join(cwd, 'nowhere')))).status, 400);
   },
 
+  // One check, because they all change the same settings.
+  async 'Web search: settings, approval, sub-agents, errors, Stop, backup'({ api, base, home, root, mock }) {
+    const put = (body) => api.call('/api/web-search', 'PUT', body);
+    const id = await api.chat();
+    const find = (query, answer = { answer: 'y' }) => api.turn(id, tool('WebSearch', { query }), answer);
+    const last = () => mock.searches.at(-1);
+    match(result(await find('too early')), /not available/);
+
+    // Nothing is turned on without a key; wrong values are refused.
+    const refused = await put({ provider: 'brave', enabled: true });
+    deepEqual([refused.status, /needs an API key.*BRAVE_API_KEY/.test(refused.value.error.message)], [400, true]);
+    equal((await put({ provider: 'brave', results: 0 })).status, 400);
+    equal((await put({ provider: 'brave', api_key_env: 'BSA-key' })).status, 400);
+    equal((await put({ provider: 'searxng', base_url: 'example.com' })).status, 400);
+
+    equal((await put({ provider: 'brave', enabled: true, results: 2, api_key: ' brave-SECRET ', base_url: mock.url })).status, 200);
+    const shown = await api.call('/api/web-search');
+    deepEqual([shown.value.enabled, shown.value.missing, shown.value.services.brave.key_saved, JSON.stringify(shown.value).includes('SECRET')], [true, null, true, false]);
+
+    // It asks, and shows the whole query.
+    const denied = await find('secret plan', { answer: 'n' });
+    const request = denied.find((e) => e.type === 'permission');
+    deepEqual([request.summary, request.detail, mock.searches.some((s) => s.query === 'secret plan')], ['WebSearch(secret plan)', 'secret plan', false]);
+    const found = result(await find('first query'));
+    match(found, /1\. One by brave\nhttps:\/\/example\.test\/One\nAbout first query/);
+    ok(found.includes('2. Two') && !found.includes('Three'), found);
+    deepEqual([last().service, last().key], ['brave', 'brave-SECRET']);
+
+    const sub = await api.turn(id, tool('Agent', { description: 'look', prompt: tool('WebSearch', { query: 'from below' }) }), { answer: 'y' });
+    ok(asked(sub));
+    match(result(sub), /One by brave/);
+
+    // Another service never gets the first one's key.
+    const test = async (body) => (await api.call('/api/web-search/test', 'POST', body)).value;
+    const before = mock.searches.length;
+    match((await test({ provider: 'tavily', base_url: mock.url })).error, /Tavily needs an API key/);
+    equal(mock.searches.length, before);
+    match((await test({ provider: 'tavily', base_url: mock.url, api_key: 'bad' })).error, /refused the key \(HTTP 401\)/);
+    match((await test({ provider: 'searxng', base_url: 'http://127.0.0.1:1' })).error, /can't be reached/);
+    const works = await test({ provider: 'tavily', base_url: mock.url, api_key: 'good' });
+    deepEqual([works.ok, works.results, last().key], [true, ['One by tavily', 'Two by tavily'], 'good']);
+    equal((await api.call('/api/web-search')).value.provider, 'brave', 'a test saves nothing');
+
+    match(result(await find('#searchlimit')), /too many searches/);
+    // Stop ends the search itself too.
+    const turn = find('#searchhang').then(() => true);
+    for (let i = 0; i < 50 && last().query !== '#searchhang'; i++) await sleep(100);
+    await api.call(`/api/chats/${id}/stop`, 'POST');
+    ok(await Promise.race([turn, sleep(5000)]), 'still running 5 s after Stop');
+    for (let i = 0; i < 30 && !last().left; i++) await sleep(100);
+    ok(last().left, 'the search goes on');
+
+    const backup = async (query) => unzipped(root, 'search.zip', await (await fetch(base + '/api/backup' + query)).arrayBuffer());
+    deepEqual([(await backup('')).includes('brave-SECRET'), (await backup('?secrets=1')).includes('brave-SECRET')], [false, true]);
+
+    equal((await put({ provider: 'searxng', enabled: true, base_url: mock.url + '/search' })).status, 200);
+    match(result(await find('own server')), /One by searxng/);
+    // Removing a key leaves the chosen service alone.
+    const removed = (await put({ provider: 'brave', remove_key: true })).value;
+    deepEqual([removed.provider, removed.services.brave.key_set, fs.readFileSync(path.join(home, 'webui.toml'), 'utf8').includes('SECRET')], ['searxng', false, false]);
+    await put({ provider: 'searxng', enabled: false });
+    match(result(await find('too late')), /not available/);
+  },
+
+  async 'Web search works in the terminal'({ exe, env, root, mock }) {
+    const home = path.join(root, 'terminal'), ws = path.join(root, 'terminal-ws');
+    for (const d of [home, ws]) fs.mkdirSync(d);
+    fs.writeFileSync(path.join(home, 'config.toml'), `model = "mock/m1"\n[providers.mock]\nkind = "openai"\nbase_url = "${mock.url}"\n[search]\nenabled = true\nprovider = "tavily"\n[search.tavily]\napi_key_env = "TERMINAL_SEARCH"\nbase_url = "${mock.url}"\n`);
+    const proc = spawn(exe, [], { cwd: ws, env: { ...env, LUMEN_HOME: home, TERMINAL_SEARCH: 'from-env' }, windowsHide: true });
+    let out = '';
+    for (const s of [proc.stdout, proc.stderr]) s.on('data', (d) => { out += d; });
+    const gone = new Promise((r) => proc.once('exit', r));
+    try {
+      const see = async (text) => { for (let i = 0; i < 100 && !out.includes(text); i++) await sleep(100); ok(out.includes(text), out); };
+      proc.stdin.write(tool('WebSearch', { query: 'typed query' }) + '\n');
+      await see('[y]es');
+      match(out, /Permission needed.*WebSearch\(typed query\)/);
+      ok(!mock.searches.some((s) => s.query === 'typed query'), 'it searched before the answer');
+      proc.stdin.write('y\n');
+      await see('TOOLSAID');
+      match(out, /One by tavily/);
+      equal(mock.searches.find((s) => s.query === 'typed query').key, 'from-env');
+      proc.stdin.write('/exit\n');
+      ok(await Promise.race([gone.then(() => true), sleep(5000)]), 'it did not exit');
+    } finally {
+      proc.kill();
+    }
+  },
+
   async 'The gateway stops the provider when its client leaves'({ base, mock }) {
     const prompt = '#slow 50 gateway ' + Date.now();
     const abort = new AbortController();
@@ -725,9 +821,7 @@ export const damageChecks = {
       match(read(), /SECRET123/);
       const backup = await fetch(base + '/api/backup');
       if (!backup.ok) return; // refusing is fine too
-      const zip = path.join(root, 'backup.zip');
-      fs.writeFileSync(zip, Buffer.from(await backup.arrayBuffer()));
-      const files = execFileSync(path.join(process.env.SystemRoot, 'System32', 'tar.exe'), ['-xOf', zip], { maxBuffer: 1e9 });
+      const files = unzipped(root, 'backup.zip', await backup.arrayBuffer());
       ok(!files.includes('SECRET123'), 'the backup holds the key');
     });
   },

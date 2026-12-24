@@ -53,6 +53,7 @@ mod skills;
 mod memory;
 mod mcp;
 mod backup;
+mod search;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ChatMeta {
@@ -340,6 +341,7 @@ pub fn routes() -> axum::Router<Shared> {
         .merge(skills::routes())
         .merge(memory::routes())
         .merge(mcp::routes())
+        .merge(search::routes())
         .merge(backup::routes())
 }
 

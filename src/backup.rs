@@ -269,7 +269,9 @@ mod tests {
     fn redact_and_restore_keys() {
         let mut v = json!({"providers": {"openai": {"base_url": "https://x", "api_key": "sk-1", "max_tokens": 5}},
                            "mcpServers": {"gh": {"command": "npx", "env": {"GITHUB_TOKEN": "t", "DEBUG": "1"}}}});
+        v["search"] = json!({"provider": "brave", "brave": {"api_key": "BSA-1"}});
         redact(&mut v, false);
+        assert_eq!(v["search"], json!({"provider": "brave", "brave": {"api_key": REDACTED}}));
         assert_eq!(v["providers"]["openai"]["api_key"], REDACTED);
         assert_eq!(v["providers"]["openai"]["base_url"], "https://x");
         assert_eq!(v["providers"]["openai"]["max_tokens"], 5);

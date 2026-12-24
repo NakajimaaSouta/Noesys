@@ -1,6 +1,7 @@
 //! Built-in tools the model can call.
 
 mod fs;
+pub mod search;
 mod shell;
 mod web;
 
@@ -129,7 +130,7 @@ pub fn shell_name() -> &'static str {
 }
 
 /// Tool specs. `sub_agent` excludes Agent and TodoWrite (no nesting).
-pub fn specs(sub_agent: bool) -> Vec<ToolSpec> {
+pub fn specs(sub_agent: bool, search: &search::SearchConfig) -> Vec<ToolSpec> {
     let mut v = vec![
         spec("Read",
             "Read a text file. Returns lines prefixed with line numbers (cat -n style). Use offset/limit for large files. You must Read a file before you Edit or overwrite it.",
@@ -179,6 +180,12 @@ pub fn specs(sub_agent: bool) -> Vec<ToolSpec> {
             "Fetch a URL over HTTP(S) and return its text content (HTML is converted to plain text, truncated to ~50k characters).",
             json!({"type":"object","properties":{"url":{"type":"string"}},"required":["url"],"additionalProperties":false})),
     ];
+    // Only offered when web search is set up.
+    if search.ready() {
+        v.push(spec("WebSearch",
+            "Search the web. Returns the title, URL and a short snippet of the best results. Use it for current information, documentation, error messages, or anything you are unsure about; read a promising page with WebFetch. The query goes to an outside service: leave out secrets and private data.",
+            json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false})));
+    }
     if !sub_agent {
         v.push(spec("TodoWrite",
             "Maintain a task list for multi-step work. Send the whole list each time; exactly one item should be in_progress while you work.",
@@ -239,6 +246,7 @@ pub fn summarize(name: &str, input: &Value) -> String {
         "LS" => s("path"),
         "Bash" => s("command"),
         "WebFetch" => s("url"),
+        "WebSearch" => s("query"),
         "Agent" => s("description"),
         "Skill" => s("skill"),
         "Memory" => format!("{}: {}", s("action"), if input["text"].is_string() { s("text") } else { s("id") }),
@@ -250,11 +258,12 @@ pub fn summarize(name: &str, input: &Value) -> String {
     format!("{name}({arg})")
 }
 
-/// What permission rules match: the command, URL, file or folder.
+/// What permission rules match: the command, URL, query, file or folder.
 fn subject<'a>(name: &str, input: &'a Value) -> &'a str {
     let key = match name {
         "Bash" => "command",
         "WebFetch" => "url",
+        "WebSearch" => "query",
         "Glob" | "Grep" | "LS" => "path",
         _ => "file_path",
     };
@@ -268,7 +277,7 @@ fn approval_detail(name: &str, input: &Value) -> String {
     let prefixed = |text: &str, p: &str| text.lines().map(|l| format!("{p}{l}")).collect::<Vec<_>>().join("\n");
     match name {
         // Never shortened: what is cut off could be the part that matters.
-        "Bash" | "WebFetch" => subject(name, input).to_string(),
+        "Bash" | "WebFetch" | "WebSearch" => subject(name, input).to_string(),
         "Write" => format!("{}\n\n{}", s("file_path"), clip(s("content"), 6_000)),
         "Edit" => format!(
             "{}{}\n\n{}\n{}",
@@ -314,6 +323,7 @@ pub async fn execute(ctx: &Arc<ToolCtx>, name: &str, input: &Value, sink: &Sink)
         "LS" => fs::ls(ctx, input),
         "Bash" => shell::bash(ctx, input).await,
         "WebFetch" => web::fetch(ctx, input).await,
+        "WebSearch" => search::run(ctx, input).await,
         "TodoWrite" => todo_write(ctx, input),
         "GenerateImage" => generate_image(ctx, input).await,
         "Skill" => crate::skills::run_tool(ctx, input),
