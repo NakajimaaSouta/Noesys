@@ -72,6 +72,19 @@ pub struct ChatMeta {
     /// The project the chat belongs to, if any (see projects.rs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// Set when the chat was copied from another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branched: Option<Branched>,
+}
+
+/// The records of file changes stay with the chat that made them: two chats that
+/// revert the same changes would get in each other's way. The model only learns
+/// what the copied messages can't tell it (see `changes::branch_note`).
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Branched {
+    /// Files whose changes were reverted when the copy was made.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reverted: Vec<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -317,6 +330,7 @@ pub fn routes() -> axum::Router<Shared> {
         .route("/api/chats/:id/queue", post(add_queued).layer(axum::extract::DefaultBodyLimit::max(80 * 1024 * 1024)))
         .route("/api/chats/:id/queue/:qid", axum::routing::delete(remove_queued))
         .route("/api/chats/:id/compact", post(compact))
+        .route("/api/chats/:id/branch", post(branch))
         .route("/api/chats/:id/image", post(generate_image))
         .route("/api/images/:file", get(get_image))
         .route("/api/chats/:id/stop", post(stop))
@@ -540,6 +554,9 @@ enum Item {
     },
     Assistant {
         parts: Vec<Part>,
+        /// The message index of the reply's last step, used to branch from here.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        index: Option<usize>,
         /// The files the reply changed. A list: a message whose first reply
         /// failed can have two.
         #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -566,14 +583,14 @@ fn transcript(messages: &[Message], mut turns: Vec<(TurnMark, changes::View)>, c
             let view = turns.remove(k).1;
             match items.last_mut() {
                 Some(Item::Assistant { changes, .. }) => changes.push(view),
-                _ => items.push(Item::Assistant { parts: Vec::new(), changes: vec![view], climb: None }),
+                _ => items.push(Item::Assistant { parts: Vec::new(), index: None, changes: vec![view], climb: None }),
             }
         }
         while let Some(k) = climbs.iter().position(|c| c.end == i && (!earlier_only || c.start < i)) {
             let c = climbs.remove(k);
             match items.last_mut() {
                 Some(Item::Assistant { climb, .. }) => *climb = Some(c),
-                _ => items.push(Item::Assistant { parts: Vec::new(), changes: Vec::new(), climb: Some(c) }),
+                _ => items.push(Item::Assistant { parts: Vec::new(), index: None, changes: Vec::new(), climb: Some(c) }),
             }
         }
     };
@@ -654,8 +671,11 @@ fn add_message(items: &mut Vec<Item>, i: usize, m: &Message) {
                 })
                 .collect();
             match items.last_mut() {
-                Some(Item::Assistant { parts: p, .. }) => p.extend(parts),
-                _ => items.push(Item::Assistant { parts, changes: Vec::new(), climb: None }),
+                Some(Item::Assistant { parts: p, index, .. }) => {
+                    p.extend(parts);
+                    *index = Some(i);
+                }
+                _ => items.push(Item::Assistant { parts, index: Some(i), changes: Vec::new(), climb: None }),
             }
         }
     }
@@ -991,6 +1011,7 @@ async fn create_chat(State(st): State<Shared>, Json(b): Json<CreateBody>) -> Res
         pinned: false,
         archived: false,
         project: project.map(|p| p.id),
+        branched: None,
     };
     let cancel = Arc::new(AtomicBool::new(false));
     let agent = build_agent(&st, &meta, cancel.clone(), Vec::new(), Usage::default());
@@ -1000,6 +1021,102 @@ async fn create_chat(State(st): State<Shared>, Json(b): Json<CreateBody>) -> Res
     let h = ChatHandle::new(agent, meta.clone(), cancel);
     st.chats.lock().await.insert(meta.id.clone(), h);
     Json(meta).into_response()
+}
+
+#[derive(Deserialize)]
+struct BranchBody {
+    /// The last message to copy: the `index` of a message or reply on the page.
+    /// Without it the whole chat is copied.
+    #[serde(default)]
+    index: Option<usize>,
+}
+
+/// Copy a chat, or its beginning, into a new chat. The original stays as it is.
+async fn branch(State(st): State<Shared>, UrlPath(id): UrlPath<String>, Json(b): Json<BranchBody>) -> Response {
+    let h = tri!(get_chat(&st, &id).await);
+    let source = match h.agent.try_lock() {
+        Ok(a) if !h.busy.load(Ordering::SeqCst) => a,
+        _ => return err(StatusCode::CONFLICT, "wait for the current reply to finish"),
+    };
+    let Some(messages) = branch_messages(&source.messages, b.index) else {
+        return err(StatusCode::CONFLICT, "the chat has changed since; reload it and try again");
+    };
+    let mut meta = h.meta.lock().unwrap().clone();
+    let kept: Vec<TurnMark> = source.turns.iter().filter(|t| t.start < messages.len()).cloned().collect();
+    // A copy of a copy: what the first one knew still holds.
+    let mut branched = meta.branched.take().unwrap_or_default();
+    for f in changes::reverted(&changes::chat_dir(&id), &kept) {
+        if !branched.reverted.contains(&f) {
+            branched.reverted.push(f);
+        }
+    }
+    meta.branched = Some(branched);
+    meta.id = crate::providers::new_id("c");
+    meta.title = branch_title(&meta.title, b.index.is_some());
+    meta.permission_mode = without_bypass(&meta.permission_mode, &st.config());
+    meta.created = now_ms();
+    meta.updated = meta.created;
+    meta.pinned = false;
+    meta.archived = false;
+    // A new agent: "always" grants, files read and tokens used belong to the original.
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut agent = build_agent(&st, &meta, cancel.clone(), messages, Usage::default());
+    agent.repair_after_interrupt();
+    // How a reply came about is still true, unless the copy ends in the middle of it.
+    agent.climbs = source.climbs.iter().filter(|c| c.end < agent.messages.len()).cloned().collect();
+    // Held while saving: deleting the original must see that its pictures are still in use.
+    let mut chats = st.chats.lock().await;
+    if h.is_deleted() {
+        return err(StatusCode::NOT_FOUND, "chat not found");
+    }
+    if let Err(e) = save_chat(&meta, &agent) {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    chats.insert(meta.id.clone(), ChatHandle::new(agent, meta.clone(), cancel));
+    Json(meta).into_response()
+}
+
+/// The messages up to and including `index`, or all of them. None when `index` is not
+/// a message or a whole reply that the page shows.
+fn branch_messages(messages: &[Message], index: Option<usize>) -> Option<Vec<Message>> {
+    let Some(at) = index else { return Some(messages.to_vec()) };
+    let ends_here = |item: &Item| match item {
+        Item::User { index, .. } => *index == at,
+        Item::Assistant { index, .. } => *index == Some(at),
+        Item::Notice { .. } => false,
+    };
+    if !transcript(messages, Vec::new(), &[]).iter().any(ends_here) {
+        return None;
+    }
+    let mut out = messages[..=at].to_vec();
+    // A reply that was stopped, or given another message, ends with tool calls. Their
+    // results are in the next message, which may hold the next question too.
+    if !out[at].tool_uses().is_empty() {
+        let results: Vec<Block> =
+            messages.get(at + 1).map(|m| m.content.iter().filter(|b| matches!(b, Block::ToolResult { .. })).cloned().collect()).unwrap_or_default();
+        if !results.is_empty() {
+            out.push(Message { role: Role::User, content: results });
+        }
+    }
+    Some(out)
+}
+
+/// "Fix the bug" -> "Fix the bug (branch)". A copy of a copy doesn't get longer, and
+/// a chat without a title yet still gets one from its first message.
+fn branch_title(title: &str, part: bool) -> String {
+    if title == NEW_TITLE {
+        return title.into();
+    }
+    let base = title.strip_suffix(" (branch)").or_else(|| title.strip_suffix(" (copy)")).unwrap_or(title);
+    format!("{} ({})", clip_chars(base, 110), if part { "branch" } else { "copy" })
+}
+
+/// "Never ask" is chosen for one chat: one made from it starts like any new chat.
+fn without_bypass(mode: &str, cfg: &config::Config) -> String {
+    match permissions::parse_mode(mode) {
+        None | Some(config::PermissionMode::Bypass) => permissions::mode_name(&cfg.permissions.mode).to_string(),
+        Some(_) => mode.to_string(),
+    }
 }
 
 async fn get_chat_view(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -> Response {
@@ -1674,7 +1791,10 @@ async fn answer(st: &Shared, h: &Arc<ChatHandle>, id: &str, text: &str, images: 
     agent.params = settings.params;
     // The user's system prompt, then the project's instructions and knowledge.
     let mut system = settings.system.clone();
-    let project = h.meta.lock().unwrap().project.clone();
+    let (project, branched) = {
+        let meta = h.meta.lock().unwrap();
+        (meta.project.clone(), meta.branched.clone())
+    };
     if let Some(ctx) = project.as_deref().and_then(projects::context) {
         if !system.trim().is_empty() {
             system.push_str("\n\n");
@@ -1683,11 +1803,13 @@ async fn answer(st: &Shared, h: &Arc<ChatHandle>, id: &str, text: &str, images: 
     }
     let dropped = rewind_to.map(|idx| rewind(&mut agent, idx)).unwrap_or_default();
     let reverted = changes::note(&changes::chat_dir(id), &agent.turns, &agent.ctx.cwd);
-    if !reverted.is_empty() {
+    // Without tools the files don't matter.
+    let copied = branched.filter(|_| !agent.chat_mode).map(|b| changes::branch_note(&b.reverted, &agent.ctx.cwd)).unwrap_or_default();
+    for note in [copied, reverted].iter().filter(|n| !n.is_empty()) {
         if !system.trim().is_empty() {
             system.push_str("\n\n");
         }
-        system.push_str(&reverted);
+        system.push_str(note);
     }
     agent.set_user_system(&system);
     start_recording(h, &agent, id, &dropped);
@@ -2202,9 +2324,7 @@ async fn import_chats(State(st): State<Shared>, Json(v): Json<Value>) -> Respons
             f.meta.mode = "agent".into();
         }
         // An imported file must not bring "never ask" along.
-        if matches!(permissions::parse_mode(&f.meta.permission_mode), None | Some(config::PermissionMode::Bypass)) {
-            f.meta.permission_mode = permissions::mode_name(&cfg.permissions.mode).to_string();
-        }
+        f.meta.permission_mode = without_bypass(&f.meta.permission_mode, &cfg);
         if !std::path::Path::new(&f.meta.cwd).is_dir() {
             f.meta.cwd = st.cwd.display().to_string();
         }
@@ -2276,4 +2396,68 @@ async fn bulk_chats(State(st): State<Shared>, Json(b): Json<BulkBody>) -> Respon
         }
     }
     Json(json!({"ok": true, "count": count})).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(id: &str) -> Message {
+        Message { role: Role::Assistant, content: vec![Block::ToolUse { id: id.into(), name: "Read".into(), input: json!({}) }] }
+    }
+
+    fn results(id: &str, question: Option<&str>) -> Message {
+        let mut content = vec![Block::ToolResult { tool_use_id: id.into(), content: "r".into(), is_error: false }];
+        content.extend(question.map(|text| Block::Text { text: text.into() }));
+        Message { role: Role::User, content }
+    }
+
+    /// The parts of the copy, one letter per block: t(ext), c(all), r(esult).
+    fn copy(messages: &[Message], index: usize) -> Option<String> {
+        let letter = |b: &Block| match b {
+            Block::ToolUse { .. } => 'c',
+            Block::ToolResult { .. } => 'r',
+            _ => 't',
+        };
+        let copied = branch_messages(messages, Some(index))?;
+        Some(copied.iter().map(|m| m.content.iter().map(letter).collect::<String>()).collect::<Vec<_>>().join(" "))
+    }
+
+    #[test]
+    fn a_branch_ends_after_a_whole_message_or_reply() {
+        let chat = [
+            Message::user_text("one"),
+            call("a"),
+            results("a", None),
+            Message::assistant_text("done"),
+            Message::user_text("two"),
+            call("b"),
+            results("b", Some("three")), // the reply was stopped, or given this message while it ran
+            call("c"),
+            results("c", None),
+        ];
+        let copies: Vec<_> = (0..=chat.len()).map(|i| copy(&chat, i)).collect();
+        let copies: Vec<_> = copies.iter().map(|c| c.as_deref().unwrap_or("-")).collect();
+        assert_eq!(
+            copies,
+            ["t", "-", "-", "t c r t", "t c r t t", "t c r t t c r", "t c r t t c rt", "t c r t t c rt c r", "-", "-"],
+            "in the middle of a reply there is nothing to branch from"
+        );
+        assert_eq!(branch_messages(&chat, None).unwrap().len(), chat.len());
+    }
+
+    #[test]
+    fn a_branch_cannot_end_at_the_summary() {
+        let chat = [Message::user_text(format!("{COMPACT_MARKER}\n\nx")), Message::assistant_text("Understood."), Message::user_text("go on")];
+        assert_eq!((0..3).map(|i| copy(&chat, i).is_some()).collect::<Vec<_>>(), [false, false, true]);
+    }
+
+    #[test]
+    fn branch_titles() {
+        assert_eq!(branch_title("Fix it", true), "Fix it (branch)");
+        assert_eq!(branch_title("Fix it (branch)", true), "Fix it (branch)");
+        assert_eq!(branch_title("Fix it (branch)", false), "Fix it (copy)");
+        assert_eq!(branch_title(NEW_TITLE, false), NEW_TITLE);
+        assert!(branch_title(&"é".repeat(120), true).chars().count() <= 120);
+    }
 }

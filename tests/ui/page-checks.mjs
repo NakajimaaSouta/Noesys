@@ -349,6 +349,56 @@ export const pageChecks = {
     equal(await page.run(() => S.draft.permission_mode), 'ask');
   },
 
+  // ---- Branch
+
+  async 'Branch from here opens a new chat up to that message'({ page }) {
+    const r = await page.run(async () => {
+      await send('one');
+      await send('two');
+      const first = S.chat.id;
+      const buttons = () => [...document.querySelectorAll('#thread [title="Branch from here"]')];
+      const count = buttons().length;
+      buttons()[1].click();
+      buttons()[1].click(); // a double click makes one copy
+      await T.until(() => S.chat.id !== first, 'the branch to open');
+      await T.sleep(300);
+      const branch = { title: S.chat.title, texts: S.items.map((i) => i.role), address: location.hash === '#/c/' + S.chat.id, listed: S.chats.filter((c) => c.title === 'one (branch)').length };
+      await send('three');
+      const after = T.thread();
+      const turn = send('#slow 8');
+      await T.until(() => /w1/.test(T.thread()), 'the reply to start');
+      const running = buttons().length;
+      await turn;
+      await T.open(first);
+      return { count, branch, after, running, original: T.thread() };
+    });
+    deepEqual(r.branch, { title: 'one (branch)', texts: ['user', 'assistant'], address: true, listed: 1 });
+    deepEqual([r.count, r.running], [4, 0]);
+    match(r.after, /echo: one[\s\S]*echo: three/);
+    match(r.original, /echo: one[\s\S]*echo: two/);
+    ok(!/three/.test(r.original), 'the original changed');
+  },
+
+  async 'Duplicate copies the chat with its pictures, but not "Never ask"'({ page }) {
+    const r = await page.run(async () => {
+      const pixel = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+      S.draft.permission_mode = 'bypass';
+      await send('look', null, [pixel]);
+      await generateImage('a dot #imgslow');
+      const first = S.chat.id;
+      $('#chat-menu').click();
+      T.button('#menu-root', 'Duplicate').click();
+      await T.until(() => S.chat.id !== first, 'the copy to open');
+      const told = $('#toast').textContent;
+      await api('/api/chats/' + first, { method: 'DELETE' });
+      await T.open(S.chat.id);
+      const made = JSON.stringify(S.items).match(/\/api\/images\/[\w.-]+/)[0];
+      return { told, title: S.chat.title, mode: S.chat.permission_mode, attached: $('.msg-images img').src === pixel, made: (await fetch(made)).status };
+    });
+    deepEqual([r.title, r.mode, r.attached, r.made], ['look (copy)', 'ask', true, 200]);
+    match(r.told, /Chat duplicated.*Ask before changes/);
+  },
+
   // ---- Revert
 
   async 'Revert and Undo revert from the page'({ page, ws }) {

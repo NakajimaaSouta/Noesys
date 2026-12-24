@@ -615,26 +615,53 @@ pub fn set_comparison(chat_dir: &Path, turn: &str, c: Comparison) -> Result<()> 
     save(&dir, &record)
 }
 
-/// For the system prompt: the history still says these changes were made.
-pub fn note(chat_dir: &Path, turns: &[TurnMark], cwd: &Path) -> String {
-    let mut files: Vec<String> = Vec::new();
-    for f in turns.iter().filter_map(|t| view(chat_dir, &t.id, cwd)).flat_map(|v| v.files) {
+/// The files whose changes by these replies are reverted now.
+pub fn reverted(chat_dir: &Path, turns: &[TurnMark]) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for f in turns.iter().filter_map(|t| load(&turn_dir(chat_dir, &t.id).ok()?).ok()).flat_map(|r| r.files) {
         if f.reverted && !files.contains(&f.path) {
             files.push(f.path);
         }
     }
+    files
+}
+
+/// A list for the system prompt, cut when it gets long.
+fn file_list(files: &[PathBuf], cwd: &Path) -> String {
+    let names: Vec<String> = files.iter().take(50).map(|p| shown(p, cwd)).collect();
+    let more = files.len() - names.len();
+    format!("- {}{}", names.join("\n- "), if more > 0 { format!("\n- and {more} more") } else { String::new() })
+}
+
+/// For the system prompt: the history still says these changes were made.
+pub fn note(chat_dir: &Path, turns: &[TurnMark], cwd: &Path) -> String {
+    let files = reverted(chat_dir, turns);
     if files.is_empty() {
         return String::new();
     }
-    let more = files.len().saturating_sub(50);
-    files.truncate(50);
     format!(
         "The user reverted changes you made to files earlier in this conversation: the files below went back to what \
          they were before that reply, whatever the conversation says. Read them again before relying on their content, \
-         and don't make the reverted changes again unless the user asks.\n- {}{}",
-        files.join("\n- "),
-        if more > 0 { format!("\n- and {more} more") } else { String::new() }
+         and don't make the reverted changes again unless the user asks.\n{}",
+        file_list(&files, cwd)
     )
+}
+
+/// The same for a chat copied from another one, whose records it doesn't have.
+/// `reverted`: the files that were already back to what they had been when it was copied.
+pub fn branch_note(reverted: &[PathBuf], cwd: &Path) -> String {
+    let mut note = String::from(
+        "This conversation began as a copy of another one. Only the messages were copied: the files are the same ones, and \
+         may have been changed or put back since those messages were written. Read them again before relying on what the \
+         copied messages say about them.",
+    );
+    if !reverted.is_empty() {
+        note.push_str(&format!(
+            " The user had reverted the changes you made to the files below; don't make those changes again unless the user asks.\n{}",
+            file_list(reverted, cwd)
+        ));
+    }
+    note
 }
 
 // ---------------------------------------------------------------- clean-up
@@ -725,7 +752,10 @@ mod tests {
         assert!(revert(&chat, &id, &ws, false, false).unwrap().iter().all(|s| s.skipped.is_none()));
         assert_eq!((text(&a), text(&gone)), ("one".into(), "here".into()));
         assert!(!ws.join("x").exists(), "the folders it made are gone too");
-        assert!(note(&chat, &[TurnMark { id: id.clone(), start: 0, end: 1 }], &ws).contains("a.txt"));
+        let turns = [TurnMark { id: id.clone(), start: 0, end: 1 }];
+        assert!(note(&chat, &turns, &ws).contains("\n- a.txt\n"));
+        assert!(branch_note(&reverted(&chat, &turns), &ws).contains("\n- a.txt\n"));
+        assert!(!branch_note(&[], &ws).contains("reverted"));
         assert!(revert(&chat, &id, &ws, false, false).unwrap().is_empty(), "nothing left to revert");
 
         revert(&chat, &id, &ws, true, false).unwrap();

@@ -276,6 +276,13 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
   keep it.
 - Edit a past message to rewind and resend from there, regenerate the last reply,
   stop a running reply (Esc), attach text files, copy messages or code blocks.
+- **Branch from here** (under every message and reply) opens a new chat that holds the
+  conversation up to there and leaves the original as it is, so you can try another
+  direction. *Duplicate* in a chat's ⋯ menu copies all of it. The copy keeps the model,
+  mode, folder, project and approval mode, but not *Never ask* or anything you allowed
+  "always". Only the messages are copied: files stay as they are now, both chats work on
+  the same ones, and *Revert* stays with the chat that made the changes. A chat branched
+  at your own message waits for you to edit it or write more.
 - **Images in**: attach, paste or drop PNG, JPEG, GIF or WebP images (up to 10 per
   message) for vision models (Claude, GPT-4o and later, Gemini, Llama 3.2 Vision,
   Qwen-VL…). Images larger than 2048 px or 4.5 MB are scaled down in the browser

@@ -379,6 +379,107 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     equal((await api.call(url, 'DELETE')).status, 404);
   },
 
+  // ---- Branch
+
+  async 'A branch holds the chat up to a message and leaves the original alone'({ api, ws }) {
+    const cwd = calcProject(ws, 'branch');
+    const id = await api.chat({ cwd, model: 'mock/m2', permission_mode: 'accept-edits' });
+    await api.turn(id, 'first');
+    await api.turn(id, tool('Read', { file_path: 'calc.mjs' }));
+    await api.turn(id, 'third');
+    await api.call('/api/chats/' + id, 'PATCH', { title: 'Mine', pinned: true });
+    const view = async (chat) => (await api.call('/api/chats/' + chat)).value;
+    const branch = async (index) => (await api.call(`/api/chats/${id}/branch`, 'POST', { index })).value;
+    const before = await view(id);
+    const shown = (items) => items.map(({ role, text, parts, index }) => ({ role, text, parts, index }));
+
+    // Item 3 is the reply that used a tool: its call, the result and the answer stay together.
+    for (const [k, n] of [[0, 1], [3, 4]]) {
+      const copy = await view((await branch(before.items[k].index)).id);
+      deepEqual(shown(copy.items), shown(before.items.slice(0, n)));
+    }
+    const { value: whole } = await api.call(`/api/chats/${id}/branch`, 'POST', {});
+    deepEqual(shown((await view(whole.id)).items), shown(before.items));
+    equal(whole.title, 'Mine (copy)');
+
+    const meta = await branch(before.items[3].index);
+    deepEqual([meta.title, meta.model, meta.mode, meta.cwd, meta.permission_mode, meta.pinned, meta.archived],
+      ['Mine (branch)', 'mock/m2', 'agent', before.meta.cwd, 'accept-edits', false, false]);
+    deepEqual((await api.turn(meta.id, 'another way')).filter((e) => e.type === 'error'), []);
+    equal((await view(meta.id)).items.length, 6);
+    // Not the whole answer: the context size is a setting, which another check changes.
+    const own = ({ meta, items, usage }) => ({ meta, items, usage });
+    deepEqual(own(await view(id)), own(before));
+
+    equal((await api.call('/api/chats/' + id, 'DELETE')).status, 204);
+    equal((await view(meta.id)).items.length, 6);
+  },
+
+  async 'A branch is refused while a reply runs and at a wrong place'({ api }) {
+    const id = await api.chat();
+    const status = async (index) => (await api.call(`/api/chats/${id}/branch`, 'POST', { index })).status;
+    await api.turn(id, tool('Bash', { command: 'Get-ChildItem' }), { answer: 'y' });
+    // 0 question, 1 tool call, 2 its result, 3 answer
+    deepEqual([await status(1), await status(2), await status(3), await status(4), await status(-1)], [409, 409, 200, 409, 422]);
+    let during;
+    await api.turn(id, '#slow 5', async (e) => { if (e.type === 'text') during ??= [await status(0), await status()]; });
+    deepEqual(during, [409, 409]);
+    equal((await api.call('/api/chats/nope/branch', 'POST', {})).status, 404);
+  },
+
+  async 'A branch of a stopped reply can go on'({ api }) {
+    const id = await api.chat({ permission_mode: 'accept-edits' });
+    const turn = api.turn(id, tool('Glob', { pattern: '*.none' }) + ' #thenhang', async (e) => {
+      if (e.type === 'tool_result') await api.call(`/api/chats/${id}/stop`, 'POST');
+    });
+    await turn;
+    await api.turn(id, 'next'); // shares a message with the result
+    const { items } = (await api.call('/api/chats/' + id)).value;
+    const { value: copy } = await api.call(`/api/chats/${id}/branch`, 'POST', { index: items[1].index });
+    const copied = (await api.call('/api/chats/' + copy.id)).value.items;
+    deepEqual(copied.map((i) => i.role), ['user', 'assistant']);
+    ok(copied[1].parts.find((p) => p.type === 'tool').result != null, 'the call lost its result');
+    deepEqual((await api.turn(copy.id, 'hello')).filter((e) => e.type === 'error'), []);
+  },
+
+  async 'A branch does not take permissions along'({ api }) {
+    const free = await api.chat({ permission_mode: 'bypass' }), always = await api.chat();
+    await api.turn(always, tool('Bash', { command: 'echo one' }), { answer: 'a' });
+    const seen = [];
+    for (const id of [free, always]) {
+      const { value: copy } = await api.call(`/api/chats/${id}/branch`, 'POST', {});
+      seen.push(copy.permission_mode, asked(await api.turn(copy.id, tool('Bash', { command: 'echo two' }))));
+    }
+    deepEqual(seen, ['ask', true, 'ask', true]);
+    equal((await api.call('/api/chats/' + free)).value.meta.permission_mode, 'bypass');
+  },
+
+  async 'Only the original can revert its changes, and a branch knows what was reverted'({ api, ws, mock }) {
+    const cwd = path.join(ws, 'branch-files');
+    fs.mkdirSync(cwd);
+    const id = await api.chat({ cwd, permission_mode: 'bypass' });
+    for (const f of ['gone.txt', 'kept.txt', 'later.txt']) await api.turn(id, tool('Write', { file_path: f, content: 'x' }));
+    const all = await changes(api, id);
+    for (const c of [all[0], all[2]]) await api.call(`/api/chats/${id}/changes/${c.id}`, 'POST', { undo: false });
+    const { items } = (await api.call('/api/chats/' + id)).value;
+    const { value: copy } = await api.call(`/api/chats/${id}/branch`, 'POST', { index: items[3].index });
+    deepEqual(await changes(api, copy.id), []);
+    equal((await api.call(`/api/chats/${copy.id}/changes/${all[1].id}`, 'POST', { undo: false })).status >= 400, true);
+    equal(fs.existsSync(path.join(cwd, 'kept.txt')), true);
+
+    // A copy of the copy knows it too.
+    const { value: second } = await api.call(`/api/chats/${copy.id}/branch`, 'POST', {});
+    for (const [n, chat] of [copy.id, second.id].entries()) {
+      await api.turn(chat, 'what now, branch ' + n);
+      const system = mock.systems.get('what now, branch ' + n);
+      match(system, /began as a copy[\s\S]*\n- gone\.txt/);
+      ok(!/kept\.txt|later\.txt/.test(system), 'files that are not reverted, or not part of the copy, are listed');
+    }
+    await api.turn(id, 'what now, original');
+    ok(!mock.systems.get('what now, original').includes('began as a copy'));
+    equal((await changes(api, id)).length, 3);
+  },
+
   // ---- Proof
 
   async 'Proof: a fix is proven by a test that fails without it'({ api, ws }) {
