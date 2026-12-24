@@ -325,6 +325,7 @@ pub fn build_app(config: Arc<Config>, router: Arc<Router>, cwd: PathBuf, explici
     if !cfg!(test) {
         std::thread::spawn(|| {
             crate::changes::prune();
+            crate::checkpoint::prune();
             crate::proof::prune();
         });
     }

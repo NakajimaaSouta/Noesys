@@ -156,8 +156,8 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
     there (click to write the folder's `LUMEN.md`), and memory.
   - *Context*: how full the model's context is; open it for the tokens and Compact.
   - *Connectors*: the MCP servers, each with a switch.
-  - *Outputs* and *Changes*: the files this chat made, and a diff of everything its file
-    tools changed. What commands changed is not listed.
+  - *Outputs* and *Changes*: the files this chat made, and a diff of everything
+    it changed in its folder, by commands and MCP tools too (limits: see *Revert*).
 - **Projects** (sidebar → Projects, as in Claude): group chats under a name and
   description. Each project has **instructions** and **knowledge** (text files, up
   to 1 MB each and 200k characters in total), both sent with every message of its
@@ -224,8 +224,8 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
   nothing about it. Your files are only read, but the tests run for real, so a database
   they use is the usual one. The copy links `node_modules` and `.venv`, leaves out `.git`
   and build caches, and can be up to 500 MB. Tests belong in
-  their own files, or for Rust in a `#[cfg(test)]` module at the end of the file. Like
-  Revert, Proof doesn't see files changed by commands or MCP tools.
+  their own files, or for Rust in a `#[cfg(test)]` module at the end of the file. Proof
+  sees the same changes as *Revert*, those of commands and MCP tools included.
 - **Climb**: use a cheap model, and pay for a strong one only when the work needs it.
   List your models from cheap to strong in Settings → Models → Climb, then choose
   **Climb** in the model selector. Every message starts with the first model:
@@ -242,15 +242,28 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
 
   Tests can only catch what they test: without any, or for questions, the first model's
   answer stands. A project whose tests already fail goes up to the last model every time
-  code changes. Files changed by commands or MCP tools aren't put back. In the terminal
-  and the API, `climb` is simply the first model of the list.
+  code changes. What commands and MCP tools changed is put back too, within the limits of
+  *Revert* below. In the terminal and the API, `climb` is simply the first model of the list.
 - **Revert** a reply's file changes: a reply that changed files lists them, and
   *Revert* puts them back (files it created are deleted) after showing what happens
   to each. A file changed since is left as it is, so revert the latest reply first.
-  *Undo revert* brings the changes back. Covers Write, Edit and GenerateImage, also
-  by sub-agents; not what commands or MCP tools change. Reverting a regenerated reply
-  also reverts the one it replaced. Lumen keeps the copies in `~/.lumen/changes` for
+  *Undo revert* brings the changes back. Covers the file tools, commands and MCP
+  tools, also of sub-agents. Reverting a regenerated reply also reverts the one it replaced. Lumen keeps the copies in `~/.lumen/changes` for
   30 days; they are not part of backups.
+
+  To see what a command or an MCP tool changes, Lumen compares the chat's folder before and
+  after it. For that it copies the folder's files to `~/.lumen/checkpoints` before the first
+  command, and later only those that changed; the copies go when Lumen closes or next starts.
+  Not covered:
+  - files outside the chat's folder, files that Git ignores, `.git` itself (a commit or a
+    switched branch stays), `node_modules`, `venv` and caches;
+  - files over 10 MB, what goes beyond 300 MB in all, and folders with more than 30,000 files:
+    Lumen says so when it matters;
+  - what a program left running in the background writes after its command has ended.
+
+  Lumen can't tell who changed a file while a command ran: if you, or another chat, save a
+  file in the same folder at that moment, it counts as the reply's change. *Revert* lists the
+  files first; Climb undoes a failed attempt without asking.
 - **Write while a reply runs**: Send (or Enter) adds your message to the running reply.
   The agent reads it before its next step, so you can correct it midway; a reply that
   has no more steps ends first and your message is answered next. Until then it waits
@@ -372,6 +385,7 @@ src/
   tools/             fs.rs, shell.rs, web.rs, mod.rs (specs + dispatch)
   permissions.rs     ask / accept-edits / bypass + allow/deny rules
   changes.rs         copies of changed files, for Revert
+  checkpoint.rs      finds what commands and MCP tools changed in a folder
   diff.rs            compares two versions of a file
   folder_picker.rs   Windows' "choose a folder" window
   climb.rs           tries models from cheap to strong until the tests pass

@@ -3,6 +3,7 @@
 mod agent;
 mod backup;
 mod changes;
+mod checkpoint;
 mod climb;
 mod diff;
 mod folder_picker;

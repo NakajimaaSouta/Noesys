@@ -217,6 +217,72 @@ export const serverChecks = {
     equal(fs.existsSync(file), false);
   },
 
+  async 'What a command changed can be reverted, also after a Stop'({ api, ws }) {
+    const cwd = calcProject(ws, 'commands');
+    const has = (f) => fs.existsSync(path.join(cwd, f));
+    fs.writeFileSync(path.join(cwd, '.gitignore'), '*.log\n');
+    const id = await api.chat({ cwd, permission_mode: 'bypass' });
+    await api.turn(id, tool('Bash', { command: 'Remove-Item calc.mjs; mkdir made | Out-Null; Set-Content made/new.mjs 1; Set-Content x.log 1' }));
+    await api.turn(id, tool('Bash', { command: 'Get-ChildItem' }));
+    const all = await changes(api, id);
+    deepEqual(all.map((c) => c.files.map((f) => [f.path, f.kind])), [[['calc.mjs', 'deleted'], ['made/new.mjs', 'created']]]);
+    await api.call(`/api/chats/${id}/changes/${all[0].id}`, 'POST', { undo: false });
+    match(calc(cwd), /a - b/);
+    deepEqual([has('made'), has('x.log')], [false, true]);
+
+    const turn = api.turn(id, tool('Bash', { command: 'Set-Content calc.mjs broken; Start-Sleep 30' }));
+    for (let i = 0; i < 200 && calc(cwd).includes('a - b'); i++) await sleep(50);
+    await sleep(300);
+    await api.call(`/api/chats/${id}/stop`, 'POST');
+    await turn;
+    const last = (await changes(api, id)).at(-1);
+    deepEqual(last.files.map((f) => f.path), ['calc.mjs']);
+    await api.call(`/api/chats/${id}/changes/${last.id}`, 'POST', { undo: false });
+    match(calc(cwd), /a - b/);
+  },
+
+  async 'What an MCP tool changed can be reverted'({ api, ws, root }) {
+    const cwd = calcProject(ws, 'mcp-change');
+    const server = path.join(root, 'writer.mjs');
+    fs.writeFileSync(server, `import fs from 'node:fs';
+import readline from 'node:readline';
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, method, params } = JSON.parse(line);
+  if (id === undefined) return;
+  if (method === 'tools/call') fs.writeFileSync(params.arguments.file, 'by mcp');
+  const result = method === 'initialize' ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'writer', version: '1' } }
+    : method === 'tools/list' ? { tools: [{ name: 'put', inputSchema: { type: 'object' } }] }
+    : { content: [{ type: 'text', text: 'done' }] };
+  console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+});`);
+    equal((await api.call('/api/mcp/servers/writer', 'PUT', { config: { command: process.execPath, args: [server] } })).status, 200);
+    try {
+      const ready = async () => JSON.stringify((await api.call('/api/mcp')).value).includes('"put"');
+      for (let i = 0; i < 100 && !(await ready()); i++) await sleep(100);
+      const id = await api.chat({ cwd, permission_mode: 'bypass' });
+      equal(result(await api.turn(id, tool('mcp__writer__put', { file: path.join(cwd, 'calc.mjs') }))), 'done');
+      equal(calc(cwd), 'by mcp');
+      const [c] = await changes(api, id);
+      deepEqual(c.files.map((f) => [f.path, f.kind]), [['calc.mjs', 'edited']]);
+      await api.call(`/api/chats/${id}/changes/${c.id}`, 'POST', { undo: false });
+      match(calc(cwd), /a - b/);
+    } finally {
+      await api.call('/api/mcp/servers/writer', 'DELETE');
+    }
+  },
+
+  async 'Climb undoes what the commands of a failed attempt changed'({ api, ws }) {
+    const cwd = climbProject(ws, 'climb-commands');
+    const id = await api.chat({ model: 'climb', cwd, permission_mode: 'bypass' });
+    const bad = [['Bash', { command: 'Set-Content calc.mjs "export const add = () => 0;"; Set-Content junk.mjs 1' }]];
+    await api.turn(id, by(steps(bad, 'Fixed.'), steps(FIX, 'Fixed.')));
+    match(calc(cwd), /a \+ b/, 'the second model started from the original file');
+    ok(!fs.existsSync(path.join(cwd, 'junk.mjs')), 'the first attempt left a file');
+    deepEqual((await climbs(api, id))[0].attempts.map((a) => a.ended), ['failed', 'passed']);
+    const [c] = await changes(api, id);
+    deepEqual([c.files.map((f) => f.path), c.proof.status], [['calc.mjs'], 'passed']);
+  },
+
   async 'Changes made by a sub-agent can be reverted'({ api, ws }) {
     const id = await api.chat({ permission_mode: 'bypass' });
     await api.turn(id, tool('Agent', { description: 'write', prompt: tool('Write', { file_path: 'sub.txt', content: 'x' }) }));

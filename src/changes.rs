@@ -4,14 +4,17 @@
 //! ~/.lumen/changes/<chat>/<reply>/; when the reply ends, a copy of the result
 //! joins it. A revert only touches files that still look the way the reply left
 //! them, so it never overwrites later work, and it can be undone the same way.
-//! Changes made by shell commands and MCP servers are not recorded.
+//! What commands and MCP tools change in the chat's folder is found by comparing the
+//! folder before and after (see checkpoint.rs).
 
+use crate::checkpoint::{Checkpoint, Found};
 use crate::config;
 use crate::permissions::real_path;
 use crate::proof::{self, Change, Comparison, Proof};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Copies older than this are deleted when Lumen starts.
@@ -147,6 +150,10 @@ pub struct Recorder {
     runs: Vec<(proof::Run, State)>,
     /// What the last check that failed printed.
     failure: String,
+    /// The folder before each command that hasn't been looked at since.
+    running: Vec<Arc<Checkpoint>>,
+    /// What can't be reverted.
+    problems: Vec<String>,
 }
 
 /// What the files touched so far look like; None for one that doesn't exist.
@@ -164,7 +171,7 @@ fn fingerprint(content: &Option<Vec<u8>>) -> Option<u64> {
 impl Recorder {
     pub fn new(chat_dir: &Path) -> Self {
         let id = crate::providers::new_id("t");
-        Recorder { dir: chat_dir.join(&id), id, files: Vec::new(), runs: Vec::new(), failure: String::new() }
+        Recorder { dir: chat_dir.join(&id), id, files: Vec::new(), runs: Vec::new(), failure: String::new(), running: Vec::new(), problems: Vec::new() }
     }
 
     pub fn state(&self) -> State {
@@ -223,11 +230,61 @@ impl Recorder {
     /// Call before a tool writes to `path`.
     pub fn touch(&mut self, path: &Path) -> Result<()> {
         let path = real_path(path);
-        let at = self.files.iter().position(|f| f.path == path);
-        if at.is_some_and(|i| self.files[i].touched) {
+        if self.files.iter().any(|f| f.touched && f.path == path) {
             return Ok(()); // the state before the reply is what counts
         }
         let now = read(&path)?;
+        let dirs = path.ancestors().skip(1).take_while(|d| !d.exists()).map(Path::to_path_buf).collect();
+        self.record(path, now, dirs)
+    }
+
+    /// A command starts now, or an MCP tool.
+    pub fn command_starts(&mut self, folder: Arc<Checkpoint>) {
+        self.running.push(folder);
+    }
+
+    /// It ended and changed these files.
+    pub fn command_ended(&mut self, folder: &Arc<Checkpoint>, found: Result<Found>) {
+        self.running.retain(|c| !Arc::ptr_eq(c, folder));
+        let found = match found {
+            Ok(f) => f,
+            Err(e) => return self.problem(format!("What a command changed can't be reverted: {e:#}")),
+        };
+        for c in found.changed {
+            let shown = config::plain_path(&c.path);
+            if let Err(e) = self.record(c.path, c.before, c.dirs) {
+                self.problem(format!("{} can't be reverted: {e:#}", shown.display()));
+            }
+        }
+        for lost in found.lost.chunk_by(|a, b| a.1 == b.1) {
+            let mut names: Vec<_> = lost.iter().take(5).map(|(p, _)| config::plain_path(p).display().to_string()).collect();
+            if lost.len() > names.len() {
+                names.push(format!("{} more", lost.len() - names.len()));
+            }
+            self.problem(format!("A command changed files that can't be reverted, because {}: {}", lost[0].1, names.join(", ")));
+        }
+    }
+
+    /// Look now at what stopped commands changed: nobody waited for their end.
+    fn settle(&mut self) {
+        for folder in std::mem::take(&mut self.running) {
+            let found = folder.changes();
+            self.command_ended(&folder, found);
+        }
+    }
+
+    pub fn problem(&mut self, p: String) {
+        if !self.problems.contains(&p) {
+            self.problems.push(p);
+        }
+    }
+
+    /// The reply changes `path`, which held `now` until then.
+    fn record(&mut self, path: PathBuf, now: Option<Vec<u8>>, dirs: Vec<PathBuf>) -> Result<()> {
+        let at = self.files.iter().position(|f| f.path == path);
+        if at.is_some_and(|i| self.files[i].touched) {
+            return Ok(());
+        }
         if let Some(i) = at {
             if self.files[i].content(&self.dir, Side::After)? == now {
                 self.files[i].touched = true;
@@ -239,7 +296,7 @@ impl Recorder {
             n: at.unwrap_or(self.files.len()),
             before: now.is_some(),
             after: false,
-            dirs: path.ancestors().skip(1).take_while(|d| !d.exists()).map(Path::to_path_buf).collect(),
+            dirs,
             reverted: false,
             touched: true,
             continued: false,
@@ -278,9 +335,10 @@ impl Recorder {
 
     /// Undo what the reply did so far, to start it over. Returns what couldn't be undone.
     pub fn rollback(&mut self) -> Vec<String> {
+        self.settle();
         self.runs.clear();
         self.failure.clear();
-        let (mut problems, mut dirs) = (Vec::new(), Vec::new());
+        let (mut problems, mut dirs) = (std::mem::take(&mut self.problems), Vec::new());
         for i in 0..self.files.len() {
             let f = &self.files[i];
             if !f.touched {
@@ -290,7 +348,12 @@ impl Recorder {
                 let found = self.found(f)?;
                 if read(&f.path)? != found {
                     match &found {
-                        Some(bytes) => std::fs::write(&f.path, bytes)?,
+                        Some(bytes) => {
+                            if let Some(parent) = f.path.parent() {
+                                std::fs::create_dir_all(parent)?;
+                            }
+                            std::fs::write(&f.path, bytes)?
+                        }
                         None => std::fs::remove_file(&f.path)?,
                     }
                 }
@@ -315,7 +378,8 @@ impl Recorder {
     /// The reply has ended with the words `said`: its id when it changed anything,
     /// and what can't be reverted.
     pub fn finish(mut self, said: &str) -> (Option<String>, Vec<String>) {
-        let mut problems = Vec::new();
+        self.settle();
+        let mut problems = std::mem::take(&mut self.problems);
         let mut files = Vec::new();
         for mut f in std::mem::take(&mut self.files) {
             match self.close(&mut f) {
@@ -760,6 +824,59 @@ mod tests {
         revert(&chat, &id, &ws, false, false).unwrap();
         assert_eq!((get(&a), get(&b), get(&c)), (Some("a0".into()), Some("b0".into()), Some("mine".into())));
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn what_commands_change_is_recorded() {
+        let (base, chat, ws) = setup("commands");
+        let (a, gone, new) = (ws.join("a.py"), ws.join("d/gone.py"), ws.join("x/new.py"));
+        let go = std::sync::atomic::AtomicBool::new(false);
+        let start = |r: &mut Recorder| {
+            let c = crate::checkpoint::take(&ws, &go).unwrap().unwrap();
+            r.command_starts(c.clone());
+            c
+        };
+        let command = || {
+            std::fs::write(&a, "command").unwrap();
+            std::fs::remove_dir_all(ws.join("d")).unwrap();
+            std::fs::create_dir_all(ws.join("x")).unwrap();
+            std::fs::write(&new, "n").unwrap();
+        };
+        let original = || (text(&a), text(&gone), ws.join("x").exists()) == ("a0".into(), "g0".into(), false);
+        std::fs::create_dir_all(ws.join("d")).unwrap();
+        std::fs::write(&a, "a0").unwrap();
+        std::fs::write(&gone, "g0").unwrap();
+
+        // An attempt whose changes are undone, folders included.
+        let mut r = Recorder::new(&chat);
+        r.touch(&a).unwrap();
+        std::fs::write(&a, "tool").unwrap();
+        let c = start(&mut r);
+        command();
+        r.command_ended(&c, c.changes());
+        assert!(r.evidence().is_some());
+        assert_eq!(r.rollback(), Vec::<String>::new());
+        assert!(original());
+        // The next one is stopped in the middle of a command.
+        start(&mut r);
+        command();
+        let (id, problems) = r.finish("");
+        assert_eq!(problems, Vec::<String>::new());
+        let id = id.unwrap();
+        let mut kinds: Vec<_> = view(&chat, &id, &ws).unwrap().files.into_iter().map(|f| (f.path, f.kind)).collect();
+        kinds.sort();
+        assert_eq!(kinds, [("a.py".into(), "edited"), ("d/gone.py".into(), "deleted"), ("x/new.py".into(), "created")]);
+        revert(&chat, &id, &ws, false, false).unwrap();
+        assert!(original());
+        revert(&chat, &id, &ws, true, false).unwrap();
+        assert_eq!((text(&a), text(&gone), text(&new)), ("command".into(), "(none)".into(), "n".into()));
+
+        // One that changes nothing leaves no record.
+        let mut r = Recorder::new(&chat);
+        let c = start(&mut r);
+        r.command_ended(&c, c.changes());
+        assert!(r.finish("").0.is_none());
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

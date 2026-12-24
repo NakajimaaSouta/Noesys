@@ -211,7 +211,7 @@ pub async fn check(ctx: &Arc<ToolCtx>, sink: &Sink, running: impl Fn(&str)) -> V
 pub fn note(model: &str, v: &Verdict) -> String {
     let mut s = format!(
         "# An earlier attempt\nAnother model ({model}) already worked on the user's last message. Its file changes were undone, \
-         so you start from the original files; anything its commands changed may still be there. "
+         so you start from the original files; what its commands changed outside this folder, in Git itself or in files that Git ignores may still be there. "
     );
     match v.ended {
         Ended::Failed => s.push_str(&format!(

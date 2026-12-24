@@ -763,7 +763,7 @@ function diffDialog(files) {
     return d;
   };
   modal('Changes in this chat', h('div', {},
-    h('p', { class: 'small muted', style: 'margin:0 0 10px' }, 'What the file tools changed, all replies together. Changes made by commands or other tools are not listed. To take changes back, use Revert under a reply.'),
+    h('p', { class: 'small muted', style: 'margin:0 0 10px' }, 'What this chat changed in its folder, all replies together. Files that Git ignores are listed only when a file tool changed them. To take changes back, use Revert under a reply.'),
     ...files.map(file))).el.classList.add('diff-modal');
 }
 
@@ -1430,7 +1430,7 @@ async function revertDialog(c, item, undo) {
     h('div', { class: 'rv-list' }, steps.map((s) => h('div', { class: 'rv-file' + (s.skipped ? ' skipped' : '') },
       h('span', { class: 'rv-path', title: s.path }, s.path),
       h('span', { class: 'rv-what' }, s.skipped || STEP_TEXT[undo ? 'undo' : 'revert'][s.action])))),
-    !undo && viaCommands ? h('p', {}, 'Changes made by commands or other tools in this reply are not reverted.') : null,
+    !undo && viaCommands ? h('p', {}, 'What commands or other tools changed outside the chat\'s folder, in Git itself or in files that Git ignores is not reverted.') : null,
     h('div', { class: 'modal-actions' }, h('button', { class: 'btn', onclick: () => m.close() }, todo ? 'Cancel' : 'Close'), go)), { small: true });
 }
 

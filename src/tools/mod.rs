@@ -6,6 +6,7 @@ mod web;
 
 pub use shell::{kill_all, run_exact, ProcessTree};
 
+use crate::checkpoint::Checkpoint;
 use crate::config::Config;
 use crate::permissions::{Action, Decision, Permissions};
 use crate::router::Router;
@@ -59,6 +60,36 @@ impl ToolCtx {
             None => Ok(()),
         }
     }
+    /// Call right before a command or an MCP tool, which don't say what they write.
+    /// Pass the result to `after_command`.
+    async fn before_command(&self) -> Option<Arc<Checkpoint>> {
+        self.changes.lock().unwrap().as_ref()?; // nothing is recorded in the terminal
+        let (cwd, cancel) = (self.cwd.clone(), self.cancel.clone());
+        let taken = tokio::task::spawn_blocking(move || crate::checkpoint::take(&cwd, &cancel)).await;
+        let mut changes = self.changes.lock().unwrap();
+        let recorder = changes.as_mut()?;
+        match taken.map_err(anyhow::Error::from).and_then(|r| r) {
+            Ok(folder) => {
+                recorder.command_starts(folder.clone()?);
+                folder
+            }
+            Err(e) => {
+                recorder.problem(format!("What commands change in this folder can't be reverted: {e:#}"));
+                None
+            }
+        }
+    }
+
+    /// When it is never called, because of a Stop, the recorder looks by itself.
+    async fn after_command(&self, folder: Option<Arc<Checkpoint>>) {
+        let Some(folder) = folder else { return };
+        let then = folder.clone();
+        let found = tokio::task::spawn_blocking(move || then.changes()).await.map_err(anyhow::Error::from).and_then(|r| r);
+        if let Some(r) = self.changes.lock().unwrap().as_mut() {
+            r.command_ended(&folder, found);
+        }
+    }
+
     pub fn mark_read(&self, p: &Path) {
         self.read_files.lock().unwrap().insert(normalize(p));
     }
@@ -287,7 +318,12 @@ pub async fn execute(ctx: &Arc<ToolCtx>, name: &str, input: &Value, sink: &Sink)
         "GenerateImage" => generate_image(ctx, input).await,
         "Skill" => crate::skills::run_tool(ctx, input),
         "Memory" => crate::memory::run_tool(input),
-        n if n.starts_with("mcp__") => crate::mcp::call(n, input, &ctx.cancel).await,
+        n if n.starts_with("mcp__") => {
+            let folder = if crate::mcp::is_read_only(n) { None } else { ctx.before_command().await };
+            let out = crate::mcp::call(n, input, &ctx.cancel).await;
+            ctx.after_command(folder).await;
+            out
+        }
         "Agent" => crate::agent::run_sub_agent(ctx.clone(), input.clone(), sink.clone()).await,
         other => Err(anyhow::anyhow!("unknown tool `{other}`")),
     };

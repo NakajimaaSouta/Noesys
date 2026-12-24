@@ -221,11 +221,15 @@ async fn run(cmd: &str, cwd: &Path, env: &BTreeMap<String, String>, timeout: Dur
 pub async fn bash(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
     let cmd = input["command"].as_str().ok_or_else(|| anyhow!("missing `command`"))?;
     let timeout_ms = input["timeout_ms"].as_u64().unwrap_or(120_000).clamp(1_000, 600_000);
+    let folder = ctx.before_command().await;
     let before = match crate::proof::is_check(cmd) {
         true => ctx.changes.lock().unwrap().as_ref().map(|r| r.state()),
         false => None,
     };
-    let ran = run(cmd, &ctx.cwd, &ctx.config.env, Duration::from_millis(timeout_ms)).await?;
+    let ran = run(cmd, &ctx.cwd, &ctx.config.env, Duration::from_millis(timeout_ms)).await;
+    // First, so that what a check changed itself doesn't make it look outdated.
+    ctx.after_command(folder).await;
+    let ran = ran?;
     if let (Some(before), Some(r)) = (before, ctx.changes.lock().unwrap().as_mut()) {
         r.add_runs(crate::proof::runs(cmd, ran.code, &ran.text), before, &ran.text);
     }

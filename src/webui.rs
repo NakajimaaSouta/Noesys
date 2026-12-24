@@ -2251,6 +2251,7 @@ async fn bulk_chats(State(st): State<Shared>, Json(b): Json<BulkBody>) -> Respon
             });
             let _ = std::fs::remove_dir_all(crate::images::images_dir());
             changes::forget_all();
+            crate::checkpoint::forget_all();
         }
         Some(flag) => {
             // Loaded chats save their in-memory meta later, so update it too.
