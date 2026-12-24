@@ -46,6 +46,13 @@ const tool = (name, input) => `#tool ${name} ${JSON.stringify(input)}`;
 const asked = (events) => events.some((e) => e.type === 'permission');
 const result = (events) => String(events.find((e) => e.type === 'tool_result')?.content);
 
+/// Stop what a chat is doing, once it does something: an earlier Stop has nothing to stop.
+async function stopOnceBusy(api, id) {
+  while (!(await api.call('/api/chats/' + id)).value.busy) await sleep(50);
+  await sleep(200);
+  await api.call(`/api/chats/${id}/stop`, 'POST');
+}
+
 /// The file changes listed in a chat, oldest first.
 const changes = async (api, id) => (await api.call('/api/chats/' + id)).value.items.flatMap((i) => i.changes || []);
 
@@ -90,6 +97,9 @@ function ledger(home, id) {
 }
 /// "model: millionths of a dollar" of each call.
 const booked = (home, id) => ledger(home, id).map((e) => `${e.model}: ${e.usd == null ? 'unknown' : Math.round(e.usd * 1e6)}`);
+
+/// What a call costs here: 10 tokens in and 5 out.
+const m1 = 'mock/m1: 20', m2 = 'mock/m2: 200';
 
 /// These run at the same time.
 export const serverChecks = {
@@ -711,13 +721,11 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     await api.turn(id, 'two');
     // The summary request ends with the last message, so this one makes it hang.
     const turn = api.turn(id, '#hang');
-    await sleep(300);
-    await api.call(`/api/chats/${id}/stop`, 'POST');
+    await stopOnceBusy(api, id);
     await turn;
     const before = JSON.stringify((await api.call('/api/chats/' + id)).value.items);
     const compact = api.call(`/api/chats/${id}/compact`, 'POST');
-    await sleep(400);
-    await api.call(`/api/chats/${id}/stop`, 'POST');
+    await stopOnceBusy(api, id);
     equal((await compact).status, 409);
     const v = (await api.call('/api/chats/' + id)).value;
     deepEqual([JSON.stringify(v.items), v.busy], [before, false]);
@@ -746,8 +754,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
 
   // ---- Spending
 
-  async 'Spending: every call is booked once, under the model that answered'({ api, home, ws }) {
-    const m1 = 'mock/m1: 20', m2 = 'mock/m2: 200'; // 10 tokens in and 5 out
+  async 'Spending: every call is booked once, under the model that answered'({ api, home }) {
     // A first message is followed by a request for a title, by the task model m1.
     const plain = await api.chat({ model: 'mock/m2' });
     await api.turn(plain, 'SECRET question');
@@ -759,7 +766,9 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     const failover = await api.chat({ model: 'mock/gone' });
     await api.turn(failover, '#by ' + JSON.stringify({ gone: '#fail', m2: 'here' }));
     deepEqual(booked(home, failover), [m2, m1]);
+  },
 
+  async 'Spending: sub-agents and summaries are booked'({ api, home }) {
     // Two calls of the chat's model around two of the sub-agent.
     const sub = await api.chat({ model: 'mock/m2', permission_mode: 'bypass' });
     await api.turn(sub, tool('Agent', { description: 'write', prompt: tool('Write', { file_path: 'booked.txt', content: 'x' }) }));
@@ -767,11 +776,15 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     await api.turn(sub, 'more');
     await api.call(`/api/chats/${sub}/compact`, 'POST');
     deepEqual(booked(home, sub).slice(5), [m2, m1]);
+  },
 
+  async 'Spending: the attempts of Climb are booked'({ api, home, ws }) {
     const climb = await api.chat({ model: 'climb', cwd: climbProject(ws, 'climb-booked'), permission_mode: 'bypass' });
     await api.turn(climb, by(steps(BAD_FIX, 'Fixed.'), steps(FIX, 'Fixed.')));
     deepEqual(booked(home, climb), [m1, m1, m1, m2, m2, m2, m1]);
+  },
 
+  async 'Spending: broken off calls and many at once are booked'({ api, home }) {
     // Stopped or cut off after it had begun: a call all the same, with unknown cost.
     const stop = await api.chat();
     await api.turn(stop, '#slow 60', async (e) => {
@@ -790,7 +803,8 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   async 'Spending: the gateway is counted, and odd requests are refused'({ api, home }) {
     const r = await api.call('/v1/chat/completions', 'POST', { model: 'mock/m2', messages: [{ role: 'user', content: 'hi' }] });
     equal(r.status, 200);
-    deepEqual(booked(home, 'api'), ['mock/m2: 200']);
+    // Another check uses the gateway at the same time, with m1.
+    deepEqual(booked(home, 'api').filter((b) => b.startsWith('mock/m2')), [m2]);
     const v = (await api.call('/api/spending')).value;
     deepEqual([v.months[0], v.priced.includes('mock/m2'), v.models['mock/m2'].calls > 0, v.days[v.today].calls > 0], [v.month, true, true, true]);
     equal((await api.call('/api/spending?month=../../webui')).status, 400);

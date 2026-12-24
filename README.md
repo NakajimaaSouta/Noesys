@@ -114,6 +114,17 @@ api_key_env = "BRAVE_API_KEY"   # or api_key
 base_url = "http://127.0.0.1:8888"
 ```
 
+**Project settings.** A project can have its own `.lumen/config.toml`, read when Lumen is
+started in its folder. Projects come from other people too, so only the harmless settings
+count there: models, aliases, fallbacks, Climb, sizes and limits, and `deny` rules, which add
+to yours. Connections, web search, `allow` rules, the approval mode, prices, `[serve]` and
+`[env]` are ignored (the terminal says so) unless you list the folder, or one above it, in your own
+`~/.lumen/config.toml`:
+
+```toml
+trusted_folders = ["C:/work/my-project"]
+```
+
 Provider options: `kind` (`openai` | `anthropic`), `enabled` (default true), `base_url`, `api_key_env` /
 `api_key`, `headers`, `extra_body` (merged into each request), `models` (advertised
 by the gateway), `max_tokens_field`, `timeout_secs`; Anthropic only: `thinking`,
