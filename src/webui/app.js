@@ -448,6 +448,7 @@ function chatMenu(anchor, c) {
     } },
     { label: c.pinned ? 'Unpin' : 'Pin', icon: ICON.pin, run: () => patchChat(c.id, { pinned: !c.pinned }) },
     { label: c.project ? 'Move to another project' : 'Add to project', icon: ICON.folder, run: () => moveToProject(c) },
+    { label: 'Duplicate', icon: ICON.copy, run: () => branchChat(c) },
     { label: 'Export as Markdown', icon: ICON.down, run: () => exportChat(c.id) },
     S.view === 'chat' && S.chat && S.chat.id === c.id && S.items.length > 2
       ? { label: 'Compact', sub: contextText() || 'Summarise the chat to free up context', icon: ICON.minus, run: () => compactChat(c) } : null,
@@ -505,6 +506,29 @@ async function patchChat(id, body, isLast = () => true) {
     return meta;
   } catch (e) { toast(e.message, true); return null; }
 }
+
+/// Copy a chat into a new one and open that: up to and including the message at
+/// `index`, or all of it.
+let branching = false;
+async function branchChat(c, index = null) {
+  if (branching) return; // a double click makes one copy
+  branching = true;
+  const nav = S.nav;
+  try {
+    await saving; // the chat's last settings count for the copy
+    const meta = await api(`/api/chats/${c.id}/branch`, { method: 'POST', body: { index } });
+    if (nav === S.nav) location.hash = '#/c/' + meta.id; // else the user went on to another view
+    const now = PERM_MODES.find(([mode]) => mode === meta.permission_mode);
+    toast((index == null ? 'Chat duplicated' : 'Branched into a new chat')
+      + (c.permission_mode === 'bypass' && meta.permission_mode !== 'bypass' && now ? `. It starts with "${now[1]}"` : ''));
+    await loadChats();
+  } catch (e) { toast(e.message, true); }
+  branching = false;
+}
+
+/// The button under a message that is saved and not being answered.
+const branchButton = (item) => (item.index != null && !S.busy && S.chat
+  ? h('button', { title: 'Branch from here', 'aria-label': 'Branch from here', html: ICON.branch, onclick: () => branchChat(S.chat, item.index) }) : null);
 
 async function deleteChat(c) {
   if (!(await confirm2('Delete chat?', `"${c.title}" will be deleted permanently.`))) return;
@@ -1102,7 +1126,8 @@ function renderUser(item, idx) {
   const wrap = h('div', { class: 'msg user' });
   const actions = h('div', { class: 'actions' },
     item.text ? h('button', { title: 'Copy', html: ICON.copy, onclick: (e) => copyText(item.text, e.currentTarget) }) : null,
-    item.index != null && !S.busy ? h('button', { title: 'Edit', html: ICON.edit, onclick: () => editUser(wrap, item) }) : null);
+    item.index != null && !S.busy ? h('button', { title: 'Edit', html: ICON.edit, onclick: () => editUser(wrap, item) }) : null,
+    branchButton(item));
   if (S.ui.chat_bubble === false) {
     // Open WebUI's non-bubble layout: avatar, name, then the text.
     wrap.className = 'msg flat';
@@ -1463,6 +1488,7 @@ function renderAssistant(item, isLast) {
     body.append(h('div', { class: 'actions' },
       text ? h('button', { title: 'Copy', html: ICON.copy, onclick: (e) => copyText(text, e.currentTarget) }) : null,
       isLast && !S.busy && canRegenerate() ? h('button', { title: 'Regenerate', html: ICON.redo, onclick: regenerate }) : null,
+      branchButton(item),
       item.tps > 0 && S.ui.show_usage !== false ? h('span', { class: 'msg-speed', title: 'Tokens per second' }, `${item.tps.toFixed(1)} tok/s`) : null));
   }
   return h('div', { class: 'msg assistant', role: 'group', 'aria-label': 'Reply' }, body);
