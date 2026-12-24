@@ -8,7 +8,6 @@
 //! told what went wrong. Elsewhere, as in the terminal, "climb" is the first model.
 
 use crate::agent::{wait_cancel, Sink};
-use crate::config::Config;
 use crate::proof::{self, Kind, Outcome, Proof};
 use crate::router::Router;
 use crate::tools::{self, ToolCtx};
@@ -46,9 +45,17 @@ impl Price {
     }
 }
 
+/// A model's name without the date of its version: "claude-haiku-4-5-20251001".
+pub fn undated(id: &str) -> &str {
+    match id.rsplit_once('-') {
+        Some((name, date)) if date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => id,
+    }
+}
+
 /// The list price of a Claude model, December 2026.
 fn claude_price(id: &str) -> Option<Price> {
-    let (input, output, cached) = match id {
+    let (input, output, cached) = match undated(id) {
         "claude-fable-5-2" => (8.0, 40.0, 0.2),
         "claude-fable-5-1" => (10.0, 50.0, 0.25),
         "claude-fable-5" => (10.0, 50.0, 1.0),
@@ -76,9 +83,11 @@ pub fn known_price(router: &Router, model: &str) -> Option<Price> {
 }
 
 /// What `calls` to `model` cost in dollars; None when its price isn't known.
-pub fn cost(cfg: &Config, router: &Router, model: &str, calls: &[Usage]) -> Option<f64> {
+pub fn cost(router: &Router, model: &str, calls: &[Usage]) -> Option<f64> {
     let target = router.canonical(model).ok()?;
-    let own = cfg.prices.get(model).or_else(|| cfg.prices.get(&target)).copied();
+    // A price can also be set for an alias of the model that answered.
+    let alias = || router.prices.iter().find(|(name, _)| router.canonical(name).is_ok_and(|c| c == target)).map(|(_, p)| p);
+    let own = router.prices.get(model).or_else(|| router.prices.get(&target)).or_else(alias).copied();
     let price = own.or_else(|| known_price(router, model))?;
     let cached = price.cached.unwrap_or(price.input / 10.0);
     let call = |u: &Usage| {
@@ -88,7 +97,7 @@ pub fn cost(cfg: &Config, router: &Router, model: &str, calls: &[Usage]) -> Opti
             + u.cache_read_tokens as f64 * cached
             + u.output_tokens as f64 * price.output;
         // Claude Haiku 5.5 costs five times as much for a long prompt.
-        let long = own.is_none() && target.ends_with("/claude-haiku-5-5") && u.input_tokens > 100_000;
+        let long = own.is_none() && undated(&target).ends_with("/claude-haiku-5-5") && u.input_tokens > 100_000;
         dollars / 1e6 * if long { 5.0 } else { 1.0 }
     };
     Some(calls.iter().map(call).sum())
@@ -140,12 +149,12 @@ pub struct Climb {
 
 impl Climb {
     /// `last`: the calls of the attempt that was kept.
-    pub fn new(cfg: &Config, router: &Router, ladder: &[String], attempts: Vec<Attempt>, last: &[Usage], start: usize, end: usize) -> Climb {
+    pub fn new(router: &Router, ladder: &[String], attempts: Vec<Attempt>, last: &[Usage], start: usize, end: usize) -> Climb {
         let top = ladder.last().cloned().unwrap_or_default();
         // The best guess for the top model: the same tokens at its price.
         let spent: Option<f64> = attempts.iter().map(|a| a.cost).sum();
         let good = attempts.last().is_some_and(|a| a.model != top && matches!(a.ended, Ended::Passed | Ended::Answered | Ended::Unchecked));
-        let saved = if good { cost(cfg, router, &top, last).zip(spent).map(|(t, s)| t - s).filter(|d| *d > 0.0) } else { None };
+        let saved = if good { cost(router, &top, last).zip(spent).map(|(t, s)| t - s).filter(|d| *d > 0.0) } else { None };
         Climb { start, end, attempts, top, saved }
     }
 }
@@ -227,6 +236,7 @@ pub fn note(model: &str, v: &Verdict) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
 
     fn setup() -> (Config, Router) {
         let cfg: Config = toml::from_str(
@@ -272,26 +282,27 @@ mod tests {
 
     #[test]
     fn costs() {
-        let (cfg, r) = setup();
+        let (_, r) = setup();
         let near = |a: Option<f64>, b: f64| assert!((a.unwrap() - b).abs() < 1e-9, "{a:?} is not {b}");
         let call = |input_tokens, cache_read_tokens, cache_write_tokens, output_tokens| Usage { input_tokens, output_tokens, cache_read_tokens, cache_write_tokens };
-        near(cost(&cfg, &r, "claude/claude-opus-5-5", &[call(50_000, 40_000, 0, 15_000)]), 0.04 + 0.008 + 0.30);
-        near(cost(&cfg, &r, "claude/claude-opus-5-5", &[call(10_000, 0, 10_000, 0)]), 0.05);
-        near(cost(&cfg, &r, "far/big", &[call(1_000_000, 500_000, 0, 0)]), 5.5);
-        near(cost(&cfg, &r, "small", &[call(1_000_000, 0, 0, 9)]), 0.0);
-        assert_eq!(cost(&cfg, &r, "far/unknown", &[call(1, 0, 0, 1)]), None);
+        near(cost(&r, "claude/claude-opus-5-5", &[call(50_000, 40_000, 0, 15_000)]), 0.04 + 0.008 + 0.30);
+        near(cost(&r, "claude/claude-opus-5-5", &[call(10_000, 0, 10_000, 0)]), 0.05);
+        near(cost(&r, "far/big", &[call(1_000_000, 500_000, 0, 0)]), 5.5);
+        near(cost(&r, "small", &[call(1_000_000, 0, 0, 9)]), 0.0);
+        assert_eq!(cost(&r, "far/unknown", &[call(1, 0, 0, 1)]), None);
+        near(cost(&r, "claude/claude-opus-5-5-20261101", &[call(1_000_000, 0, 0, 0)]), 4.0);
         // Each call is priced by its own length.
         let haiku = "claude/claude-haiku-5-5";
-        near(cost(&cfg, &r, haiku, &[call(100_000, 0, 0, 0), call(100_001, 0, 0, 0)]), 0.01 + 0.0500005);
+        near(cost(&r, haiku, &[call(100_000, 0, 0, 0), call(100_001, 0, 0, 0)]), 0.01 + 0.0500005);
     }
 
     #[test]
     fn savings_count_the_failed_attempts() {
-        let (cfg, r) = setup();
+        let (_, r) = setup();
         let ladder = r.ladder("climb");
         let attempt = |model: &str, ended, cost| Attempt { model: model.into(), ended, why: String::new(), cost };
         let calls = [Usage { input_tokens: 1_000_000, ..Default::default() }];
-        let saved = |attempts| Climb::new(&cfg, &r, &ladder, attempts, &calls, 0, 1).saved;
+        let saved = |attempts| Climb::new(&r, &ladder, attempts, &calls, 0, 1).saved;
         let (sonnet, opus) = ("claude/claude-sonnet-5-5", "claude/claude-opus-5-5");
         assert_eq!(saved(vec![attempt("small", Ended::Failed, Some(0.5)), attempt(sonnet, Ended::Passed, Some(2.0))]), Some(1.5));
         assert_eq!(saved(vec![attempt("small", Ended::Failed, Some(3.0)), attempt(sonnet, Ended::Passed, Some(2.0))]), None, "it cost more");

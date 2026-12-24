@@ -5,6 +5,7 @@
 use crate::config::Config;
 use crate::permissions::PendingMap;
 use crate::router::Router;
+use crate::spending;
 use crate::tools::RouterHandle;
 use crate::types::{Block, Event, Message, Request, Role, StopReason};
 use crate::webui;
@@ -237,7 +238,7 @@ async fn chat(State(st): State<Shared>, _headers: HeaderMap, Json(body): Json<Va
     if !body["stream"].as_bool().unwrap_or(false) {
         let cancel = AtomicBool::new(false);
         let req = Request { system: &system, messages: &messages, tools: &[], max_tokens, params: None, cache };
-        return match router.complete(&model, &req, &mut |_| {}, &cancel).await {
+        return match spending::scope("api", router.complete(&model, &req, &mut |_| {}, &cancel)).await {
             Ok(c) => {
                 let text: String = Message { role: Role::Assistant, content: c.blocks }.text();
                 Json(json!({
@@ -280,7 +281,7 @@ async fn chat(State(st): State<Shared>, _headers: HeaderMap, Json(body): Json<Va
             _ => {}
         };
         let result = tokio::select! {
-            r = router.complete(&model_c, &req, &mut on, &cancel) => r,
+            r = spending::scope("api", router.complete(&model_c, &req, &mut on, &cancel)) => r,
             _ = tx.closed() => return, // the client went away: stop the model too
         };
         match result {

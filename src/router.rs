@@ -4,6 +4,7 @@
 use crate::climb;
 use crate::config::Config;
 use crate::providers::{Provider, ProviderError};
+use crate::spending;
 use crate::types::{Completion, Event, OnEvent, Request};
 use anyhow::{anyhow, bail, Result};
 use std::collections::BTreeMap;
@@ -17,6 +18,8 @@ pub struct Router {
     pub fallbacks: BTreeMap<String, Vec<String>>,
     /// The models that "climb" tries, cheapest first.
     pub climb: Vec<String>,
+    /// Prices that were set, in dollars per million tokens (see climb.rs).
+    pub prices: BTreeMap<String, climb::Price>,
     pub retries: u32,
 }
 
@@ -31,6 +34,7 @@ impl Router {
             aliases: cfg.aliases.clone(),
             fallbacks: cfg.fallbacks.clone(),
             climb: cfg.climb.models.clone(),
+            prices: cfg.prices.clone(),
             retries: cfg.retries,
         })
     }
@@ -124,6 +128,10 @@ impl Router {
         on: &mut OnEvent<'_>,
         cancel: &AtomicBool,
     ) -> Result<Completion> {
+        // Checked before every call, so that a long reply stops here too.
+        if let Some(why) = spending::refusal() {
+            bail!(why);
+        }
         let chain = self.route(spec)?;
         let mut last_err = None;
         // The failed attempt had already streamed part of a reply.
@@ -141,8 +149,11 @@ impl Router {
                 if std::mem::take(&mut dirty) {
                     on(Event::Restart);
                 }
+                // Books itself when it is dropped, however the attempt ends.
+                let call = spending::Call::new(self, if i == 0 { spec } else { target }, target);
                 let mut tap = |e: Event<'_>| {
                     dirty |= matches!(e, Event::Text(_) | Event::Thinking(_));
+                    call.begin();
                     on(e)
                 };
                 // Dropping the request closes the connection, so Stop also works
@@ -152,7 +163,10 @@ impl Router {
                     _ = cancelled(cancel) => bail!("cancelled"),
                 };
                 match result {
-                    Ok(c) => return Ok(c),
+                    Ok(c) => {
+                        call.answered(&c);
+                        return Ok(c);
+                    }
                     Err(ProviderError::Cancelled) => bail!("cancelled"),
                     Err(ProviderError::Fatal(m)) => {
                         last_err = Some(anyhow!("{target}: {m}"));
@@ -246,6 +260,36 @@ mod tests {
             .await;
         assert!(res.is_ok(), "{:?}", res.err());
         assert_eq!(shown, "whole");
+    }
+
+    #[tokio::test]
+    async fn calls_are_booked_to_the_model_that_answered() {
+        let half = "data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n";
+        let full = "data: {\"choices\":[{\"delta\":{\"content\":\"whole\"}}],\"usage\":{\"prompt_tokens\":1000000,\"completion_tokens\":0}}\n\ndata: [DONE]\n\n";
+        let mut r = serve(vec![half, full, full]).await;
+        r.retries = 0;
+        r.fallbacks.insert("a/m".into(), vec!["a/other".into()]);
+        r.aliases.insert("cheap".into(), "a/other".into());
+        r.prices.insert("a/m".into(), climb::Price { input: 5.0, output: 5.0, cached: None });
+        r.prices.insert("cheap".into(), climb::Price { input: 2.0, output: 2.0, cached: None });
+        let dir = std::env::temp_dir().join(format!("lumen-test-booked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let msgs = vec![crate::types::Message::user_text("hi")];
+        let req = Request { system: "", messages: &msgs, tools: &[], max_tokens: 16, params: None, cache: false };
+        let cancel = AtomicBool::new(false);
+        // The first model breaks off, so the other one answers; then it is asked directly.
+        spending::scope_in(dir.clone(), "c_1", r.complete("a/m", &req, &mut |_| {}, &cancel)).await.unwrap();
+        spending::scope_in(dir.clone(), "c_2", r.complete("a/other", &req, &mut |_| {}, &cancel)).await.unwrap();
+        let m = spending::month(&dir, &spending::this_month());
+        let seen: Vec<_> = m.models.iter().map(|(k, s)| (k.as_str(), s.calls, s.uncounted, s.usd)).collect();
+        assert_eq!(seen, [("a/m", 1, 1, 0.0), ("a/other", 2, 0, 4.0)]);
+
+        // At the limit nothing is asked any more.
+        spending::set_limit(&dir, Some(spending::Limit { dollars: 4.0, stop: true })).unwrap();
+        let no = spending::scope_in(dir.clone(), "c_1", r.complete("a/m", &req, &mut |_| {}, &cancel)).await;
+        assert!(no.unwrap_err().to_string().contains("limit is reached"));
+        assert_eq!(spending::month(&dir, &spending::this_month()).total.calls, 3);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn router() -> Router {

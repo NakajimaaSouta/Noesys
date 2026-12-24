@@ -34,6 +34,7 @@ const ICON = {
   redo: '<svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg>',
   more: '<svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/></svg>',
   spin: '<svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 9 9"/></svg>',
+  left: '<svg viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg>',
   chev: '<svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>',
   pin: '<svg viewBox="0 0 24 24"><path d="M9 4h6l-1 5 4 4H6l4-4zM12 13v7"/></svg>',
   trash: '<svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>',
@@ -43,6 +44,7 @@ const ICON = {
   note: '<svg viewBox="0 0 24 24"><path d="M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v8l-6 6H6a2 2 0 0 1-2-2zM20 14h-4a2 2 0 0 0-2 2v4"/></svg>',
   code: '<svg viewBox="0 0 24 24"><path d="m8 8-4 4 4 4M16 8l4 4-4 4M13.5 5l-3 14"/></svg>',
   diff: '<svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M12 7v6M9 10h6M9 16h6"/></svg>',
+  coins: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M15 9.2C14.5 8 13.4 7.5 12 7.5c-1.7 0-3 .8-3 2.2 0 3 6 1.6 6 4.6 0 1.4-1.3 2.2-3 2.2-1.5 0-2.7-.6-3.2-1.8M12 5.5v13"/></svg>',
   climb: '<svg viewBox="0 0 24 24"><path d="M3 20h5v-5h5v-5h5V5h3"/></svg>',
   shield: '<svg viewBox="0 0 24 24"><path d="M12 3 5 6v6c0 4.5 3 7.7 7 9 4-1.3 7-4.5 7-9V6z"/></svg>',
   brain: '<svg viewBox="0 0 24 24"><path d="M9 4a3 3 0 0 0-3 3 3 3 0 0 0-2 5 3 3 0 0 0 2 5 3 3 0 0 0 6 1V5a3 3 0 0 0-3-1zM15 4a3 3 0 0 1 3 3 3 3 0 0 1 2 5 3 3 0 0 1-2 5 3 3 0 0 1-6 1"/></svg>',
@@ -1396,7 +1398,7 @@ function renderClimb(c) {
   if (c.checking) title = h('span', {}, 'Checking the work of ', name(c.model), ': ', h('code', {}, c.checking));
   else if (c.model) title = h('span', {}, c.attempts.length ? 'Moved up to ' : 'Starting with ', name(c.model));
   else if (!kept) title = 'No model answered';
-  else if (kept.ended === 'failed') title = 'No model on the list passed the tests';
+  else if (kept.ended === 'failed') title = kept.model === c.top ? 'No model on the list passed the tests' : h('span', {}, 'Stopped at ', name(kept.model), ', tests fail');
   else if (kept.ended === 'error') title = 'No model on the list could answer';
   else if (kept.ended === 'stopped') title = h('span', {}, 'Stopped at ', name(kept.model));
   else title = h('span', {}, c.attempts.length > 1 ? 'Moved up to ' : 'Answered by ', name(kept.model),
@@ -2108,6 +2110,7 @@ function setBusy(b, noStop) {
   renderStatus();
   renderQueue();
   updateSend();
+  if (!b) refreshBudget();
 }
 
 /// While a reply runs, Send appears next to Stop once there is something to add.
@@ -2418,6 +2421,7 @@ const TABS = [
   { k: 'skills', label: 'Skills', icon: 'bolt', keys: 'skill slash command skill.md claude instructions', render: skillsTab },
   { k: 'mcp', label: 'MCP', icon: 'plug', keys: 'mcp model context protocol server tools connector integration npx', render: mcpTab },
   { k: 'chats', label: 'Chats', icon: 'chat', keys: 'import export archive archived delete', render: chatsTab },
+  { k: 'spending', label: 'Spending', icon: 'coins', keys: 'cost price money dollars usage budget monthly limit tokens', render: spendingTab },
   { k: 'account', label: 'Account', icon: 'user', keys: 'profile name avatar photo username backup restore export import move api key endpoint sign out', render: accountTab },
   { k: 'about', label: 'About', icon: 'info', keys: 'version shortcuts keyboard files', render: aboutTab },
 ];
@@ -3015,7 +3019,7 @@ function accountTab(el, m) {
       h('div', { class: 'st-help', style: 'margin-top:8px' }, 'A local profile: no account or password, and nothing leaves this computer. Change your name whenever you like.')),
     hr(),
     section('Backup',
-      h('div', { class: 'st-help', style: 'margin-bottom:10px' }, 'One .zip file with everything of yours: chats with their images, generated images, projects, profile and settings, memory, skills, MCP servers and connections. Use it to keep a copy or to move Lumen to another computer.'),
+      h('div', { class: 'st-help', style: 'margin-bottom:10px' }, 'One .zip file with everything of yours: chats with their images, generated images, projects, profile and settings, memory, skills, MCP servers, connections and spending. Use it to keep a copy or to move Lumen to another computer.'),
       h('label', { class: 'check-row' }, withKeys, h('span', {}, 'Include API keys and tokens')),
       h('div', { class: 'st-help', style: 'margin:2px 0 0 24px' }, 'Only for a file you keep safe. Without them, a restore keeps the keys already on that computer.'),
       h('div', { style: 'display:flex;gap:8px;margin-top:10px;flex-wrap:wrap' }, backupBtn,
@@ -4078,6 +4082,120 @@ function bind() {
   matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => { if (S.ui.theme === 'system') setTheme('system'); });
 }
 
+// ------------------------------------------------------------------ spending
+
+/// Say above the message box that the monthly limit is reached.
+function showBudget(s) {
+  const el = $('#budget');
+  el.hidden = !(s && s.over);
+  if (el.hidden) return;
+  el.className = s.stop ? 'stop' : '';
+  el.textContent = s.problem || `Monthly spending limit reached: about ${money(s.spent)} of ${money(s.dollars)}.` + (s.stop ? ' New messages are refused. Click to change the limit.' : '');
+  el.onclick = () => openSettings('spending');
+}
+
+let budgetAsked = 0;
+async function refreshBudget() {
+  const mine = ++budgetAsked;
+  let s;
+  // A limit that can't be read stops everything, so say that too.
+  try { s = await api('/api/spending/limit'); } catch (e) { s = { over: /spending limit/.test(e.message), stop: true, problem: e.message }; }
+  if (mine === budgetAsked) showBudget(s);
+}
+
+const monthName = (m) => new Date(+m.slice(0, 4), +m.slice(5) - 1, 1).toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
+
+async function spendingTab(el, m, month = '') {
+  let v, limit = null, problem = '';
+  try { v = await api('/api/spending?month=' + month); } catch (e) { el.replaceChildren(h('div', { class: 'error-box' }, e.message)); return; }
+  try { limit = await api('/api/spending/limit'); } catch (e) { problem = e.message; }
+  const again = () => spendingTab(el, m, v.month);
+  const i = v.months.indexOf(v.month);
+  const step = (icon, label, to) => h('button', { class: 'icon-btn sm', type: 'button', title: label, 'aria-label': label, disabled: !v.months[to], html: icon, onclick: () => spendingTab(el, m, v.months[to]) });
+  const select = selectEl(v.month, v.months.map((x) => [x, monthName(x)]), (x) => spendingTab(el, m, x));
+  select.setAttribute('aria-label', 'Month');
+
+  const { total } = v;
+  const missing = [
+    total.unpriced ? `${plural(total.unpriced, 'call')} had no known price, so the real total is higher.` : '',
+    total.uncounted ? `${plural(total.uncounted, 'call')} ended without a token count (stopped or cut off, or the provider doesn't report it), so ${total.uncounted === 1 ? 'its cost is' : 'their costs are'} not known.` : '',
+  ].filter(Boolean);
+
+  // --- the limit: saved at once
+  const save = async (dollars, stop) => {
+    try {
+      limit = await api('/api/spending/limit', { method: 'PUT', body: { dollars, stop } });
+      showBudget(limit);
+    } catch (e) { toast(e.message, true); }
+    if (el.isConnected) again();
+  };
+  const amount = h('input', { class: 'st-input usd', value: limit ? limit.dollars : '', placeholder: 'No limit', 'aria-label': 'Monthly limit in dollars', inputmode: 'decimal', autocomplete: 'off' });
+  const what = selectEl(limit && limit.stop ? 'stop' : 'warn', [['warn', 'Warn'], ['stop', 'Stop']], () => { if (limit) save(limit.dollars, what.value === 'stop'); });
+  what.setAttribute('aria-label', 'When the limit is reached');
+  amount.onchange = () => {
+    const text = amount.value.trim().replace(/^\$/, '').replace(',', '.');
+    const n = Number(text);
+    if (text && !(n > 0)) { toast('Write the limit as a number of dollars, such as 20', true); amount.value = limit ? limit.dollars : ''; return; }
+    save(text ? n : null, what.value === 'stop');
+  };
+
+  // --- bars
+  const models = Object.entries(v.models).sort(([, a], [, b]) => b.usd - a.usd || b.calls - a.calls);
+  const most = Math.max(...models.map(([, s]) => s.usd), 0);
+  const width = (part, all) => `width:${all > 0 ? Math.min(100, (part / all) * 100) : 0}%`;
+  const askPrice = async (name) => {
+    const text = await prompt2('Price of ' + shortModel(name), 'Dollars per million input and output tokens', '', 'Two numbers, such as 0.5 / 2. Counts from the next call on.');
+    if (text == null) return;
+    const [input, output, more] = text.split(/[\s/;]+/).filter(Boolean).map((x) => Number(x.replace(/^\$/, '').replace(',', '.')));
+    if (!(input >= 0 && output >= 0) || more !== undefined) { toast('Write two numbers, such as 0.5 / 2', true); return; }
+    try { await api('/api/settings', { method: 'PUT', body: { prices: { [name]: { input, output } } } }); toast('Price saved'); } catch (e) { toast(e.message, true); }
+    if (el.isConnected) again();
+  };
+  const modelRow = ([name, s]) => {
+    const t = s.tokens, unknown = s.unpriced + s.uncounted;
+    return h('div', { class: 'sp-model' },
+      h('div', { class: 'top' }, h('span', { class: 'name', title: name }, name),
+        s.unpriced && !v.priced.includes(name) ? h('button', { class: 'pill-btn', type: 'button', onclick: () => askPrice(name) }, 'Set price') : null,
+        h('span', { class: 'usd' }, unknown === s.calls ? 'unknown' : money(s.usd))),
+      h('div', { class: 'sp-bar' }, h('i', { style: width(s.usd, most) })),
+      h('div', { class: 'st-help' }, [plural(s.calls, 'call'), `${fmtN(t.input_tokens)} tokens in${t.cache_read_tokens ? ` (${fmtN(t.cache_read_tokens)} from the cache)` : ''}`, `${fmtN(t.output_tokens)} out`, unknown ? `${unknown} not in the amount` : ''].filter(Boolean).join(' · ')));
+  };
+  const count = new Date(+v.month.slice(0, 4), +v.month.slice(5), 0).getDate();
+  const days = Array.from({ length: count }, (_, k) => {
+    const date = `${v.month}-${String(k + 1).padStart(2, '0')}`;
+    return { n: k + 1, date, ...(v.days[date] || { usd: 0, calls: 0 }) };
+  });
+  const top = Math.max(...days.map((d) => d.usd));
+  const dayBar = (d) => {
+    const label = `${new Date(d.date + 'T12:00').toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}: ${money(d.usd)}, ${plural(d.calls, 'call')}`;
+    return h('div', { class: 'sp-day', role: 'listitem', title: label, 'aria-label': label }, d.usd > 0 ? h('i', { style: `height:${Math.max(2, (d.usd / top) * 100)}%` }) : null);
+  };
+
+  el.replaceChildren(
+    section(null,
+      h('div', { class: 'st-row' }, select, h('span', {}, step(ICON.left, 'Earlier month', i + 1), step(ICON.chev, 'Later month', i - 1))),
+      h('div', { class: 'sp-total' }, 'about ' + money(total.usd)),
+      h('div', { class: 'st-help' }, `Estimated, ${plural(total.calls, 'model call')}`),
+      ...missing.map((t) => h('div', { class: 'st-help sp-missing' }, t))),
+    hr(),
+    section('Monthly Limit',
+      problem ? h('div', { class: 'error-box' }, problem) : null,
+      row('Limit in dollars', amount),
+      row('When it is reached', what, 'Warn shows a line above the message box. Stop refuses new messages until you raise the limit or the month ends; a running reply stops before its next step and keeps what it has done.'),
+      limit ? h('div', {}, h('div', { class: 'sp-bar' + (limit.over ? (limit.stop ? ' stop' : ' warn') : '') }, h('i', { style: width(limit.spent, limit.dollars) })),
+        h('div', { class: 'st-help' }, `About ${money(limit.spent)} of ${money(limit.dollars)} this month${limit.over ? ': limit reached' : ''}. Calls without a known price don't count.`)) : null),
+    hr(),
+    section('By Day', total.usd > 0 ? h('div', {},
+      h('div', { class: 'st-help' }, `Most in one day: ${money(top)}`),
+      h('div', { class: 'sp-days', role: 'list' }, days.map(dayBar)),
+      h('div', { class: 'sp-axis', 'aria-hidden': 'true' }, days.map((d) => h('span', {}, d.n === 1 || (d.n % 5 === 0 && d.n < count - 2) || d.n === count ? String(d.n) : '')))) : h('div', { class: 'st-help' }, 'Nothing to show for this month.')),
+    hr(),
+    section('By Model', models.length ? h('div', {}, models.map(modelRow)) : h('div', { class: 'st-help' }, 'No model calls this month.')),
+    hr(),
+    h('div', { class: 'st-help' }, 'All amounts are estimates: the tokens the provider reported, at the list price or the price you set, when the call was made. Your provider\'s bill is what counts. Generated images are not included: Lumen can\'t price them. '
+      + 'Counts chats, Climb, sub-agents, summaries, titles, the terminal and the API. Deleting chats doesn\'t change it. Kept in ~/.lumen/usage, without any message text.'));
+}
+
 async function boot() {
   if (innerWidth <= 860) document.body.classList.add('sb-closed');
   S.ui = { ...UI_DEFAULTS, theme: localStorage.getItem('lumen.theme') || 'dark' };
@@ -4088,6 +4206,7 @@ async function boot() {
   if (S.info.auth_required && !S.token) await askToken();
   try { S.ui = { ...S.ui, ...(await api('/api/ui-settings')) }; } catch { /* keep defaults */ }
   applyUi();
+  refreshBudget();
   // A name set before profiles existed counts as a profile.
   if (!S.ui.profile_done && (!S.ui.name || S.ui.name === 'User')) await showWelcome();
   updateHint();

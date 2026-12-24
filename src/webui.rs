@@ -54,6 +54,7 @@ mod memory;
 mod mcp;
 mod backup;
 mod search;
+mod spending;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ChatMeta {
@@ -357,6 +358,7 @@ pub fn routes() -> axum::Router<Shared> {
         .merge(mcp::routes())
         .merge(search::routes())
         .merge(backup::routes())
+        .merge(spending::routes())
 }
 
 // ---------------------------------------------------------------- UI settings
@@ -1304,6 +1306,7 @@ async fn generate_image(State(st): State<Shared>, UrlPath(id): UrlPath<String>, 
     if prompt.is_empty() {
         return err(StatusCode::BAD_REQUEST, "describe the image to generate");
     }
+    tri!(check_limit());
     let settings = crate::images::GenSettings::load();
     if let Err(e) = settings.ready() {
         return err(StatusCode::BAD_REQUEST, e.to_string());
@@ -1484,7 +1487,7 @@ async fn compact(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -> Resp
         return err(StatusCode::BAD_REQUEST, "this chat is too short to compact");
     }
     refresh_config(&st, &mut agent);
-    if let Err(e) = agent.compact(None).await {
+    if let Err(e) = crate::spending::scope(&id, agent.compact(None)).await {
         return match h.cancel.load(Ordering::SeqCst) {
             true => err(StatusCode::CONFLICT, "Stopped. The chat was not changed."),
             false => err(StatusCode::BAD_GATEWAY, format!("could not compact the chat: {e:#}")),
@@ -1682,8 +1685,14 @@ async fn generate_title(router: Arc<Router>, model: &str, user: &str, answer: &s
     }
 }
 
+/// Refuse something new when the monthly limit is reached and set to stop.
+fn check_limit() -> Result<(), Response> {
+    crate::spending::blocked().map_or(Ok(()), |why| Err(err(StatusCode::PAYMENT_REQUIRED, why)))
+}
+
 async fn send(State(st): State<Shared>, UrlPath(id): UrlPath<String>, Json(b): Json<SendBody>) -> Response {
     let images = tri!(image_blocks(&b.text, &b.images));
+    tri!(check_limit());
     let h = tri!(get_chat(&st, &id).await);
     if h.busy.swap(true, Ordering::SeqCst) {
         return err(StatusCode::CONFLICT, "this chat is already answering");
@@ -1703,12 +1712,13 @@ async fn send(State(st): State<Shared>, UrlPath(id): UrlPath<String>, Json(b): J
     let rx = h.subscribe().expect("live turn");
     tokio::spawn(async move {
         let _turn = turn;
-        let mut answered = answer(&st, &h, &id, &b.text, images, b.rewind_to).await;
+        let mut answered = crate::spending::scope(&id, answer(&st, &h, &id, &b.text, images, b.rewind_to)).await;
         // Then what the user wrote meanwhile. After a Stop or an error it waits.
-        while answered {
+        // At the spending limit it waits as well: it is new.
+        while answered && crate::spending::blocked().is_none() {
             let Some(m) = h.next_or_close() else { break };
             h.emit_user(&m.text, &m.images, None, true);
-            answered = answer(&st, &h, &id, &m.text, to_blocks(&m.images), None).await;
+            answered = crate::spending::scope(&id, answer(&st, &h, &id, &m.text, to_blocks(&m.images), None)).await;
         }
     });
     sse(rx)
@@ -1724,7 +1734,7 @@ struct Joined {
 
 /// Run the turn with one model after the other until one's work passes the tests.
 async fn climb_up(h: &Arc<ChatHandle>, agent: &mut Agent, ladder: &[String], system: &str, text: &str, images: Vec<Block>, joined: &Mutex<Joined>) -> anyhow::Result<String> {
-    let (cfg, router) = (agent.ctx.config.clone(), agent.ctx.router());
+    let router = agent.ctx.router();
     let mut attempts: Vec<Attempt> = Vec::new();
     let mut notes = String::new();
     let result = loop {
@@ -1740,15 +1750,20 @@ async fn climb_up(h: &Arc<ChatHandle>, agent: &mut Agent, ladder: &[String], sys
             return result; // no model was asked: a broken skill, for example
         }
         let stopped = || h.cancel.load(Ordering::SeqCst);
+        // No other model could be asked then, so this one's work stays.
+        let at_limit = crate::spending::blocked();
         let verdict = match &result {
             Ok(_) => climb::check(&agent.ctx, &agent.sink, |command| h.emit(json!({"type": "climb_check", "command": command}))).await,
-            Err(_) if stopped() => climb::Verdict { ended: Ended::Stopped, why: String::new(), output: String::new() },
+            Err(_) if stopped() || at_limit.is_some() => climb::Verdict { ended: Ended::Stopped, why: String::new(), output: String::new() },
             Err(e) => climb::Verdict { ended: Ended::Error, why: format!("{e:#}"), output: String::new() },
         };
-        let cost = climb::cost(&cfg, &router, &model, &agent.calls);
+        let cost = climb::cost(&router, &model, &agent.calls);
         attempts.push(Attempt { model: model.clone(), ended: verdict.ended, why: verdict.why.clone(), cost });
         let next = matches!(verdict.ended, Ended::Failed | Ended::Error) && attempts.len() < ladder.len() && !stopped();
-        if !next {
+        if let Some(why) = at_limit.as_ref().filter(|_| next) {
+            h.emit(json!({"type": "notice", "text": why}));
+        }
+        if !next || at_limit.is_some() {
             break result;
         }
         let problems = agent.ctx.changes.lock().unwrap().as_mut().map(|r| r.rollback()).unwrap_or_default();
@@ -1764,7 +1779,7 @@ async fn climb_up(h: &Arc<ChatHandle>, agent: &mut Agent, ladder: &[String], sys
         }
     };
     let end = agent.messages.len().saturating_sub(1);
-    agent.climbs.push(Climb::new(&cfg, &router, ladder, attempts, &agent.calls, agent.turn_start, end));
+    agent.climbs.push(Climb::new(&router, ladder, attempts, &agent.calls, agent.turn_start, end));
     agent.set_model(climb::NAME.into());
     result
 }

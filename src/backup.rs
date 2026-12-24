@@ -1,6 +1,6 @@
 //! Backup and restore of everything that is the user's in ~/.lumen: chats (with
 //! their images), generated images, projects, settings and profile, memory,
-//! skills, MCP servers, connections and terminal sessions, as one .zip file.
+//! skills, MCP servers, connections, terminal sessions and spending, as one .zip file.
 //!
 //! API keys and tokens are replaced by a placeholder unless the user asks to
 //! include them; restoring such a backup keeps the keys this computer already has.
@@ -18,7 +18,7 @@ const MAX_UNPACKED: u64 = 8 * 1024 * 1024 * 1024;
 /// What a backup holds, relative to ~/.lumen. Files that hold secrets are
 /// handled by `redact` / `unredact`.
 const FILES: &[&str] = &["config.toml", "webui.toml", "LUMEN.md", "ORION.md", "memory.json", "mcp.json", "skills.json"];
-const DIRS: &[&str] = &["webui", "skills", "sessions"];
+const DIRS: &[&str] = &["webui", "skills", "sessions", "usage"];
 
 fn home() -> PathBuf {
     crate::config::home_dir()
@@ -193,7 +193,7 @@ pub fn create(include_secrets: bool) -> Result<(Vec<u8>, Summary)> {
 }
 
 /// Unpack a backup into ~/.lumen. Files in the backup replace those with the
-/// same name; everything else stays. The current data is saved first to
+/// same name (the months of the spending ledger are merged); everything else stays. The current data is saved first to
 /// ~/.lumen/backups/before-restore-<time>.zip.
 pub fn restore(data: &[u8]) -> Result<(Summary, PathBuf)> {
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(data)).context("this is not a .zip file")?;
@@ -242,6 +242,11 @@ pub fn restore(data: &[u8]) -> Result<(Summary, PathBuf)> {
         let mut buf = Vec::with_capacity(f.size() as usize);
         f.read_to_end(&mut buf)?;
         let dest = base.join(rel);
+        if rel.starts_with("usage/") && rel.ends_with(".jsonl") {
+            crate::spending::restore(&dest, &buf)?;
+            bytes += buf.len() as u64;
+            continue;
+        }
         if has_secrets(rel) {
             if let Ok(mut v) = parse(rel, &buf) {
                 let current = std::fs::read(&dest).ok().and_then(|c| parse(rel, &c).ok());
@@ -280,7 +285,7 @@ mod tests {
         unredact(&mut v, Some(&current));
         assert_eq!(v["providers"]["openai"]["api_key"], "sk-here");
         assert!(v["mcpServers"]["gh"]["env"].get("GITHUB_TOKEN").is_none());
-        assert!(allowed("webui/chats/a.json") && allowed("memory.json"));
+        assert!(allowed("webui/chats/a.json") && allowed("memory.json") && allowed("usage/2026-12.jsonl"));
         assert!(!allowed("target/x") && !allowed("desktop/webview/x"));
     }
 }

@@ -20,6 +20,7 @@ mod router;
 mod server;
 mod session;
 mod skills;
+mod spending;
 mod tools;
 mod types;
 mod ui;
@@ -240,7 +241,7 @@ async fn run() -> Result<()> {
             prompt
         };
         repl::BUSY.store(true, std::sync::atomic::Ordering::Relaxed);
-        let ok = repl::run_turn_reporting(&mut agent, prompt).await;
+        let ok = spending::scope("terminal", repl::run_turn_reporting(&mut agent, prompt)).await;
         let s = session::Session {
             id: session_id,
             cwd: cwd.display().to_string(),
@@ -256,7 +257,7 @@ async fn run() -> Result<()> {
         return Ok(());
     }
 
-    repl::repl(agent, session_id).await
+    spending::scope("terminal", repl::repl(agent, session_id)).await
 }
 
 fn make_ctx(cwd: &std::path::Path, cfg: &Arc<Config>, router: &Arc<router::Router>, interactive: bool) -> Arc<tools::ToolCtx> {
