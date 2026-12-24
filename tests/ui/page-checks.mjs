@@ -634,6 +634,71 @@ export const pageChecks = {
     deepEqual(r.empty, []);
   },
 
+  async 'Spending from the page'({ page, api, home }) {
+    const line = (day, model, input_tokens, usd) => JSON.stringify({ at: `2020-02-${day}T12:00:00.000+00:00`, model, chat: 'c_old', input_tokens, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, usd });
+    fs.mkdirSync(path.join(home, 'usage'), { recursive: true });
+    fs.writeFileSync(path.join(home, 'usage', '2020-02.jsonl'), [line('03', 'far/big', 5000, null), line('03', 'mock/m2', 10, 3), line('29', 'mock/m1', 10, 1.5), line('29', 'mock/m1', 0, null)].join('\n') + '\n');
+    await api.call('/api/connections/far', 'PUT', { kind: 'openai', base_url: 'https://example.invalid/v1', models: [] });
+    try {
+      const r = await page.run(async () => {
+        const text = () => $('.st-pane').innerText;
+        await T.open(await T.chat('hello'));
+        openSettings('spending');
+        await T.until(() => $('.sp-total'), 'the tab');
+        const now = $('.sp-total').innerText;
+        const month = $('.st-pane select');
+        month.value = '2020-02';
+        month.dispatchEvent(new Event('change'));
+        await T.until(() => /4\.50/.test(text()), 'the old month');
+        const old = { total: $('.sp-total').innerText, missing: [...document.querySelectorAll('.sp-missing')].map((e) => e.innerText), days: document.querySelectorAll('.sp-day').length,
+          bars: [...document.querySelectorAll('.sp-day')].filter((d) => d.firstChild).map((d) => [d.title.replace(/^.*?: /, ''), d.firstChild.style.height]),
+          models: [...document.querySelectorAll('.sp-model .top')].map((e) => e.innerText.replace(/\s+/g, ' ')) };
+        T.button('.sp-model', 'Set price').click();
+        await T.until(() => $('.small-modal input'), 'the price dialog');
+        $('.small-modal input').value = '0.5 / 2';
+        $('.small-modal form').requestSubmit();
+        await T.until(() => !T.button('.sp-model', 'Set price'), 'the price');
+        const price = (await api('/api/spending?month=2020-02')).priced.includes('far/big');
+
+        const set = async (value, stop) => {
+          const el = $('.st-input.usd');
+          el.value = value;
+          el.dispatchEvent(new Event('change'));
+          await T.until(() => $('.st-input.usd') !== el, 'the limit ' + value);
+          if (stop === undefined) return;
+          const what = $('[aria-label="When the limit is reached"]');
+          what.value = stop;
+          what.dispatchEvent(new Event('change'));
+          await T.until(() => $('#budget').classList.contains('stop') === (stop === 'stop') && what !== $('[aria-label="When the limit is reached"]'), stop);
+        };
+        await set('$0.00001', 'stop');
+        const stopped = $('#budget').innerText;
+        $('.settings-modal [aria-label=Close]').click();
+        T.submit('keep this');
+        await T.until(() => $('.error-box') && !S.busy, 'the refusal');
+        const refused = { error: $('.error-box').innerText, input: $('#input').value };
+        $('#budget').click();
+        await T.until(() => $('.st-input.usd'), 'the tab again');
+        await set('');
+        await T.until(() => $('#budget').hidden, 'the line to go');
+        return { now, old, price, stopped, refused };
+      });
+      match(r.now, /^about \$0\.0/);
+      deepEqual(r.old, { total: 'about $4.50', days: 29,
+        missing: ['1 call had no known price, so the real total is higher.', "1 call ended without a token count (stopped or cut off, or the provider doesn't report it), so its cost is not known."],
+        bars: [['$3.00, 2 calls', '100%'], ['$1.50, 2 calls', '50%']],
+        models: ['mock/m2 $3.00', 'mock/m1 $1.50', 'far/big Set price unknown'] });
+      equal(r.price, true);
+      match(r.stopped, /limit reached: about \$0\.0\d+ of \$0\.00001\. New messages are refused/);
+      match(r.refused.error, /limit is reached/);
+      equal(r.refused.input, 'keep this');
+    } finally {
+      await api.call('/api/spending/limit', 'PUT', { dollars: null });
+      await api.call('/api/settings', 'PUT', { prices: { 'far/big': null } });
+      await api.call('/api/connections/far', 'DELETE');
+    }
+  },
+
   async 'A slow settings tab does not mix into another'({ page }) {
     const text = await page.run(async () => {
       T.rules.push([/GET \/api\/connections$/, { delay: 400 }]);

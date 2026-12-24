@@ -52,7 +52,7 @@ async function startLumen(name, mock) {
   const ws = path.join(root, name, 'ws');
   fs.mkdirSync(home, { recursive: true });
   fs.mkdirSync(ws);
-  fs.writeFileSync(path.join(home, 'config.toml'), `model = "mock/m1"\nfast_model = "mock/m1"\nretries = 1\n[providers.mock]\nkind = "openai"\nbase_url = "${mock.url}"\nmodels = ["m1", "m2"]\n[climb]\nmodels = ["mock/m1", "mock/m2"]\n[prices."mock/m1"]\ninput = 1\noutput = 2\n[prices."mock/m2"]\ninput = 10\noutput = 20\n`);
+  fs.writeFileSync(path.join(home, 'config.toml'), `model = "mock/m1"\nfast_model = "mock/m1"\nretries = 1\n[providers.mock]\nkind = "openai"\nbase_url = "${mock.url}"\nmodels = ["m1", "m2"]\n[fallbacks]\n"mock/gone" = ["mock/m2"]\n[climb]\nmodels = ["mock/m1", "mock/m2"]\n[prices."mock/m1"]\ninput = 1\noutput = 2\n[prices."mock/m2"]\ninput = 10\noutput = 20\n`);
   // No real keys: nothing here may reach a real provider.
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/_(API_KEY|TOKEN)$/i.test(k)));
   const port = await freePort();

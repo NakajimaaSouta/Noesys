@@ -90,7 +90,7 @@ local = "llamacpp/default"
 [climb]   # cheapest first; choose "Climb" in the web UI
 models = ["haiku", "sonnet", "opus"]
 
-[prices."groq/some-model"]   # dollars per million tokens, for Climb's cost estimate
+[prices."groq/some-model"]   # dollars per million tokens, for the cost estimates
 input = 0.5
 output = 0.8
 
@@ -169,9 +169,9 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
   optional photo); change both any time in *Settings → Account*. Nothing leaves this computer.
 - **Backup & restore** (*Settings → Account → Backup*): one `.zip` with chats and their
   images, generated images, projects, profile and settings, memory, skills, MCP servers,
-  connections and terminal sessions. API keys and tokens are left out unless you tick
+  connections, terminal sessions and spending. API keys and tokens are left out unless you tick
   *Include API keys and tokens*; restoring such a backup keeps the keys already on the
-  computer. Restore replaces files with the same name and first saves the current data
+  computer. Restore replaces files with the same name (calls in the spending ledger are added, not replaced) and first saves the current data
   to `~/.lumen/backups/before-restore-<time>.zip`. The welcome screen can restore too.
 - **Desktop app** (like Claude Desktop): `lumen app`, or `bin\lumen-desktop.exe` without a
   console, opens Lumen in its own window (WebView2, built into Windows 11) with the
@@ -238,12 +238,33 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
   - The reply says which models tried, about what it cost, and how much less that was
     than using the strongest model. Lumen knows the list prices of Claude models and counts
     models on this computer as free; type other prices next to the model. Sub-agents
-    aren't counted, and the saving assumes the strongest model would use as many tokens.
+    aren't counted here (*Spending* has them), and the saving assumes the strongest model would use as many tokens.
 
   Tests can only catch what they test: without any, or for questions, the first model's
   answer stands. A project whose tests already fail goes up to the last model every time
   code changes. What commands and MCP tools changed is put back too, within the limits of
   *Revert* below. In the terminal and the API, `climb` is simply the first model of the list.
+- **Spending** (*Settings → Spending*): about how many dollars your model calls cost this
+  month and in earlier ones, by day and by model.
+  - Every call is counted once, under the model that really answered (after a fallback, the
+    fallback): replies, Climb's attempts, sub-agents, summaries, titles, the terminal (also
+    `/cost`) and the API. The few one-token requests that find a usable model aren't.
+  - Amounts are **estimates**: the tokens the provider reported, at Claude's list prices or the
+    price you set (here, or in Settings → Models → Climb), as they were when the call was made.
+    Models on this computer are free. The tab says how many calls had no known price, and how
+    many ended without a token count, such as a reply you stopped; neither is in the total.
+    Generated images can't be priced and are not counted.
+  - **Monthly limit**: *Warn* shows a line above the message box once it is reached. *Stop*
+    also refuses new messages and images until you raise the limit or the month ends (on this
+    computer's clock). A running reply is stopped before its next call to a model: the step it
+    is in ends, and what it said and did stays in the chat, so you can go on later. Climb
+    doesn't move up then and keeps the last attempt's work. The limit also holds for the
+    terminal and the API. It can be passed by the calls that were already running, and calls
+    without a known price don't count towards it.
+
+  Stored in `~/.lumen/usage`: one file per month with a line per call (time, model, chat id,
+  tokens, dollars), no message text. Deleting chats, also all of them, leaves it alone: the
+  money is spent all the same. To clear it, delete the files.
 - **Revert** a reply's file changes: a reply that changed files lists them, and
   *Revert* puts them back (files it created are deleted) after showing what happens
   to each. A file changed since is left as it is, so revert the latest reply first.
@@ -311,6 +332,7 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
   - *Chats*: import and export all chats (one JSON file, including attached
     images; generated images stay in `~/.lumen/webui/images/`), archived chats,
     archive all, delete all.
+  - *Spending*: what the model calls cost, and a monthly limit (see above).
   - *Account*: your name and avatar, the gateway endpoint, sign out (when a key is set).
   - *About*: version, file locations, keyboard shortcuts.
 
@@ -389,6 +411,7 @@ src/
   diff.rs            compares two versions of a file
   folder_picker.rs   Windows' "choose a folder" window
   climb.rs           tries models from cheap to strong until the tests pass
+  spending.rs        ledger of what model calls cost, and the monthly limit
   proof.rs           what shows that a reply's changes work
   repl.rs            interactive loop and slash commands
   server.rs          HTTP server, auth/host guard, OpenAI-compatible gateway

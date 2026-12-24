@@ -75,6 +75,15 @@ const climbs = async (api, id) => (await api.call('/api/chats/' + id)).value.ite
 const calc = (cwd) => fs.readFileSync(path.join(cwd, 'calc.mjs'), 'utf8');
 const proofs = async (api, id) => (await changes(api, id)).map((c) => c.proof);
 
+/// This month's lines of the spending ledger, those of chat `id` only when given.
+function ledger(home, id) {
+  const dir = path.join(home, 'usage');
+  const file = fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl')).sort().at(-1);
+  return fs.readFileSync(path.join(dir, file), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((e) => !id || e.chat === id);
+}
+/// "model: millionths of a dollar" of each call.
+const booked = (home, id) => ledger(home, id).map((e) => `${e.model}: ${e.usd == null ? 'unknown' : Math.round(e.usd * 1e6)}`);
+
 /// These run at the same time.
 export const serverChecks = {
   async 'Reading outside the workspace asks first'({ api, root }) {
@@ -627,6 +636,61 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     }
   },
 
+  // ---- Spending
+
+  async 'Spending: every call is booked once, under the model that answered'({ api, home, ws }) {
+    const m1 = 'mock/m1: 20', m2 = 'mock/m2: 200'; // 10 tokens in and 5 out
+    // A first message is followed by a request for a title, by the task model m1.
+    const plain = await api.chat({ model: 'mock/m2' });
+    await api.turn(plain, 'SECRET question');
+    deepEqual(booked(home, plain), [m2, m1]);
+    const [line] = ledger(home, plain);
+    deepEqual([line.input_tokens, line.output_tokens, line.cache_read_tokens, line.cache_write_tokens], [10, 5, 0, 0]);
+    ok(!JSON.stringify(ledger(home, plain)).includes('SECRET'), 'no message text');
+
+    const failover = await api.chat({ model: 'mock/gone' });
+    await api.turn(failover, '#by ' + JSON.stringify({ gone: '#fail', m2: 'here' }));
+    deepEqual(booked(home, failover), [m2, m1]);
+
+    // Two calls of the chat's model around two of the sub-agent.
+    const sub = await api.chat({ model: 'mock/m2', permission_mode: 'bypass' });
+    await api.turn(sub, tool('Agent', { description: 'write', prompt: tool('Write', { file_path: 'booked.txt', content: 'x' }) }));
+    deepEqual(booked(home, sub), [m2, m1, m1, m2, m1]);
+    await api.turn(sub, 'more');
+    await api.call(`/api/chats/${sub}/compact`, 'POST');
+    deepEqual(booked(home, sub).slice(5), [m2, m1]);
+
+    const climb = await api.chat({ model: 'climb', cwd: climbProject(ws, 'climb-booked'), permission_mode: 'bypass' });
+    await api.turn(climb, by(steps(BAD_FIX, 'Fixed.'), steps(FIX, 'Fixed.')));
+    deepEqual(booked(home, climb), [m1, m1, m1, m2, m2, m2, m1]);
+
+    // Stopped or cut off after it had begun: a call all the same, with unknown cost.
+    const stop = await api.chat();
+    await api.turn(stop, '#slow 60', async (e) => {
+      if (e.type === 'text' && e.text.includes('w2')) await api.call(`/api/chats/${stop}/stop`, 'POST');
+    });
+    deepEqual(booked(home, stop), ['mock/m1: unknown']);
+    const retry = await api.chat();
+    await api.turn(retry, '#flaky spending ' + Date.now());
+    deepEqual(booked(home, retry), ['mock/m1: unknown', m1, 'mock/m1: unknown', m1], 'the request for a title breaks off once as well');
+
+    const chats = await Promise.all(Array.from({ length: 8 }, () => api.chat({ mode: 'chat' })));
+    await Promise.all(chats.map((id) => api.turn(id, 'at once')));
+    for (const id of chats) deepEqual(booked(home, id), [m1, m1]);
+  },
+
+  async 'Spending: the gateway is counted, and odd requests are refused'({ api, home }) {
+    const r = await api.call('/v1/chat/completions', 'POST', { model: 'mock/m2', messages: [{ role: 'user', content: 'hi' }] });
+    equal(r.status, 200);
+    deepEqual(booked(home, 'api'), ['mock/m2: 200']);
+    const v = (await api.call('/api/spending')).value;
+    deepEqual([v.months[0], v.priced.includes('mock/m2'), v.models['mock/m2'].calls > 0, v.days[v.today].calls > 0], [v.month, true, true, true]);
+    equal((await api.call('/api/spending?month=../../webui')).status, 400);
+    equal((await api.call('/api/spending?month=2020-01')).value.total.calls, 0);
+    for (const dollars of [0, -1]) equal((await api.call('/api/spending/limit', 'PUT', { dollars })).status, 400);
+    equal((await api.call('/api/spending/limit')).value, null);
+  },
+
   async 'Other websites cannot use the API'({ base }) {
     for (const url of ['/api/chats', '/api/restore']) {
       const r = await fetch(base + url, { method: 'POST', headers: { 'content-type': 'text/plain', origin: 'https://evil.example', 'sec-fetch-site': 'cross-site' }, body: '{}' });
@@ -700,8 +764,72 @@ async function damaged(home, name, text, check) {
   }
 }
 
-/// These damage the server's own files, so they run one after another at the end.
+/// These damage the server's own files or stop every chat, so they run one after another at the end.
 export const damageChecks = {
+  async 'Spending: at the limit nothing new starts and running work is kept'({ api, ws }) {
+    const spent = async () => (await api.call('/api/spending')).value.total.usd;
+    // Room for `n` more calls to m1; the next one after those is refused.
+    const limit = async (n, stop = true) => api.call('/api/spending/limit', 'PUT', { dollars: (await spent()) + (n - 0.5) * 2e-5, stop });
+    const errors = (events) => events.filter((e) => e.type === 'error').map((e) => e.message).join();
+    try {
+      const id = await api.chat({ permission_mode: 'bypass' });
+      await limit(1);
+      // The first step uses up the limit: its tool still runs, the next step doesn't.
+      match(errors(await api.turn(id, steps([['Write', { file_path: 'limit.txt', content: 'x' }]], 'Never said.'))), /monthly spending limit is reached/);
+      ok(fs.existsSync(path.join(ws, 'limit.txt')));
+      const items = JSON.stringify((await api.call('/api/chats/' + id)).value.items);
+      ok(items.includes('limit.txt') && !items.includes('"text":"Never said."'));
+      for (const [url, body] of [['send', { text: 'more' }], ['image', { prompt: 'a cat' }]]) {
+        const r = await api.call(`/api/chats/${id}/${url}`, 'POST', body);
+        deepEqual([r.status, /limit is reached/.test(r.value.error.message)], [402, true], url);
+      }
+      equal(JSON.stringify((await api.call('/api/chats/' + id)).value.items), items, 'the refused message is not in the chat');
+
+      // Only a warning: it goes on.
+      equal((await limit(1, false)).value.over, false);
+      equal(errors(await api.turn(id, 'go on')), '');
+      const now = (await api.call('/api/spending/limit')).value;
+      deepEqual([now.over, now.stop], [true, false]);
+      equal(errors(await api.turn(id, 'and on')), '');
+
+      // A message that waits for a reply is new as well.
+      const chat = await api.chat({ mode: 'chat' });
+      await limit(1);
+      await api.turn(chat, '#slow 10', async (e) => {
+        if (e.type === 'text' && e.text.includes('w1 ')) equal((await api.call(`/api/chats/${chat}/queue`, 'POST', { text: 'later' })).status, 200);
+      });
+      deepEqual((await api.call('/api/chats/' + chat)).value.queue.map((q) => [q.text, q.held]), [['later', true]]);
+
+      // Climb can't move up: the work so far stays instead of being undone.
+      await limit(3);
+      const cwd = climbProject(ws, 'climb-limit');
+      const c = await api.chat({ model: 'climb', cwd, permission_mode: 'bypass' });
+      const events = await api.turn(c, by(steps(BAD_FIX, 'Fixed.'), steps(FIX, 'Fixed.')));
+      ok(events.some((e) => e.type === 'notice' && /limit is reached/.test(e.text)));
+      deepEqual((await climbs(api, c))[0].attempts.map((a) => [a.model, a.ended]), [['mock/m1', 'failed']]);
+      match(calc(cwd), /a \* b/);
+    } finally {
+      await api.call('/api/spending/limit', 'PUT', { dollars: null });
+    }
+    equal(errors(await api.turn(await api.chat(), 'free again')), '');
+  },
+
+  async 'Spending: a backup brings it back, and deleting all chats leaves it'({ api, base, home }) {
+    const count = async () => (await api.call('/api/spending')).value.total.calls;
+    await api.turn(await api.chat(), 'before');
+    const before = await count();
+    const zip = Buffer.from(await (await fetch(base + '/api/backup')).arrayBuffer());
+    await api.turn(await api.chat(), 'since');
+    equal((await api.call('/api/chats-bulk', 'POST', { action: 'delete_all' })).status, 200);
+    equal(await count(), before + 2);
+    const restore = async () => equal((await fetch(base + '/api/restore', { method: 'POST', body: zip })).status, 200);
+    await restore();
+    equal(await count(), before + 2, 'calls made since the backup still count, and none counts twice');
+    fs.rmSync(path.join(home, 'usage'), { recursive: true });
+    await restore();
+    equal(await count(), before);
+  },
+
   async 'Saving does not wipe a webui.toml with a typo'({ api, home }) {
     await damaged(home, 'webui.toml', '[providers.precious]\nkind = "openai"\nbase_url = "http://x/v1"\nthis is a typo\n', async (read) => {
       const r = await api.call('/api/connections/extra', 'PUT', { kind: 'openai', base_url: 'http://127.0.0.1:1/v1', models: [] });
