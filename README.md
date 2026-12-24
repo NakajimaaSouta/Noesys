@@ -101,6 +101,17 @@ output = 0.8
 kind = "openai"
 base_url = "https://api.groq.com/openai/v1"
 api_key_env = "GROQ_API_KEY"
+
+[search]   # the agent's WebSearch tool
+enabled = true
+provider = "brave"   # brave | tavily | searxng
+results = 5          # at most 20
+
+[search.brave]   # or [search.tavily]
+api_key_env = "BRAVE_API_KEY"   # or api_key
+
+[search.searxng]
+base_url = "http://127.0.0.1:8888"
 ```
 
 Provider options: `kind` (`openai` | `anthropic`), `enabled` (default true), `base_url`, `api_key_env` /
@@ -285,6 +296,12 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
   in the chat and is saved in `~/.lumen/webui/images/`. In Agent mode the agent
   also gets a `GenerateImage` tool that saves an image into the project, such as
   an icon or placeholder art; it asks first, like a file write.
+- **Web search**: with a search service set up (*Settings → Web Search*), the agent and its
+  sub-agents get a `WebSearch` tool: the title, address and a short text of the best results,
+  which the agent can then open with `WebFetch`. It works with Brave Search and Tavily (with
+  your key) or your own SearXNG server (its `settings.yml` must allow the `json` format), also
+  in the terminal. It asks before each search, because the query goes to that service. To set it
+  up without the page, see `[search]` under *Configure*.
 - **Settings** (from the account button at the bottom of the sidebar), laid out like
   Open WebUI's, with a search box over the tabs:
   - *General*: theme (dark, OLED dark, light, system), notifications when a reply
@@ -308,6 +325,8 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
     the size and the quality. It uses the `/images/generations` endpoint, so OpenAI,
     Azure OpenAI, LocalAI and Stable Diffusion servers with an OpenAI-compatible API
     all work. Claude reads images but does not create them.
+  - *Web Search*: on or off, the service, its key or URL, how many results the agent gets,
+    and **Test**, which makes one real search. Each service keeps its own key.
   - *Chats*: import and export all chats (one JSON file, including attached
     images; generated images stay in `~/.lumen/webui/images/`), archived chats,
     archive all, delete all.
@@ -344,6 +363,7 @@ multi-line input; Ctrl+C interrupts a running turn.
 | Glob / Grep / LS | `.gitignore`-aware search | only outside the workspace |
 | Bash | PowerShell on Windows, bash elsewhere; timeout, output capped | yes |
 | WebFetch | GET + HTML to text | yes |
+| WebSearch | title, URL and snippet of the best results (only when *Settings → Web Search* is on) | yes |
 | TodoWrite | task list | no |
 | Agent | sub-agent with its own context, returns a report | no (its tools still ask) |
 | GenerateImage | image from a prompt, saved to a file (only when *Settings → Images* is on) | yes (or `accept-edits`) |
@@ -382,7 +402,7 @@ src/
   router.rs          aliases, retries with backoff, fallback chains
   providers/         openai.rs, anthropic.rs (streaming SSE adapters)
   agent.rs           agent loop, system prompt, compaction, sub-agents
-  tools/             fs.rs, shell.rs, web.rs, mod.rs (specs + dispatch)
+  tools/             fs.rs, shell.rs, web.rs, search.rs, mod.rs (specs + dispatch)
   permissions.rs     ask / accept-edits / bypass + allow/deny rules
   changes.rs         copies of changed files, for Revert
   checkpoint.rs      finds what commands and MCP tools changed in a folder

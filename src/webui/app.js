@@ -63,6 +63,7 @@ const ICON = {
   eye: '<svg viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>',
   refresh: '<svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg>',
   logout: '<svg viewBox="0 0 24 24"><path d="M9 4H5v16h4M16 8l4 4-4 4M20 12H9"/></svg>',
+  globe: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c5 5 5 13 0 18M12 3c-5 5-5 13 0 18"/></svg>',
   image: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m21 17-5-5-9 8"/></svg>',
   clip: '<svg viewBox="0 0 24 24"><path d="m21 11-8.5 8.5a5 5 0 0 1-7-7L14 4a3.5 3.5 0 0 1 5 5l-8.5 8.5a2 2 0 0 1-3-3L15 7"/></svg>',
   folder: '<svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
@@ -2386,6 +2387,7 @@ const TABS = [
   { k: 'connections', label: 'Connections', icon: 'cloud', keys: 'openai anthropic api url key provider ollama llama openrouter groq', render: connectionsTab },
   { k: 'models', label: 'Models', icon: 'cube', keys: 'default task fast model hide show', render: modelsTab },
   { k: 'images', label: 'Images', icon: 'image', keys: 'image generation dall-e gpt-image size quality vision picture', render: imagesTab },
+  { k: 'search', label: 'Web Search', icon: 'globe', keys: 'internet websearch brave tavily searxng key', render: webSearchTab },
   { k: 'personalization', label: 'Personalization', icon: 'brain', keys: 'memory remember forget personal preferences about me', render: personalizationTab },
   { k: 'skills', label: 'Skills', icon: 'bolt', keys: 'skill slash command skill.md claude instructions', render: skillsTab },
   { k: 'mcp', label: 'MCP', icon: 'plug', keys: 'mcp model context protocol server tools connector integration npx', render: mcpTab },
@@ -2808,6 +2810,72 @@ async function imagesTab(el, m) {
       const images = { enabled, connection: conn.value, model: model.value.trim(), size: size.value.trim(), quality: quality.value };
       if (images.enabled && (!images.connection || !images.model)) { toast('Choose a connection and a model to turn on image generation', true); return; }
       if (await saveUi({ images })) { m.close(); toast('Settings saved successfully!'); }
+    }));
+}
+
+// --- web search
+
+async function webSearchTab(el, m) {
+  let s;
+  try { s = await api('/api/web-search'); } catch (e) { el.append(h('div', { class: 'error-box' }, e.message)); return; }
+  let enabled = s.enabled, checking = 0;
+  const field = (label, ctl, help) => h('div', { class: 'field' }, h('label', {}, label), ctl, help ? h('div', { class: 'help' }, help) : null);
+  const status = h('div', { class: 'st-help', id: 'ws-status', role: 'status' });
+  const say = (text, color) => { checking++; status.textContent = text; status.style.color = color || ''; };
+  /// The fields of each service; they keep what was typed when another one is chosen.
+  const forms = {};
+  for (const [id, x] of Object.entries(s.services)) {
+    const input = (name, value, placeholder) => h('input', { class: 'st-input', 'data-f': name, value: value || '', placeholder, spellcheck: 'false', autocomplete: 'off', oninput: () => say('') });
+    if (!x.needs_key) {
+      const url = input('url', x.base_url, 'http://127.0.0.1:8888');
+      forms[id] = { values: () => ({ base_url: url.value }), el: field('Server URL', url, 'Your own SearXNG server. Its settings.yml must list json under search: formats.') };
+      continue;
+    }
+    const key = input('key', '', x.key_saved ? '•••••••• (unchanged)' : x.key_set ? 'Set outside this page' : 'API key');
+    key.type = 'password';
+    const env = input('env', x.key_env, 'e.g. SEARCH_API_KEY');
+    const remove = x.key_saved ? h('button', { type: 'button', class: 'btn', onclick: async () => {
+      try { await api('/api/web-search', { method: 'PUT', body: { provider: id, remove_key: true } }); } catch (e) { toast(e.message, true); return; }
+      toast('Key removed');
+      el.replaceChildren();
+      webSearchTab(el, m);
+    } }, 'Remove') : null;
+    forms[id] = { values: () => ({ api_key: key.value || null, api_key_env: env.value }), el: h('div', {},
+      field('Key', h('div', { class: 'input-row' }, key, remove), 'Stored in plain text in ~/.lumen/webui.toml.'),
+      field('Or an environment variable', env, 'Used when no key is saved here. Lumen reads it when it starts.')) };
+  }
+  const chosen = h('div');
+  const pick = (id) => { chosen.replaceChildren(forms[id].el); say(''); };
+  const service = selectEl(s.provider, Object.entries(s.services).map(([id, x]) => [id, x.label]), pick);
+  const results = h('input', { type: 'number', class: 'st-input', min: 1, max: s.max_results, step: 1, value: s.results, oninput: () => say('') });
+  pick(s.provider);
+  if (s.enabled && s.missing) say(s.missing, 'var(--danger)');
+  const values = () => {
+    const n = Number(results.value);
+    if (!Number.isInteger(n) || n < 1 || n > s.max_results) throw new Error(`Write a number of results from 1 to ${s.max_results}`);
+    return { provider: service.value, results: n, ...forms[service.value].values() };
+  };
+  const test = async () => {
+    say('Searching…');
+    const mine = checking;
+    let r;
+    try { r = await api('/api/web-search/test', { method: 'POST', body: values() }); } catch (e) { r = { error: e.message }; }
+    if (mine !== checking) return; // something was changed since
+    if (!r.ok) say(r.error, 'var(--danger)');
+    else if (!r.results.length) say('It answered, but found nothing.' + (r.note ? ' ' + r.note : ''), 'var(--danger)');
+    else say(`It works: ${plural(r.results.length, 'result')} in ${(r.ms / 1000).toFixed(1)} s`, 'var(--ok)');
+  };
+  el.append(
+    section('Web Search',
+      row('Web Search', toggle(enabled, (on) => { enabled = on; }), 'In Agent mode the agent gets a WebSearch tool. It asks before each search, because the query goes to the service you choose.'),
+      field('Service', service),
+      chosen,
+      field('Results per search', results),
+      h('div', { class: 'st-row' }, status, h('button', { type: 'button', class: 'btn', title: 'Makes one real search', onclick: test }, 'Test'))),
+    saveBar(async () => {
+      try { await api('/api/web-search', { method: 'PUT', body: { enabled, ...values() } }); } catch (e) { toast(e.message, true); return; }
+      m.close();
+      toast('Settings saved successfully!');
     }));
 }
 

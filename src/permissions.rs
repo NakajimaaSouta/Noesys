@@ -27,7 +27,7 @@ pub enum Class {
 pub fn class_of(tool: &str) -> Class {
     match tool {
         "Write" | "Edit" | "GenerateImage" => Class::Edit,
-        "Bash" | "WebFetch" => Class::Exec,
+        "Bash" | "WebFetch" | "WebSearch" => Class::Exec,
         // MCP tools can do anything, unless the server marks them read-only.
         t if t.starts_with("mcp__") => {
             if crate::mcp::is_read_only(t) {
@@ -575,6 +575,17 @@ mod tests {
         assert!(bash("Bash(npm run test*)", "npm run test:unit"));
         assert!(bash("Bash", "anything; at all"));
         assert!(!bash("Edit", "x"));
+    }
+
+    #[test]
+    fn web_searches_ask_unless_a_rule_allows_the_query() {
+        let here = Path::new(".");
+        assert!(!decide(&perms(PermissionMode::AcceptEdits, &[], &[]), "WebSearch", "rust axum", here));
+        assert!(decide(&perms(PermissionMode::Ask, &["WebSearch"], &[]), "WebSearch", "rust axum", here));
+        let some = perms(PermissionMode::Ask, &["WebSearch(rust *)"], &["WebSearch(*password*)"]);
+        assert!(decide(&some, "WebSearch", "rust axum", here));
+        assert!(!decide(&some, "WebSearch", "go gin", here));
+        assert!(!decide(&some, "WebSearch", "rust Password", here) || !FOLD_CASE);
     }
 
     #[test]

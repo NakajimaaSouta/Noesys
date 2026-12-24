@@ -634,6 +634,47 @@ export const pageChecks = {
     deepEqual(r.empty, []);
   },
 
+  async 'Web search is set up, tested and turned on in the settings'({ page, api, mock }) {
+    for (const provider of ['searxng', 'tavily']) await api.call('/api/web-search', 'PUT', { provider, enabled: false, remove_key: true, base_url: provider === 'tavily' ? mock.url : '' });
+    const r = await page.run(async (url) => {
+      const type = (e, v) => { e.value = v; e.dispatchEvent(new Event('input')); };
+      const f = (name) => $(`.st-pane [data-f=${name}]`);
+      const status = () => $('#ws-status').innerText;
+      const open = async () => { openSettings('search'); await T.until(() => $('#ws-status'), 'the tab'); };
+      const choose = (v) => { const s = $('.st-pane select'); s.value = v; s.dispatchEvent(new Event('change')); };
+      const test = async () => { T.button('.st-pane', 'Test').click(); await T.until(() => status() && status() !== 'Searching…', 'the test'); return status(); };
+      const seen = {};
+      await open();
+      choose('tavily');
+      seen.noKey = await test();
+      type(f('key'), 'page-SECRET');
+      seen.cleared = status();
+      choose('searxng');
+      type(f('url'), url);
+      seen.own = await test();
+      choose('tavily');
+      seen.kept = f('key').value;
+      seen.key = await test();
+      $('.st-pane .switch').click();
+      T.button('.st-pane', 'Save').click();
+      await T.until(() => !$('.settings'), 'the settings to close');
+      await open();
+      seen.after = [$('.st-pane .switch').classList.contains('on'), $('.st-pane select').value, f('key').value, f('key').placeholder, document.body.innerHTML.includes('page-SECRET')];
+      T.button('.st-pane', 'Remove').click();
+      await T.until(() => $('#ws-status') && status(), 'what is missing');
+      seen.removed = [status(), !!T.button('.st-pane', 'Remove')];
+      return seen;
+    }, mock.url);
+    await api.call('/api/web-search', 'PUT', { provider: 'tavily', enabled: false });
+    match(r.noKey, /needs an API key/);
+    match(r.own, /It works: 3 results/);
+    match(r.key, /It works: 3 results/);
+    deepEqual([r.cleared, r.kept], ['', 'page-SECRET']);
+    deepEqual(r.after, [true, 'tavily', '', '•••••••• (unchanged)', false]);
+    match(r.removed[0], /needs an API key/);
+    equal(r.removed[1], false);
+  },
+
   async 'A slow settings tab does not mix into another'({ page }) {
     const text = await page.run(async () => {
       T.rules.push([/GET \/api\/connections$/, { delay: 400 }]);

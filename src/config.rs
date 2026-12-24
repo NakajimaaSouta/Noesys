@@ -162,6 +162,9 @@ pub struct Config {
     pub permissions: PermissionsConfig,
     #[serde(default)]
     pub serve: ServeConfig,
+    /// The WebSearch tool (see tools/search.rs).
+    #[serde(default)]
+    pub search: crate::tools::search::SearchConfig,
     /// Environment variables applied to shell commands the agent runs.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
@@ -247,6 +250,22 @@ base_url = "http://127.0.0.1:11434/v1"
 mode = "ask"            # ask | accept-edits | bypass
 allow = ["Bash(git status*)", "Bash(git diff*)", "Bash(git log*)"]  # see "Tools" in the README
 deny = []
+
+# The agent's WebSearch tool, also in Settings -> Web Search.
+[search]
+enabled = false
+provider = "brave"      # brave | tavily | searxng
+results = 5             # per search, at most 20
+
+[search.brave]
+api_key_env = "BRAVE_API_KEY"
+
+[search.tavily]
+api_key_env = "TAVILY_API_KEY"
+
+# Your own server; its settings.yml must allow the "json" format.
+# [search.searxng]
+# base_url = "http://127.0.0.1:8888"
 
 # `lumen serve` exposes this router as an OpenAI-compatible API, so
 # Open WebUI (or anything else) can use it as a single connection.

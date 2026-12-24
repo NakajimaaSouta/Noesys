@@ -70,7 +70,7 @@ async function startLumen(name, mock) {
   if (!info) throw new Error(`${exe} did not start`);
   // A build that doesn't know LUMEN_HOME would be using the real data folder.
   if (info.default_model !== 'mock/m1') throw new Error('this Lumen is not using the test folder; stopped before changing anything');
-  return { base, home, ws, root: path.join(root, name), mock, api: client(base, ws) };
+  return { base, home, ws, root: path.join(root, name), exe, env, mock, api: client(base, ws) };
 }
 
 async function check(name, run) {

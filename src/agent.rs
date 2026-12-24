@@ -287,7 +287,7 @@ impl Agent {
             self.tools = Vec::new();
         } else {
             self.system = system_prompt(&self.ctx.cwd, &self.model, self.sub_agent);
-            self.tools = tools::specs(self.sub_agent);
+            self.tools = tools::specs(self.sub_agent, &self.ctx.config.search);
             if !self.sub_agent {
                 // Skills the model may load by itself (the user runs any with /name).
                 let section = crate::skills::prompt_section(&self.ctx.cwd);
