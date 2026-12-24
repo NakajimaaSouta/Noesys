@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { docx, endlessPdf, hugePdf, lockedPdf, page, pdf, recursivePdf } from './documents.mjs';
 
 const { deepEqual, equal, ok, match } = assert;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -87,6 +88,12 @@ const by = (m1, m2) => '#by ' + JSON.stringify({ m1, m2 });
 const BAD_FIX = [FIX[0], ['Edit', { file_path: 'calc.mjs', old_string: 'a - b', new_string: 'a * b' }]];
 const climbs = async (api, id) => (await api.call('/api/chats/' + id)).value.items.flatMap((i) => i.climb || []);
 const calc = (cwd) => fs.readFileSync(path.join(cwd, 'calc.mjs'), 'utf8');
+/// The text of a PDF or Word file, or the error, with the HTTP status.
+async function textOf(base, file, signal) {
+  const r = await fetch(base + '/api/extract-text', { method: 'POST', body: file, signal });
+  const v = await r.json();
+  return [r.status, v.error?.message ?? v.text, v.note];
+}
 const proofs = async (api, id) => (await changes(api, id)).map((c) => c.proof);
 
 /// This month's lines of the spending ledger, those of chat `id` only when given.
@@ -813,8 +820,35 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     equal((await api.call('/api/spending/limit')).value, null);
   },
 
+  async 'PDF and Word files become text, or a clear error'({ base }) {
+    deepEqual(await textOf(base, pdf([page('Hello PDF')])), [200, 'Hello PDF', null]);
+    deepEqual(await textOf(base, docx('Plan', 'Hello &amp; Word')), [200, '# Plan\n\nHello & Word', null]);
+    const [status, text, note] = await textOf(base, pdf([page('One'), '']));
+    deepEqual([status, text], [200, '--- Page 1 ---\nOne']);
+    match(note, /1 of 2 pages have no text/);
+    for (const [file, message] of [
+      [pdf(['']), /no text in this PDF.*scan/], [lockedPdf(), /password/], [pdf([page('x')]).subarray(0, 60), /damaged/],
+      [docx('x').subarray(0, 90), /damaged/], [Buffer.from('d0cf11e0a1b11ae1', 'hex'), /save it as \.docx/], ['hello', /not a PDF or Word/],
+    ]) {
+      const [status, text] = await textOf(base, file);
+      equal(status, 422);
+      match(text, message);
+    }
+    const [large, why] = await textOf(base, Buffer.alloc(20 * 1024 * 1024 + 1));
+    equal(large, 413);
+    match(why, /larger than 20 MB/);
+  },
+
+  async 'The agent reads PDF and Word files'({ api, ws }) {
+    fs.writeFileSync(path.join(ws, 'report.pdf'), pdf([page('Numbers are up')]));
+    fs.writeFileSync(path.join(ws, 'plan.docx'), docx('Plan', 'Step one'));
+    const id = await api.chat();
+    match(result(await api.turn(id, tool('Read', { file_path: 'report.pdf' }))), /^ +1\tNumbers are up\n/);
+    match(result(await api.turn(id, tool('Read', { file_path: 'plan.docx' }))), /^ +1\t# Plan\n +2\t\n +3\tStep one\n/);
+  },
+
   async 'Other websites cannot use the API'({ base }) {
-    for (const url of ['/api/chats', '/api/restore']) {
+    for (const url of ['/api/chats', '/api/restore', '/api/extract-text']) {
       const r = await fetch(base + url, { method: 'POST', headers: { 'content-type': 'text/plain', origin: 'https://evil.example', 'sec-fetch-site': 'cross-site' }, body: '{}' });
       equal(r.status, 403, url);
     }
@@ -975,7 +1009,7 @@ async function damaged(home, name, text, check) {
   }
 }
 
-/// These damage the server's own files or stop every chat, so they run one after another at the end.
+/// These damage the server's own files, stop every chat or keep the server busy, so they run one after another at the end.
 export const damageChecks = {
   async 'Spending: at the limit nothing new starts and running work is kept'({ api, ws }) {
     const spent = async () => (await api.call('/api/spending')).value.total.usd;
@@ -1039,6 +1073,14 @@ export const damageChecks = {
     fs.rmSync(path.join(home, 'usage'), { recursive: true });
     await restore();
     equal(await count(), before);
+  },
+
+  async 'Hostile PDFs end with an error, not with the server'({ base }) {
+    const results = await Promise.all([endlessPdf(), recursivePdf(), hugePdf()].map((f) => textOf(base, f)));
+    deepEqual(results.map((r) => r[0]), [422, 422, 422]);
+    match(results[0][1], /more than 20 seconds/);
+    for (const r of results.slice(1)) match(r[1], /damaged, or needs too much memory|no text/);
+    deepEqual(await textOf(base, pdf([page('Still here')])), [200, 'Still here', null]);
   },
 
   async 'Saving does not wipe a webui.toml with a typo'({ api, home }) {

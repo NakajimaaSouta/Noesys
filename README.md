@@ -181,8 +181,8 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
   - *Outputs* and *Changes*: the files this chat made, and a diff of everything
     it changed in its folder, by commands and MCP tools too (limits: see *Revert*).
 - **Projects** (sidebar → Projects, as in Claude): group chats under a name and
-  description. Each project has **instructions** and **knowledge** (text files, up
-  to 1 MB each and 200k characters in total), both sent with every message of its
+  description. Each project has **instructions** and **knowledge** (text files up
+  to 1 MB each, and the text of PDF and Word files; 200k characters in total), both sent with every message of its
   chats, and default mode, model and folder for its new chats. The list page has
   search, sort, pin, archive and delete (deleting removes the project's chats
   too). A chat's ⋯ menu adds it to a project or moves it out; chats in a project
@@ -326,6 +326,15 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
   "always". Only the messages are copied: files stay as they are now, both chats work on
   the same ones, and *Revert* stays with the chat that made the changes. A chat branched
   at your own message waits for you to edit it or write more.
+- **PDF and Word files**: attach or drop a `.pdf` or `.docx` (up to 20 MB) and Lumen sends
+  its text, like that of a text file; project knowledge takes them too, and the agent's
+  `Read` tool opens them. The text is read on this computer. Word headings, lists, tables
+  and footnotes keep their shape; PDF pages are numbered, but tables come out as plain lines.
+  Pictures, comments, headers and footers of Word files are left out. Lumen says so when a
+  file is damaged, has a password or is a scan without text (it has no OCR), and when it kept
+  only the first 500k characters. Old `.doc` files must be saved as `.docx` first.
+  Each file is read in a process of its own that may take 20 seconds and 1 GB of memory, so a
+  broken one can't stop Lumen.
 - **Images in**: attach, paste or drop PNG, JPEG, GIF or WebP images (up to 10 per
   message) for vision models (Claude, GPT-4o and later, Gemini, Llama 3.2 Vision,
   Qwen-VL…). Images larger than 2048 px or 4.5 MB are scaled down in the browser
@@ -398,7 +407,7 @@ multi-line input; Ctrl+C interrupts a running turn.
 
 | Tool | What it does | Approval |
 |---|---|---|
-| Read | numbered lines, offset/limit | only outside the workspace |
+| Read | numbered lines, offset/limit; the text of PDF and Word files | only outside the workspace |
 | Write / Edit | create, overwrite (after Read), exact-string replace (CRLF-aware) | yes (or `accept-edits`) |
 | Glob / Grep / LS | `.gitignore`-aware search | only outside the workspace |
 | Bash | PowerShell on Windows, bash elsewhere; timeout, output capped | yes |
@@ -447,6 +456,7 @@ src/
   changes.rs         copies of changed files, for Revert
   checkpoint.rs      finds what commands and MCP tools changed in a folder
   diff.rs            compares two versions of a file
+  documents.rs       the text of PDF and Word files, read in a process apart
   folder_picker.rs   Windows' "choose a folder" window
   climb.rs           tries models from cheap to strong until the tests pass
   spending.rs        ledger of what model calls cost, and the monthly limit

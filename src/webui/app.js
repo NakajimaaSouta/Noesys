@@ -106,7 +106,7 @@ const S = {
   project: null, // the open project page: {project, chats, knowledge_chars, capacity}
   projects: [], // project list, for names and the move-to-project dialog
   projQuery: '', projSort: 'recent', projArchived: false,
-  attachments: [], // {name, text}
+  attachments: [], // {name, text}, with `reading` while the server reads a document
   token: localStorage.getItem('lumen.token') || '',
   search: '',
   workspace: null, // active workspace card: { key, path, name, display, git_branch, exists }
@@ -118,10 +118,11 @@ const S = {
 async function api(path, opts = {}) {
   const headers = { ...(opts.headers || {}) };
   const token = S.token;
-  if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
+  const isFile = opts.body instanceof Blob; // sent as it is
+  if (opts.body !== undefined && !isFile) headers['Content-Type'] = 'application/json';
   if (token) headers.Authorization = 'Bearer ' + token;
   // Past the browser's cache: there, a request waits for those of an earlier, reloaded page.
-  const res = await fetch(path, { cache: 'no-store', ...opts, headers, body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined });
+  const res = await fetch(path, { cache: 'no-store', ...opts, headers, body: opts.body !== undefined && !isFile ? JSON.stringify(opts.body) : opts.body });
   if (res.status === 401) {
     if (token === S.token) await askToken(); // else another request just asked for it
     return api(path, opts);
@@ -167,7 +168,7 @@ function toast(msg, isErr = false) {
   t.textContent = msg;
   t.className = 'show' + (isErr ? ' err' : '');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => (t.className = ''), isErr ? 5000 : 2200);
+  toastTimer = setTimeout(() => (t.className = ''), isErr || msg.length > 60 ? 5000 : 2200); // time to read it
 }
 
 function modal(title, body, { small = false, wide = false, closable = true, onclose = null } = {}) {
@@ -945,7 +946,7 @@ function permMenu(anchor) {
 }
 
 function plusMenu(anchor) {
-  const entries = [{ label: 'Upload files', sub: 'Images or text files · or paste / drop them', icon: ICON.clip, run: () => $('#file').click() }];
+  const entries = [{ label: 'Upload files', sub: 'Images, text, PDF or Word · or drop them', icon: ICON.clip, run: () => $('#file').click() }];
   if (imagesReady()) entries.push({ label: 'Generate an image', sub: 'Your next message becomes the prompt', icon: ICON.image, checked: !!S.imageMode, run: () => setImageMode(!S.imageMode) });
   else entries.push({ label: 'Set up image generation…', icon: ICON.image, run: () => openSettings('images') });
   entries.push({ label: 'Use a skill', sub: 'Or type / in the message box', icon: ICON.bolt, run: () => {
@@ -2119,8 +2120,9 @@ function updateSend() {
   const some = !!$('#input').value.trim() || S.attachments.length > 0;
   const queue = S.busy && S.canQueue && !S.imageMode;
   btn.hidden = S.busy && !(queue && some);
-  btn.disabled = !some || (S.busy && !queue);
-  btn.title = queue ? 'Add to the running reply' : 'Send';
+  const reading = !S.imageMode && S.attachments.some((a) => a.reading);
+  btn.disabled = !some || reading || (S.busy && !queue);
+  btn.title = reading ? 'Reading the attached files…' : queue ? 'Add to the running reply' : 'Send';
   btn.setAttribute('aria-label', btn.title);
 }
 
@@ -2139,11 +2141,11 @@ function renderAttachments() {
   const box = $('#attachments');
   box.innerHTML = '';
   S.attachments.forEach((a, i) => {
-    const remove = h('button', { type: 'button', html: ICON.x, 'aria-label': 'Remove ' + a.name, onclick: () => { S.attachments.splice(i, 1); renderAttachments(); updateSend(); } });
+    const remove = h('button', { type: 'button', html: ICON.x, 'aria-label': 'Remove ' + a.name, onclick: () => { a.reading?.abort(); S.attachments.splice(i, 1); renderAttachments(); updateSend(); } });
     if (a.image) {
       box.append(h('span', { class: 'att att-img', title: a.name }, h('img', { src: a.url, alt: a.name, onclick: () => lightbox(a.url, a.name) }), remove));
     } else {
-      box.append(h('span', { class: 'att', title: `${a.text.length} characters` }, h('span', { html: ICON.file }), a.name, remove));
+      box.append(h('span', { class: 'att' + (a.reading ? ' reading' : ''), title: a.reading ? 'Reading the text…' : `${a.text.length} characters` }, h('span', { html: a.reading ? ICON.spin : ICON.file }), a.name, remove));
     }
   });
 }
@@ -2173,8 +2175,38 @@ async function imageAttachment(f) {
   return { name: f.name || 'pasted image', image: true, url };
 }
 
+const MAX_DOCUMENT_BYTES = 20 * 1024 * 1024;
+const isDocument = (f) => /\.(pdf|docx|docm|doc)$/i.test(f.name) || f.type === 'application/pdf';
+
+/// The text of a PDF or Word file, which the server reads: {text, note}.
+async function documentText(f, signal) {
+  if (f.size > MAX_DOCUMENT_BYTES) throw new Error('this file is larger than 20 MB');
+  return api('/api/extract-text', { method: 'POST', body: f, signal });
+}
+
+/// It shows up at once and can be removed while the server still reads it.
+async function attachDocument(f) {
+  const a = { name: f.name, text: '', reading: new AbortController() };
+  const { signal } = a.reading;
+  const show = () => { renderAttachments(); updateSend(); };
+  S.attachments.push(a);
+  show();
+  try {
+    const doc = await documentText(f, signal);
+    a.text = doc.text;
+    if (doc.note && !signal.aborted) toast(`${f.name}: ${doc.note}`);
+  } catch (e) {
+    if (!signal.aborted) toast(`${f.name}: ${e.message}`, true);
+    S.attachments = S.attachments.filter((x) => x !== a);
+  }
+  a.reading = null;
+  show();
+}
+
 async function addFiles(files) {
+  const reading = [];
   for (const f of files) {
+    if (isDocument(f)) { reading.push(attachDocument(f)); continue; }
     if (f.type.startsWith('image/') && f.type !== 'image/svg+xml') {
       if (S.attachments.filter((a) => a.image).length >= 10) { toast('Attach at most 10 images per message', true); break; }
       try { S.attachments.push(await imageAttachment(f)); } catch (e) { toast(`${f.name || 'Image'}: ${e.message}`, true); }
@@ -2188,6 +2220,7 @@ async function addFiles(files) {
   }
   renderAttachments();
   updateSend();
+  await Promise.all(reading);
 }
 
 // ------------------------------------------------------------------ settings (Open WebUI layout)
@@ -3327,7 +3360,7 @@ function renderProjectPanel() {
       p.instructions
         ? h('button', { class: 'pp-instr', onclick: editInstructions }, p.instructions)
         : h('button', { class: 'pp-hint', onclick: editInstructions }, 'Add instructions to tailor Lumen\'s responses in every chat of this project.')),
-    card('Knowledge', h('button', { class: 'icon-btn sm', html: ICON.plus, title: 'Add text files', 'aria-label': 'Add knowledge files', onclick: () => fileInput.click() }),
+    card('Knowledge', h('button', { class: 'icon-btn sm', html: ICON.plus, title: 'Add files', 'aria-label': 'Add knowledge files', onclick: () => fileInput.click() }),
       fileInput,
       h('div', { class: 'cap' }, h('div', { class: 'cap-bar' }, h('i', { style: `width:${pct}%`, class: pct > 85 ? 'hi' : '' })),
         h('span', {}, `${used && pct < 1 ? 'Less than 1%' : pct + '%'} of project capacity used`)),
@@ -3336,7 +3369,7 @@ function renderProjectPanel() {
           h('button', { class: 'kf-main', onclick: () => viewKnowledge(f), title: 'View ' + f.name },
             h('span', { class: 'kf-icon', html: ICON.file }), h('span', { class: 'kf-txt' }, h('span', { class: 'kf-name' }, f.name), h('span', { class: 'kf-size' }, fmtChars(f.chars)))),
           h('button', { class: 'icon-btn sm kf-x', html: ICON.x, title: 'Remove ' + f.name, 'aria-label': 'Remove ' + f.name, onclick: () => removeKnowledge(f) }))))
-        : h('button', { class: 'pp-hint', onclick: () => fileInput.click() }, 'Add text files (docs, notes, code, specs). Lumen reads them in every chat of this project. You can also drop files here.')),
+        : h('button', { class: 'pp-hint', onclick: () => fileInput.click() }, 'Add files (text, code, PDF, Word). Lumen reads them in every chat of this project. You can also drop files here.')),
     card('Defaults for new chats', h('button', { class: 'icon-btn sm', html: ICON.edit, title: 'Edit defaults', 'aria-label': 'Edit defaults', onclick: editProjectDefaults }),
       h('div', { class: 'pp-kv' },
         h('span', {}, 'Mode'), h('b', {}, modeLabel),
@@ -3387,14 +3420,17 @@ function editProjectDefaults() {
 async function uploadKnowledge(files) {
   const id = S.project.project.id;
   for (const f of files) {
-    if (f.size > 1_000_000) { toast(`${f.name} is larger than 1 MB`, true); continue; }
-    let text;
-    try { text = await f.text(); } catch { toast(`${f.name} can't be read (folders can't be added)`, true); continue; }
+    if (f.size > 1_000_000 && !isDocument(f)) { toast(`${f.name} is larger than 1 MB`, true); continue; }
+    let text, note;
+    if (isDocument(f)) {
+      toast(`Reading ${f.name}…`);
+      try { ({ text, note } = await documentText(f)); } catch (e) { toast(`${f.name}: ${e.message}`, true); continue; }
+    } else try { text = await f.text(); } catch { toast(`${f.name} can't be read (folders can't be added)`, true); continue; }
     if (text.includes('\u0000')) { toast(`${f.name} is not a text file`, true); continue; }
     try {
       const r = await api(`/api/projects/${id}/files`, { method: 'POST', body: { name: f.name, text } });
       if (onProject(id)) Object.assign(S.project, { project: r.project, knowledge_chars: r.knowledge_chars, capacity: r.capacity });
-      toast(`Added ${f.name}`);
+      toast(`Added ${f.name}` + (note ? `: ${note}` : ''));
     } catch (e) { toast(e.message, true); }
   }
   await loadProjects();
@@ -4023,6 +4059,7 @@ function bind() {
       generateImage(text, undefined, typed);
       return;
     }
+    if (S.attachments.some((a) => a.reading)) { toast('Wait until the attached files are read, or remove them'); return; }
     input.value = '';
     autoGrow();
     closeSlash();

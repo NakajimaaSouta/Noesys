@@ -55,6 +55,7 @@ mod mcp;
 mod backup;
 mod search;
 mod spending;
+mod documents;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ChatMeta {
@@ -359,6 +360,7 @@ pub fn routes() -> axum::Router<Shared> {
         .merge(search::routes())
         .merge(backup::routes())
         .merge(spending::routes())
+        .merge(documents::routes())
 }
 
 // ---------------------------------------------------------------- UI settings

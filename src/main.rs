@@ -6,6 +6,7 @@ mod changes;
 mod checkpoint;
 mod climb;
 mod diff;
+mod documents;
 mod folder_picker;
 mod config;
 mod desktop;
@@ -90,6 +91,9 @@ enum Cmd {
     Models,
     /// List saved sessions.
     Sessions,
+    /// Lumen starts this itself: the text of the PDF or Word file on stdin, as JSON.
+    #[command(hide = true)]
+    ExtractText,
 }
 
 #[tokio::main]
@@ -106,6 +110,10 @@ async fn main() {
 
 async fn run() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(Cmd::ExtractText) = cli.command {
+        documents::run_child();
+        return Ok(());
+    }
     let cwd = match &cli.cwd {
         Some(p) => std::fs::canonicalize(p).with_context(|| format!("bad --cwd {}", p.display()))?,
         None => std::env::current_dir()?,

@@ -4,8 +4,12 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { docx, lockedPdf, page as pageOf, pdf } from './documents.mjs';
 
 const { deepEqual, equal, ok, match } = assert;
+
+/// Turned back into a file inside the page.
+const b64 = (file) => file.toString('base64');
 
 export const pageChecks = {
   // ---- What the model writes
@@ -309,6 +313,56 @@ export const pageChecks = {
       return { attachments: S.attachments.length, typed: $('#input').value };
     });
     deepEqual(r, { attachments: 1, typed: 'look' });
+  },
+
+  async 'PDF and Word files are attached as text'({ page }) {
+    const r = await page.run(async (files) => {
+      const file = ([name, data]) => new File([Uint8Array.from(atob(data), (c) => c.charCodeAt(0))], name);
+      T.rules.push([/extract-text$/, { delay: 400 }]);
+      const adding = addFiles(files.map(file));
+      const chips = () => [...document.querySelectorAll('#attachments .att')].map((e) => e.textContent + (e.classList.contains('reading') ? '…' : ''));
+      const before = chips();
+      T.submit('sum up');
+      const early = { sent: S.busy, typed: $('#input').value, off: $('#send').disabled };
+      await adding;
+      const toast = $('#toast').textContent;
+      const after = chips();
+      $('#composer').requestSubmit();
+      await T.until(() => S.chat && !S.busy && S.items.length === 2, 'the reply');
+      return { before, early, after, toast, off: $('#send').disabled, sent: S.items[0].text };
+    }, [['a.pdf', b64(pdf([pageOf('Hello PDF')]))], ['b.docx', b64(docx('Plan', 'Step'))], ['c.pdf', b64(lockedPdf())]]);
+    deepEqual(r.before, ['a.pdf…', 'b.docx…', 'c.pdf…']);
+    deepEqual(r.early, { sent: false, typed: 'sum up', off: true });
+    deepEqual(r.after, ['a.pdf', 'b.docx']);
+    match(r.toast, /^c\.pdf: .*password/);
+    equal(r.sent, 'Attached file `a.pdf`:\n\n```\nHello PDF\n```\n\nAttached file `b.docx`:\n\n```\n# Plan\n\nStep\n```\n\nsum up');
+  },
+
+  async 'A document can be removed while it is read'({ page }) {
+    const r = await page.run(async () => {
+      T.rules.push([/extract-text$/, { delay: 300 }]);
+      $('#toast').textContent = '';
+      const adding = addFiles([new File(['x'], 'a.pdf')]);
+      $('#attachments button').click();
+      await adding;
+      return { left: S.attachments.length, toast: $('#toast').textContent };
+    });
+    deepEqual(r, { left: 0, toast: '' });
+  },
+
+  async 'PDF and Word files as project knowledge'({ page, mock }) {
+    const r = await page.run(async (data) => {
+      const p = await api('/api/projects', { method: 'POST', body: { name: 'Docs' } });
+      location.hash = '#/p/' + p.id;
+      await T.until(() => S.project && S.project.project.id === p.id, 'the project');
+      const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
+      await uploadKnowledge([new File([bytes], 'plan.docx'), new File(['nothing'], 'bad.pdf')]);
+      const c = await T.chat('what is the plan 4711', { project: p.id });
+      return { names: [...document.querySelectorAll('.kf-name')].map((e) => e.textContent), toast: $('#toast').textContent, text: await api(`/api/projects/${p.id}/files/plan.docx`), c };
+    }, b64(docx('Plan', 'Step one')));
+    deepEqual([r.names, r.text], [['plan.docx'], '# Plan\n\nStep one']);
+    match(r.toast, /^bad\.pdf: .*not a PDF/);
+    match(mock.systems.get('what is the plan 4711'), /<document name="plan\.docx">\n# Plan\n\nStep one\n<\/document>/);
   },
 
   // ---- Approvals

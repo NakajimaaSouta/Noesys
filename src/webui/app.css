@@ -420,6 +420,7 @@ details.thinking .th-body { border-left: 2px solid var(--border-2); padding: 2px
 .att button { width: 22px; height: 22px; border-radius: 6px; display: grid; place-items: center; color: var(--text-3); flex: none; }
 .att button:hover { background: var(--bg-3); color: var(--text); }
 .att svg { width: 14px; height: 14px; }
+.att.reading svg { animation: spin 1s linear infinite; }
 .att-img { position: relative; padding: 0; background: none; border: 0; }
 .att-img img { width: 58px; height: 58px; object-fit: cover; border-radius: var(--r); border: 1px solid var(--border); cursor: zoom-in; display: block; }
 .att-img button { position: absolute; top: -6px; right: -6px; background: var(--bg-4); color: var(--text); border-radius: 50%; width: 20px; height: 20px; opacity: 0; transition: opacity .12s; }
