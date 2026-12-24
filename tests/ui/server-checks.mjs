@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { docx, endlessPdf, hugePdf, lockedPdf, page, pdf, recursivePdf } from './documents.mjs';
+import { PIXEL } from './mock.mjs';
 
 const { deepEqual, equal, ok, match } = assert;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -358,6 +359,51 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       match(calc(cwd), /a - b/);
     } finally {
       await api.call('/api/mcp/servers/writer', 'DELETE');
+    }
+  },
+
+  async 'The model sees the images of Read and MCP tools'({ api, mock, home, ws, root }) {
+    const cwd = calcProject(ws, 'tool-images');
+    fs.writeFileSync(path.join(cwd, 'shot.png'), Buffer.from(PIXEL, 'base64'));
+    const url = 'data:image/png;base64,' + PIXEL;
+    const seen = () => mock.shown.splice(0);
+    const read = tool('Read', { file_path: 'shot.png' });
+    seen();
+
+    const id = await api.chat({ cwd, permission_mode: 'bypass' });
+    match(result(await api.turn(id, read)), /^\[image .*shot\.png: image\/png, 1x1, 1 KB\]$/);
+    deepEqual(seen(), [url]);
+    // Kept with the chat, but not shown as something the user sent.
+    ok(fs.readFileSync(path.join(home, 'webui', 'chats', id + '.json'), 'utf8').includes(PIXEL));
+    ok(!JSON.stringify((await api.call('/api/chats/' + id)).value.items).includes(PIXEL));
+
+    // A model that can't see goes on without the image, also in later messages.
+    const blind = await api.chat({ cwd, permission_mode: 'bypass' });
+    const events = await api.turn(blind, read + ' #blind');
+    match(JSON.stringify(events), /going on without them/);
+    match(JSON.stringify(events), /TOOLSAID .*no longer shown/);
+    ok(!JSON.stringify(await api.turn(blind, 'thanks')).includes('going on without'));
+    deepEqual(seen(), []);
+
+    const server = path.join(root, 'camera.mjs');
+    fs.writeFileSync(server, `import readline from 'node:readline';
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, method, params } = JSON.parse(line);
+  if (id === undefined) return;
+  const result = method === 'initialize' ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'camera', version: '1' } }
+    : method === 'tools/list' ? { tools: [{ name: 'snap', inputSchema: { type: 'object' } }] }
+    : { content: [{ type: 'image', data: '${PIXEL}', mimeType: 'image/png' }] };
+  console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+});`);
+    equal((await api.call('/api/mcp/servers/camera', 'PUT', { config: { command: process.execPath, args: [server] } })).status, 200);
+    try {
+      const ready = async () => JSON.stringify((await api.call('/api/mcp')).value).includes('"snap"');
+      for (let i = 0; i < 100 && !(await ready()); i++) await sleep(100);
+      const chat = await api.chat({ cwd, permission_mode: 'bypass' });
+      equal(result(await api.turn(chat, tool('mcp__camera__snap', {}))), '[image: image/png, 1x1, 1 KB]');
+      deepEqual(seen(), [url]);
+    } finally {
+      await api.call('/api/mcp/servers/camera', 'DELETE');
     }
   },
 

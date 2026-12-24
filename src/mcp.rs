@@ -6,9 +6,12 @@
 //! Streamable HTTP (JSON-RPC POSTs answered with JSON or an SSE stream).
 
 use crate::providers::sse::Decoder;
+use crate::images::MAX_PER_RESULT;
 use crate::tools::{clip, ProcessTree, ToolOutput};
 use crate::types::ToolSpec;
 use anyhow::{anyhow, bail, Context, Result};
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -669,18 +672,36 @@ pub async fn call(full: &str, input: &Value, cancel: &AtomicBool) -> Result<Tool
     }
     let args = if input.is_object() { input.clone() } else { json!({}) };
     let r = conn.request("tools/call", json!({"name": tool, "arguments": args}), CALL_TIMEOUT, Some(cancel)).await?;
-    let (text, is_error) = render_result(&r);
-    let text = clip(&text, MAX_RESULT_CHARS);
-    Ok(if is_error { ToolOutput::err(text) } else { ToolOutput::ok(text) })
+    let mut out = render_result(&r);
+    out.content = clip(&out.content, MAX_RESULT_CHARS);
+    Ok(out)
 }
 
-/// Text for the model from a tools/call result.
-pub fn render_result(r: &Value) -> (String, bool) {
+/// Text and images for the model from a tools/call result.
+fn render_result(r: &Value) -> ToolOutput {
     let mut parts = Vec::new();
+    let mut images = Vec::new();
+    // Shows the image if it can; the text says what it is, or why it is missing.
+    let mut show = |data: &Value| {
+        let shown = if images.len() >= MAX_PER_RESULT {
+            Err(anyhow!("only the first {MAX_PER_RESULT} images of a result are"))
+        } else {
+            let bytes = B64.decode(data.as_str().unwrap_or("")).map_err(|_| anyhow!("its data is not valid base64"));
+            bytes.and_then(|b| crate::images::for_model(&b))
+        };
+        match shown {
+            Ok((image, about)) => {
+                images.push(image);
+                format!("[image: {about}]")
+            }
+            Err(e) => format!("[image not shown: {e}]"),
+        }
+    };
     for c in r["content"].as_array().cloned().unwrap_or_default() {
         match c["type"].as_str().unwrap_or("") {
             "text" => parts.push(c["text"].as_str().unwrap_or("").to_string()),
-            "image" | "audio" => {
+            "image" => parts.push(show(&c["data"])),
+            "audio" => {
                 let kb = c["data"].as_str().map(|d| d.len() * 3 / 4 / 1024).unwrap_or(0);
                 parts.push(format!("[{} {} ({kb} KB) not shown]", c["type"].as_str().unwrap_or(""), c["mimeType"].as_str().unwrap_or("")));
             }
@@ -688,6 +709,9 @@ pub fn render_result(r: &Value) -> (String, bool) {
                 let res = &c["resource"];
                 match res["text"].as_str() {
                     Some(t) => parts.push(format!("[resource {}]\n{t}", res["uri"].as_str().unwrap_or(""))),
+                    None if res["blob"].is_string() && res["mimeType"].as_str().is_some_and(|t| crate::images::MEDIA_TYPES.contains(&t)) => {
+                        parts.push(format!("[resource {}]\n{}", res["uri"].as_str().unwrap_or(""), show(&res["blob"])))
+                    }
                     None => parts.push(format!("[binary resource {}]", res["uri"].as_str().unwrap_or(""))),
                 }
             }
@@ -701,7 +725,7 @@ pub fn render_result(r: &Value) -> (String, bool) {
         }
     }
     let text = if parts.is_empty() { "(no output)".to_string() } else { parts.join("\n") };
-    (text, r["isError"].as_bool().unwrap_or(false))
+    ToolOutput { content: text, is_error: r["isError"].as_bool().unwrap_or(false), images }
 }
 
 /// One line for the transcript: the tool's first string argument.
@@ -751,9 +775,19 @@ mod tests {
         assert_eq!(full_name("my server", "read.file"), "mcp__my_server__read_file");
         assert!(full_name("x", &"y".repeat(100)).len() <= 64);
         let r = json!({"content": [{"type": "text", "text": "hi"}, {"type": "image", "data": "AAAA", "mimeType": "image/png"}], "isError": true});
-        let (t, e) = render_result(&r);
-        assert!(t.starts_with("hi\n[image image/png"));
-        assert!(e);
+        let out = render_result(&r);
+        assert_eq!((out.content.as_str(), out.is_error), ("hi\n[image not shown: not a PNG, JPEG, GIF or WebP image]", true));
+        assert!(out.images.is_empty());
+
+        let png = B64.encode(crate::images::tests::png(20, 10));
+        // The type a server claims can be wrong: the data decides.
+        let image = json!({"type": "image", "data": png, "mimeType": "image/jpeg"});
+        let blob = json!({"type": "resource", "resource": {"uri": "x://shot", "mimeType": "image/png", "blob": png}});
+        let out = render_result(&json!({"content": [image, blob]}));
+        assert_eq!(out.content, "[image: image/png, 20x10, 1 KB]\n[resource x://shot]\n[image: image/png, 20x10, 1 KB]");
+        assert_eq!(out.images.iter().map(|i| (i.media_type.as_str(), &i.data)).collect::<Vec<_>>(), [("image/png", &png); 2]);
+        let many = render_result(&json!({"content": vec![image; MAX_PER_RESULT + 1]}));
+        assert_eq!((many.images.len(), many.content.matches("not shown").count()), (MAX_PER_RESULT, 1));
         let cfg: McpFile = serde_json::from_str(r#"{"mcpServers":{"a":{"command":"npx","args":["-y","x"],"foo":1},"b":{"type":"http","url":"https://x/mcp"}}}"#).unwrap();
         assert!(!cfg.servers["a"].is_http());
         assert!(cfg.servers["b"].is_http());

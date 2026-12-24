@@ -13,7 +13,7 @@ use crate::checkpoint::Checkpoint;
 use crate::config::Config;
 use crate::permissions::{Action, Decision, Permissions};
 use crate::router::Router;
-use crate::types::ToolSpec;
+use crate::types::{Image, ToolSpec};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -108,14 +108,16 @@ fn normalize(p: &Path) -> PathBuf {
 pub struct ToolOutput {
     pub content: String,
     pub is_error: bool,
+    /// Shown to the model next to `content`.
+    pub images: Vec<Image>,
 }
 
 impl ToolOutput {
     pub fn ok(s: impl Into<String>) -> Self {
-        ToolOutput { content: s.into(), is_error: false }
+        ToolOutput { content: s.into(), is_error: false, images: Vec::new() }
     }
     pub fn err(s: impl Into<String>) -> Self {
-        ToolOutput { content: s.into(), is_error: true }
+        ToolOutput { content: s.into(), is_error: true, images: Vec::new() }
     }
 }
 
@@ -135,7 +137,7 @@ pub fn shell_name() -> &'static str {
 pub fn specs(sub_agent: bool, search: &search::SearchConfig) -> Vec<ToolSpec> {
     let mut v = vec![
         spec("Read",
-            "Read a text file, or the text of a PDF or Word (.docx) file. Returns lines prefixed with line numbers (cat -n style). Use offset/limit for large files. You must Read a file before you Edit or overwrite it.",
+            "Read a text file, or the text of a PDF or Word (.docx) file, or look at an image (PNG, JPEG, GIF, WebP). Text comes as lines prefixed with line numbers (cat -n style). Use offset/limit for large files. You must Read a file before you Edit or overwrite it.",
             json!({"type":"object","properties":{
                 "file_path":{"type":"string","description":"Absolute or cwd-relative path"},
                 "offset":{"type":"integer","description":"1-based line to start from"},

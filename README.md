@@ -339,6 +339,9 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
   message) for vision models (Claude, GPT-4o and later, Gemini, Llama 3.2 Vision,
   Qwen-VL…). Images larger than 2048 px or 4.5 MB are scaled down in the browser
   first. Click a picture to open it full size. Editing a message keeps its images.
+  The agent also sees images it opens with `Read` and those MCP tools return, such as
+  screenshots (up to 5 MB and 8000 px a side). A model that can't see images goes on without
+  them. A long chat keeps only the newest ones; the agent can open a file again.
 - **Images out**: with image generation set up (*Settings → Images*), the **Image**
   button in the composer turns the next message into a prompt. The picture appears
   in the chat and is saved in `~/.lumen/webui/images/`. In Agent mode the agent
@@ -407,7 +410,7 @@ multi-line input; Ctrl+C interrupts a running turn.
 
 | Tool | What it does | Approval |
 |---|---|---|
-| Read | numbered lines, offset/limit; the text of PDF and Word files | only outside the workspace |
+| Read | numbered lines, offset/limit; the text of PDF and Word files; shows the model PNG, JPEG, GIF and WebP images | only outside the workspace |
 | Write / Edit | create, overwrite (after Read), exact-string replace (CRLF-aware) | yes (or `accept-edits`) |
 | Glob / Grep / LS | `.gitignore`-aware search | only outside the workspace |
 | Bash | PowerShell on Windows, bash elsewhere; timeout, output capped | yes |

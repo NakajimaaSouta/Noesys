@@ -5,6 +5,7 @@
 use crate::config::{self, ProviderKind};
 use crate::providers::openai;
 use crate::router::Router;
+use crate::types::Image;
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -30,6 +31,65 @@ pub fn check_image(media_type: &str, data: &str) -> Result<()> {
         bail!("the data is not a PNG, JPEG, GIF or WebP image");
     }
     Ok(())
+}
+
+/// Longest side a provider accepts (Anthropic's limit).
+const MAX_SIDE: u32 = 8000;
+/// Images shown from one tool result.
+pub const MAX_PER_RESULT: usize = 8;
+
+/// An image for the model, from a file or a tool, and a line that describes it.
+/// Checked here: a provider would refuse every later request of the chat too.
+pub fn for_model(bytes: &[u8]) -> Result<(Image, String)> {
+    let media_type = sniff(bytes).ok_or_else(|| anyhow!("not a PNG, JPEG, GIF or WebP image"))?;
+    if bytes.len() > MAX_IMAGE_BYTES {
+        bail!("the image is {:.1} MB; the limit is 5 MB", bytes.len() as f64 / 1_048_576.0);
+    }
+    let (w, h) = dimensions(bytes).filter(|(w, h)| *w > 0 && *h > 0).ok_or_else(|| anyhow!("the image is damaged"))?;
+    if w.max(h) > MAX_SIDE {
+        bail!("the image is {w}x{h} pixels; the limit is {MAX_SIDE} on each side");
+    }
+    let about = format!("{media_type}, {w}x{h}, {} KB", bytes.len().div_ceil(1024));
+    Ok((Image { media_type: media_type.into(), data: B64.encode(bytes) }, about))
+}
+
+/// Width and height, from the header.
+fn dimensions(b: &[u8]) -> Option<(u32, u32)> {
+    let be16 = |i: usize| Some(u16::from_be_bytes(b.get(i..i + 2)?.try_into().ok()?) as u32);
+    let le16 = |i: usize| Some(u16::from_le_bytes(b.get(i..i + 2)?.try_into().ok()?) as u32);
+    let be32 = |i: usize| Some(u32::from_be_bytes(b.get(i..i + 4)?.try_into().ok()?));
+    match sniff(b)? {
+        "image/png" => Some((be32(16)?, be32(20)?)),
+        "image/gif" => Some((le16(6)?, le16(8)?)),
+        "image/webp" => match b.get(12..16)? {
+            b"VP8 " => Some((le16(26)? & 0x3fff, le16(28)? & 0x3fff)),
+            b"VP8L" => {
+                let bits = le16(21)? | le16(23)? << 16;
+                Some(((bits & 0x3fff) + 1, (bits >> 14 & 0x3fff) + 1))
+            }
+            b"VP8X" => {
+                let side = |i: usize| Some((le16(i)? | (*b.get(i + 2)? as u32) << 16) + 1);
+                Some((side(24)?, side(27)?))
+            }
+            _ => None,
+        },
+        _ => {
+            // JPEG: walk the segments up to the one that starts the frame.
+            let mut i = 2;
+            loop {
+                if *b.get(i)? != 0xFF {
+                    return None;
+                }
+                match *b.get(i + 1)? {
+                    0xFF => i += 1, // padding
+                    0x01 | 0xD0..=0xD8 => i += 2,
+                    0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => return Some((be16(i + 7)?, be16(i + 5)?)),
+                    0xD9 | 0xDA => return None,
+                    _ => i += 2 + be16(i + 2)? as usize,
+                }
+            }
+        }
+    }
 }
 
 /// Split `data:image/png;base64,....` into (media_type, data), if valid.
@@ -214,8 +274,42 @@ pub fn referenced(text: &str) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// The start of a PNG file: enough for everything that is checked here.
+    pub(crate) fn png(w: u32, h: u32) -> Vec<u8> {
+        let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        b.extend(w.to_be_bytes());
+        b.extend(h.to_be_bytes());
+        b
+    }
+
+    #[test]
+    fn images_for_the_model_are_checked() {
+        let (image, about) = for_model(&png(800, 600)).unwrap();
+        assert_eq!((image.media_type.as_str(), about.as_str()), ("image/png", "image/png, 800x600, 1 KB"));
+        assert_eq!(B64.decode(image.data).unwrap(), png(800, 600));
+        let why = |b: &[u8]| for_model(b).unwrap_err().to_string();
+        assert!(why(&png(8001, 5)).contains("8001x5"));
+        assert!(why(&png(5, 5)[..18]).contains("damaged"));
+        assert!(why(b"<svg/>").contains("not a PNG"));
+        let mut big = png(5, 5);
+        big.resize(MAX_IMAGE_BYTES + 1, 0);
+        assert!(why(&big).contains("limit is 5 MB"));
+    }
+
+    #[test]
+    fn sizes_of_every_type() {
+        assert_eq!(dimensions(b"GIF89a\x20\x03\x58\x02"), Some((800, 600)));
+        let jpeg = b"\xff\xd8\xff\xe0\0\x04ab\xff\xff\xc2\0\x0b\x08\x02\x58\x03\x20";
+        assert_eq!(dimensions(jpeg), Some((800, 600)));
+        assert_eq!(dimensions(&jpeg[..12]), None);
+        let webp = |kind: &[u8], rest: &[u8]| dimensions(&[b"RIFF\0\0\0\0WEBP", kind, b"\0\0\0\0", rest].concat());
+        assert_eq!(webp(b"VP8 ", b"\0\0\0\x9d\x01\x2a\x20\x03\x58\x02"), Some((800, 600)));
+        assert_eq!(webp(b"VP8L", b"\x2f\x1f\xc3\x95\0"), Some((800, 600)));
+        assert_eq!(webp(b"VP8X", b"\0\0\0\0\x1f\x03\0\x57\x02\0"), Some((800, 600)));
+    }
 
     #[test]
     fn data_urls_and_names() {

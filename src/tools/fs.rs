@@ -5,6 +5,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use globset::{Glob, GlobMatcher};
 use regex::RegexBuilder;
 use serde_json::Value;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -33,9 +34,32 @@ fn read_text(path: &Path) -> Result<String> {
 
 pub fn read(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
     let path = ctx.resolve(str_arg(input, "file_path")?);
+    if is_image(&path) {
+        return read_image(&path);
+    }
     let text = read_text(&path)?;
     ctx.mark_read(&path);
     numbered(&path, &text, input)
+}
+
+/// By its content. An image has zero bytes near its start; a text that happens
+/// to begin like one doesn't.
+fn is_image(path: &Path) -> bool {
+    let mut head = Vec::new();
+    let read = std::fs::File::open(path).and_then(|f| f.take(8192).read_to_end(&mut head));
+    read.is_ok() && head.contains(&0) && crate::images::sniff(&head).is_some()
+}
+
+/// It doesn't count as read: Edit and Write would replace the image with text.
+fn read_image(path: &Path) -> Result<ToolOutput> {
+    let size = std::fs::metadata(path)?.len();
+    if size > crate::images::MAX_IMAGE_BYTES as u64 {
+        bail!("{}: the image is {:.1} MB; the limit is 5 MB", path.display(), size as f64 / 1_048_576.0);
+    }
+    let (image, about) = crate::images::for_model(&std::fs::read(path)?).with_context(|| path.display().to_string())?;
+    let mut out = ToolOutput::ok(format!("[image {}: {about}]", path.display()));
+    out.images.push(image);
+    Ok(out)
 }
 
 /// The text of a PDF or Word file. It doesn't count as read: Edit and Write
@@ -368,6 +392,24 @@ mod tests {
         std::fs::write(&f, latin).unwrap();
         assert!(edit(&ctx, &json!({"file_path": "a.txt", "old_string": "one", "new_string": "1"})).is_err());
         assert_eq!(std::fs::read(&f).unwrap(), latin);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn images_are_shown_but_not_overwritten() {
+        let (ctx, dir) = test_ctx("images");
+        let png = crate::images::tests::png(20, 10);
+        std::fs::write(dir.join("a.dat"), &png).unwrap();
+        let out = read(&ctx, &json!({"file_path": "a.dat"})).unwrap();
+        assert!(out.content.ends_with("a.dat: image/png, 20x10, 1 KB]"), "{}", out.content);
+        assert_eq!(out.images, [crate::images::for_model(&png).unwrap().0]);
+        assert!(write(&ctx, &json!({"file_path": "a.dat", "content": "x"})).is_err());
+
+        std::fs::write(dir.join("a.txt"), "GIF89a is a format").unwrap();
+        let text = read(&ctx, &json!({"file_path": "a.txt"})).unwrap();
+        assert!(text.content.contains("is a format") && text.images.is_empty());
+        std::fs::write(dir.join("a.bin"), b"\0\x01").unwrap();
+        assert!(read(&ctx, &json!({"file_path": "a.bin"})).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 

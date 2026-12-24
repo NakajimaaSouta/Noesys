@@ -11,6 +11,13 @@ pub enum Role {
     Assistant,
 }
 
+/// An image, base64-encoded.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Image {
+    pub media_type: String,
+    pub data: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Block {
@@ -27,6 +34,9 @@ pub enum Block {
         content: String,
         #[serde(default)]
         is_error: bool,
+        /// What the tool shows the model, next to the text in `content`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<Image>,
     },
     /// An image the user attached (user messages only), base64-encoded.
     Image {
@@ -41,6 +51,9 @@ pub enum Block {
         value: Value,
     },
 }
+
+/// Roughly 1,600 tokens per image, expressed in characters.
+const IMAGE_CHARS: usize = 6400;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Message {
@@ -84,10 +97,9 @@ impl Message {
             .map(|b| match b {
                 Block::Text { text } => text.len(),
                 Block::ToolUse { input, .. } => input.to_string().len() + 32,
-                Block::ToolResult { content, .. } => content.len() + 32,
+                Block::ToolResult { content, images, .. } => content.len() + 32 + images.len() * IMAGE_CHARS,
                 Block::Opaque { value, .. } => value.to_string().len() / 4,
-                // Roughly 1,600 tokens per image, expressed in characters.
-                Block::Image { .. } => 6400,
+                Block::Image { .. } => IMAGE_CHARS,
             })
             .sum()
     }

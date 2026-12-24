@@ -615,7 +615,7 @@ fn add_message(items: &mut Vec<Item>, i: usize, m: &Message) {
     match m.role {
         Role::User => {
             for b in &m.content {
-                if let Block::ToolResult { tool_use_id, content, is_error } = b {
+                if let Block::ToolResult { tool_use_id, content, is_error, .. } = b {
                     if let Some(Item::Assistant { parts, .. }) = items.last_mut() {
                         // Some servers reuse ids ("call_0"): fill the first call still open.
                         let open = parts.iter_mut().find_map(|p| match p {
@@ -2426,7 +2426,7 @@ mod tests {
     }
 
     fn results(id: &str, question: Option<&str>) -> Message {
-        let mut content = vec![Block::ToolResult { tool_use_id: id.into(), content: "r".into(), is_error: false }];
+        let mut content = vec![Block::ToolResult { tool_use_id: id.into(), content: "r".into(), is_error: false, images: Vec::new() }];
         content.extend(question.map(|text| Block::Text { text: text.into() }));
         Message { role: Role::User, content }
     }

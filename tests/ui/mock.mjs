@@ -2,12 +2,13 @@
 // what it does: #hang, #fail, #empty, #flaky, #slow N, #md text, or
 // #tool Name {json}, with #thenhang to hang once the tool has run, or
 // #steps [["Name", {json}], …] #then text, which ends with that text.
+// Images that a tool returned are collected in `shown`; a prompt with #blind refuses them.
 // #by {"m1": "…", "m2": "…"} gives each model words of its own.
 // It is also a web search service, of each kind Lumen knows: the query #searchhang
 // gets no answer, #searchlimit is too many, and the key "bad" is refused.
 import http from 'node:http';
 
-const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+export const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /// Start it on a free port. `cancelled` holds the prompts whose client left early,
@@ -20,6 +21,7 @@ export async function startMock() {
   const limits = new Map();
   const anthropic = [];
   const searches = [];
+  const shown = [];
 
   const server = http.createServer(async (req, res) => {
     let raw = '';
@@ -73,6 +75,12 @@ export async function startMock() {
     const { model, messages, max_tokens } = JSON.parse(raw);
     // Real providers refuse this too.
     if (messages.some((m) => m.role === 'assistant' && m.content === null && !m.tool_calls)) return fail('assistant content is null');
+    // The images of tools come in a user message of their own, after the results.
+    const isShot = (x, i) => messages[i - 1]?.role === 'tool' && Array.isArray(x.content) && /^Returned by the tool call/.test(x.content[0].text);
+    const shots = messages.filter(isShot);
+    if (shots.length && raw.includes('#blind')) return fail('this model does not support image input');
+    shown.push(...shots.flatMap((x) => x.content.filter((p) => p.type === 'image_url').map((p) => p.image_url.url)));
+    messages.splice(0, messages.length, ...messages.filter((x) => !shots.includes(x)));
     const last = messages[messages.length - 1];
     let text = messages.filter((m) => m.role === 'user').pop()?.content ?? '';
     if (Array.isArray(text)) text = text.map((p) => p.text || '').join('\n');
@@ -145,6 +153,7 @@ export async function startMock() {
     limits,
     anthropic,
     searches,
+    shown,
     close() { server.closeAllConnections(); server.close(); },
   };
 }

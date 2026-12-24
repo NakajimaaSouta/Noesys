@@ -428,6 +428,8 @@ impl Agent {
             ask.push_str(&format!("\nFocus especially on: {f}"));
         }
         close_tool_calls(&mut history, "(skipped)");
+        // The replies say what mattered in them, and the task model may not see images.
+        drop_tool_images(&mut history, 0, "left out of the summary");
         match history.last_mut() {
             Some(m) if m.role == Role::User => m.content.push(Block::Text { text: ask }),
             _ => history.push(Message::user_text(ask)),
@@ -589,6 +591,29 @@ impl Agent {
                     result = router.complete(&self.model, &req, &mut on, &self.ctx.cancel).await;
                 }
             }
+            // A model that can't see images refuses every request that holds one. The
+            // user didn't choose to send those of tools, so go on without them.
+            if let Err(e) = &result {
+                let mut without = self.messages.clone();
+                if !self.ctx.cancel.load(Ordering::Relaxed)
+                    && refuses_images(&format!("{e:#}"))
+                    && drop_tool_images(&mut without, 0, "the model could not be shown images")
+                {
+                    self.emit(AgentEvent::Notice { text: "the model did not accept the images from tools; going on without them".into() });
+                    let req = Request {
+                        system: &self.system,
+                        messages: &without,
+                        tools: &self.tools,
+                        max_tokens: self.ctx.config.max_tokens_for(&self.model),
+                        params: if self.params.is_empty() { None } else { Some(&self.params) },
+                        cache: true,
+                    };
+                    result = router.complete(&self.model, &req, &mut on, &self.ctx.cancel).await;
+                    if result.is_ok() {
+                        self.messages = without;
+                    }
+                }
+            }
             drop(on);
             if !quiet {
                 self.emit(AgentEvent::StepEnd);
@@ -660,7 +685,7 @@ impl Agent {
             let mut results = Vec::new();
             for (id, name, input) in calls {
                 if self.ctx.cancel.load(Ordering::Relaxed) {
-                    results.push(Block::ToolResult { tool_use_id: id, content: INTERRUPTED.into(), is_error: true });
+                    results.push(Block::ToolResult { tool_use_id: id, content: INTERRUPTED.into(), is_error: true, images: Vec::new() });
                     continue;
                 }
                 let summary = tools::summarize(&name, &input);
@@ -669,7 +694,7 @@ impl Agent {
                 if !self.tools.iter().any(|t| t.name == name) {
                     let content = format!("the tool `{name}` is not available in this conversation");
                     self.emit(AgentEvent::ToolResult { id: id.clone(), name: name.clone(), content: content.clone(), is_error: true });
-                    results.push(Block::ToolResult { tool_use_id: id, content, is_error: true });
+                    results.push(Block::ToolResult { tool_use_id: id, content, is_error: true, images: Vec::new() });
                     continue;
                 }
                 // Race the tool against Stop: a long command or fetch is abandoned
@@ -683,7 +708,7 @@ impl Agent {
                             content: INTERRUPTED.into(),
                             is_error: true,
                         });
-                        results.push(Block::ToolResult { tool_use_id: id, content: INTERRUPTED.into(), is_error: true });
+                        results.push(Block::ToolResult { tool_use_id: id, content: INTERRUPTED.into(), is_error: true, images: Vec::new() });
                         continue;
                     }
                 };
@@ -693,9 +718,10 @@ impl Agent {
                     content: out.content.clone(),
                     is_error: out.is_error,
                 });
-                results.push(Block::ToolResult { tool_use_id: id, content: out.content, is_error: out.is_error });
+                results.push(Block::ToolResult { tool_use_id: id, content: out.content, is_error: out.is_error, images: out.images });
             }
             self.push_user(results);
+            limit_tool_images(&mut self.messages);
             if self.ctx.cancel.load(Ordering::Relaxed) {
                 bail!("interrupted");
             }
@@ -747,11 +773,71 @@ fn shorten_results(history: &mut [Message], room: u64) {
     }
 }
 
+/// Every request repeats the images of earlier tool results, and providers limit
+/// how many and how much a request may hold (Anthropic: from 21 on, smaller ones).
+const MAX_TOOL_IMAGES: usize = 16;
+const MAX_TOOL_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+
+/// Past a limit, keep only the newest images, up to half of it: dropping one at
+/// every step would make the provider's cache useless.
+fn limit_tool_images(messages: &mut [Message]) {
+    let sizes: Vec<usize> = messages
+        .iter()
+        .rev()
+        .flat_map(|m| m.content.iter().rev())
+        .filter_map(|b| if let Block::ToolResult { images, .. } = b { Some(images) } else { None })
+        .flat_map(|images| images.iter().rev().map(|i| i.data.len()))
+        .collect();
+    if sizes.len() <= MAX_TOOL_IMAGES && sizes.iter().sum::<usize>() <= MAX_TOOL_IMAGE_BYTES {
+        return;
+    }
+    let mut total = 0;
+    let fit = sizes
+        .iter()
+        .take(MAX_TOOL_IMAGES / 2)
+        .take_while(|n| {
+            total += **n;
+            total <= MAX_TOOL_IMAGE_BYTES / 2
+        })
+        .count();
+    drop_tool_images(messages, fit, "too many images; get it again if you need it");
+}
+
+/// Take the images out of tool results, except the `keep` newest, and say so in
+/// their text. True if there were any.
+fn drop_tool_images(messages: &mut [Message], mut keep: usize, why: &str) -> bool {
+    let mut dropped = false;
+    for b in messages.iter_mut().rev().flat_map(|m| m.content.iter_mut().rev()) {
+        let Block::ToolResult { content, images, .. } = b else { continue };
+        let gone = images.len().saturating_sub(keep);
+        keep -= images.len() - gone;
+        if gone > 0 {
+            images.drain(..gone);
+            content.push_str(&format!("\n[{gone} image(s) no longer shown: {why}]"));
+            dropped = true;
+        }
+    }
+    if dropped {
+        // Claude refuses thinking when a message before it has changed.
+        for m in messages {
+            m.content.retain(|b| !matches!(b, Block::Opaque { .. }));
+        }
+    }
+    dropped
+}
+
+/// Does this error of a provider say that it doesn't take images?
+fn refuses_images(error: &str) -> bool {
+    let e = error.to_lowercase();
+    // The last two: servers that only know messages of plain text.
+    ["image", "vision", "multimodal", "multi-modal", "modalit", "expected a string", "must be a string"].iter().any(|w| e.contains(w))
+}
+
 /// Answer tool calls left open at the end with `note`, so the history is valid.
 fn close_tool_calls(messages: &mut Vec<Message>, note: &str) {
     let Some(last) = messages.last().filter(|m| m.role == Role::Assistant) else { return };
     let results: Vec<Block> =
-        last.tool_uses().into_iter().map(|(id, _, _)| Block::ToolResult { tool_use_id: id, content: note.into(), is_error: true }).collect();
+        last.tool_uses().into_iter().map(|(id, _, _)| Block::ToolResult { tool_use_id: id, content: note.into(), is_error: true, images: Vec::new() }).collect();
     if !results.is_empty() {
         messages.push(Message { role: Role::User, content: results });
     }
@@ -817,11 +903,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    fn shot(data: &str) -> Block {
+        let image = crate::types::Image { media_type: "image/png".into(), data: data.into() };
+        Block::ToolResult { tool_use_id: "t".into(), content: "shot".into(), is_error: false, images: vec![image] }
+    }
+
+    fn shown(messages: &[Message]) -> Vec<String> {
+        let blocks = messages.iter().flat_map(|m| &m.content);
+        blocks.flat_map(|b| if let Block::ToolResult { images, .. } = b { images.iter().map(|i| i.data.clone()).collect() } else { vec![] }).collect()
+    }
+
+    #[test]
+    fn only_the_newest_tool_images_are_kept() {
+        let think = Block::Opaque { provider: "x".into(), value: serde_json::json!({"type": "thinking"}) };
+        let mut h: Vec<Message> = (0..MAX_TOOL_IMAGES).map(|i| Message { role: Role::User, content: vec![shot(&i.to_string())] }).collect();
+        h.push(Message { role: Role::Assistant, content: vec![think, Block::Text { text: "ok".into() }] });
+        limit_tool_images(&mut h);
+        assert_eq!((shown(&h).len(), h[MAX_TOOL_IMAGES].content.len()), (MAX_TOOL_IMAGES, 2), "within the limit: left alone");
+        h.push(Message { role: Role::User, content: vec![shot("new"), shot("newest")] });
+        limit_tool_images(&mut h);
+        assert_eq!(shown(&h), ["10", "11", "12", "13", "14", "15", "new", "newest"]);
+        assert!(matches!(&h[0].content[0], Block::ToolResult { content, .. } if content.contains("no longer shown")));
+        assert_eq!(h[MAX_TOOL_IMAGES].content.len(), 1, "the thinking was about what is gone");
+
+        let big = "x".repeat(MAX_TOOL_IMAGE_BYTES / 3);
+        let mut h = vec![Message { role: Role::User, content: vec![shot(&big), shot(&big), shot(&big), shot("small")] }];
+        limit_tool_images(&mut h);
+        assert_eq!(shown(&h).iter().map(String::len).collect::<Vec<_>>(), [big.len(), 5]);
+    }
+
     #[test]
     fn long_results_are_cut_only_as_far_as_needed() {
         let result = |n: usize| Message {
             role: Role::User,
-            content: vec![Block::ToolResult { tool_use_id: "t".into(), content: "x".repeat(n), is_error: false }],
+            content: vec![Block::ToolResult { tool_use_id: "t".into(), content: "x".repeat(n), is_error: false, images: Vec::new() }],
         };
         let mut h = vec![Message::user_text("keep me"), result(100_000), result(500)];
         shorten_results(&mut h, 100_000);
