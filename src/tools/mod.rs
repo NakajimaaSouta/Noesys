@@ -5,6 +5,7 @@ pub mod net;
 pub mod search;
 mod shell;
 mod web;
+mod webaudit;
 
 pub use shell::{kill_all, run_exact, ProcessTree};
 
@@ -187,6 +188,12 @@ pub fn specs(sub_agent: bool, search: &search::SearchConfig) -> Vec<ToolSpec> {
                 "ports":{"type":"string","description":"Optional: comma-separated ports, ranges or names (default: well-known ports)"},
                 "timeout_ms":{"type":"integer","description":"Per-port timeout in ms (default 1500, max 10000)"}},
                 "required":["host"],"additionalProperties":false})),
+        spec("WebAudit",
+            "Quick web application audit: checks security headers, probes common files and directories, tests for basic SQL injection and reflected XSS. This is reconnaissance, not a full scanner — it finds obvious misconfigurations and simple injection points. For deep testing use Bash with sqlmap, nikto, or a browser. Only audit sites you own or have permission to test.",
+            json!({"type":"object","properties":{
+                "url":{"type":"string","description":"Full URL to audit, e.g. \"http://example.com/login\""},
+                "timeout_ms":{"type":"integer","description":"Timeout in ms (default 5000, max 30000)"}},
+                "required":["url"],"additionalProperties":false})),
     ];
     // Only offered when web search is set up.
     if search.ready() {
@@ -256,6 +263,7 @@ pub fn summarize(name: &str, input: &Value) -> String {
         "WebFetch" => s("url"),
         "WebSearch" => s("query"),
         "PortScan" => format!("{} ports {}", s("host"), input["ports"].as_str().unwrap_or("(default)")),
+        "WebAudit" => s("url"),
         "Agent" => s("description"),
         "Skill" => s("skill"),
         "Memory" => format!("{}: {}", s("action"), if input["text"].is_string() { s("text") } else { s("id") }),
@@ -274,6 +282,7 @@ fn subject<'a>(name: &str, input: &'a Value) -> &'a str {
         "WebFetch" => "url",
         "WebSearch" => "query",
         "PortScan" => "host",
+        "WebAudit" => "url",
         "Glob" | "Grep" | "LS" => "path",
         _ => "file_path",
     };
@@ -287,7 +296,7 @@ fn approval_detail(name: &str, input: &Value) -> String {
     let prefixed = |text: &str, p: &str| text.lines().map(|l| format!("{p}{l}")).collect::<Vec<_>>().join("\n");
     match name {
         // Never shortened: what is cut off could be the part that matters.
-        "Bash" | "WebFetch" | "WebSearch" | "PortScan" => subject(name, input).to_string(),
+        "Bash" | "WebFetch" | "WebSearch" | "PortScan" | "WebAudit" => subject(name, input).to_string(),
         "Write" => format!("{}\n\n{}", s("file_path"), clip(s("content"), 6_000)),
         "Edit" => format!(
             "{}{}\n\n{}\n{}",
@@ -336,6 +345,7 @@ pub async fn execute(ctx: &Arc<ToolCtx>, name: &str, input: &Value, sink: &Sink)
         "WebFetch" => web::fetch(ctx, input).await,
         "WebSearch" => search::run(ctx, input).await,
         "PortScan" => net::scan(ctx, input).await,
+        "WebAudit" => webaudit::audit(ctx, input).await,
         "TodoWrite" => todo_write(ctx, input),
         "GenerateImage" => generate_image(ctx, input).await,
         "Skill" => crate::skills::run_tool(ctx, input),

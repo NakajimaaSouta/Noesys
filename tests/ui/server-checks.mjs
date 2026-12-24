@@ -142,6 +142,31 @@ export const serverChecks = {
     ok(asked(events), 'it did not ask');
   },
 
+  async 'WebAudit finds security header issues'({ api }) {
+    // A minimal server that returns no security headers. It also returns 200 for
+    // any path, so the tool finds "accessible paths" too.
+    const server = net.createServer((s) => {
+      s.write('HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><head><title>Test</title></head><body>Hi</body></html>');
+      s.end();
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const port = server.address().port;
+    try {
+      const id = await api.chat({ permission_mode: 'bypass' });
+      const events = await api.turn(id, tool('WebAudit', { url: `http://127.0.0.1:${port}/` }));
+      const out = result(events);
+      // The server returns 200 for everything, so we get both headers and paths.
+      ok(out.includes('Missing security headers') || out.includes('Found accessible paths'), out);
+    } finally {
+      server.close();
+    }
+  },
+
+  async 'WebAudit asks before it audits'({ api }) {
+    const events = await api.turn(await api.chat(), tool('WebAudit', { url: 'http://127.0.0.1:1/' }));
+    ok(asked(events), 'it did not ask');
+  },
+
   async 'Reading outside the workspace asks first'({ api, root }) {
     const file = path.join(root, 'outside.txt');
     fs.writeFileSync(file, 'SECRET');
