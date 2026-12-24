@@ -1,6 +1,7 @@
 //! Built-in tools the model can call.
 
 mod fs;
+pub mod net;
 pub mod search;
 mod shell;
 mod web;
@@ -179,6 +180,13 @@ pub fn specs(sub_agent: bool, search: &search::SearchConfig) -> Vec<ToolSpec> {
         spec("WebFetch",
             "Fetch a URL over HTTP(S) and return its text content (HTML is converted to plain text, truncated to ~50k characters).",
             json!({"type":"object","properties":{"url":{"type":"string"}},"required":["url"],"additionalProperties":false})),
+        spec("PortScan",
+            "Reconnaissance: scan a host (hostname or IP) for open TCP ports. Tries to connect to each port; open ports may come back with a service banner, and web ports with an HTTP status and page title. With no ports it scans a list of well-known ones (ssh, http, https, rdp, databases...). Ports can be numbers, ranges like \"8000-8100\" or names like \"ssh,http\". Use it as a first look at a server or service on the network; deeper probing (nmap, curl -v) goes through Bash.",
+            json!({"type":"object","properties":{
+                "host":{"type":"string","description":"Hostname or IP to scan, e.g. \"192.168.1.10\" or \"localhost\""},
+                "ports":{"type":"string","description":"Optional: comma-separated ports, ranges or names (default: well-known ports)"},
+                "timeout_ms":{"type":"integer","description":"Per-port timeout in ms (default 1500, max 10000)"}},
+                "required":["host"],"additionalProperties":false})),
     ];
     // Only offered when web search is set up.
     if search.ready() {
@@ -247,6 +255,7 @@ pub fn summarize(name: &str, input: &Value) -> String {
         "Bash" => s("command"),
         "WebFetch" => s("url"),
         "WebSearch" => s("query"),
+        "PortScan" => format!("{} ports {}", s("host"), input["ports"].as_str().unwrap_or("(default)")),
         "Agent" => s("description"),
         "Skill" => s("skill"),
         "Memory" => format!("{}: {}", s("action"), if input["text"].is_string() { s("text") } else { s("id") }),
@@ -264,6 +273,7 @@ fn subject<'a>(name: &str, input: &'a Value) -> &'a str {
         "Bash" => "command",
         "WebFetch" => "url",
         "WebSearch" => "query",
+        "PortScan" => "host",
         "Glob" | "Grep" | "LS" => "path",
         _ => "file_path",
     };
@@ -277,7 +287,7 @@ fn approval_detail(name: &str, input: &Value) -> String {
     let prefixed = |text: &str, p: &str| text.lines().map(|l| format!("{p}{l}")).collect::<Vec<_>>().join("\n");
     match name {
         // Never shortened: what is cut off could be the part that matters.
-        "Bash" | "WebFetch" | "WebSearch" => subject(name, input).to_string(),
+        "Bash" | "WebFetch" | "WebSearch" | "PortScan" => subject(name, input).to_string(),
         "Write" => format!("{}\n\n{}", s("file_path"), clip(s("content"), 6_000)),
         "Edit" => format!(
             "{}{}\n\n{}\n{}",
@@ -325,6 +335,7 @@ pub async fn execute(ctx: &Arc<ToolCtx>, name: &str, input: &Value, sink: &Sink)
         "Bash" => shell::bash(ctx, input).await,
         "WebFetch" => web::fetch(ctx, input).await,
         "WebSearch" => search::run(ctx, input).await,
+        "PortScan" => net::scan(ctx, input).await,
         "TodoWrite" => todo_write(ctx, input),
         "GenerateImage" => generate_image(ctx, input).await,
         "Skill" => crate::skills::run_tool(ctx, input),

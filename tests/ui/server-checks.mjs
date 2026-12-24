@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { docx, endlessPdf, hugePdf, lockedPdf, page, pdf, recursivePdf } from './documents.mjs';
 
@@ -110,6 +111,37 @@ const m1 = 'mock/m1: 20', m2 = 'mock/m2: 200';
 
 /// These run at the same time.
 export const serverChecks = {
+  async 'PortScan finds an open port on this machine'({ api }) {
+    // A listener of our own: nothing outside this test is touched.
+    const server = net.createServer((s) => s.end('LUMEN-TEST\r\n'));
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const port = server.address().port;
+    try {
+      const id = await api.chat({ permission_mode: 'bypass' });
+      const events = await api.turn(id, tool('PortScan', { host: '127.0.0.1', ports: String(port) }));
+      const out = result(events);
+      ok(out.includes(`${port}/tcp  open`), out);
+      ok(out.includes('LUMEN-TEST'), 'no banner:\n' + out);
+    } finally {
+      server.close();
+    }
+  },
+
+  async 'PortScan refuses a URL and reports closed ports'({ api }) {
+    const id = await api.chat({ permission_mode: 'bypass' });
+    const bad = result(await api.turn(id, tool('PortScan', { host: 'http://example.com' })));
+    match(bad, /hostname or IP/);
+    // Port 1 is all but always closed; a closed scan is an ok answer, not an error.
+    const closed = await api.turn(id, tool('PortScan', { host: '127.0.0.1', ports: '1', timeout_ms: '300' }));
+    ok(!closed.some((e) => e.type === 'error'), JSON.stringify(closed));
+    match(result(closed), /No open TCP ports/);
+  },
+
+  async 'PortScan asks before it scans'({ api }) {
+    const events = await api.turn(await api.chat(), tool('PortScan', { host: '127.0.0.1', ports: '1' }));
+    ok(asked(events), 'it did not ask');
+  },
+
   async 'Reading outside the workspace asks first'({ api, root }) {
     const file = path.join(root, 'outside.txt');
     fs.writeFileSync(file, 'SECRET');
