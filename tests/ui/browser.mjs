@@ -103,6 +103,7 @@ export async function openBrowser(exe, profile, origin, ws) {
   });
   await cdp('Runtime.enable');
   await cdp('Page.enable');
+  await cdp('Emulation.setFocusEmulationEnabled', { enabled: true }); // or leaving a field sends no blur
 
   const evaluate = async (expression) => {
     const { result, error } = await cdp('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
@@ -127,6 +128,17 @@ export async function openBrowser(exe, profile, origin, ws) {
       }
       await sleep(120);
       await evaluate(`(${helpers})(${JSON.stringify(ws)})`);
+    },
+    /// Give the page another size; without one it gets its own back.
+    size: (width, height) => (width ? cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false }) : cdp('Emulation.clearDeviceMetricsOverride')),
+    /// Click with the real mouse, held down for `ms`, in the middle of what `find` (a function of the page) returns.
+    async click(find, ms = 120) {
+      const [x, y] = await evaluate(`(() => { const r = (${find})().getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
+      const mouse = (type) => cdp('Input.dispatchMouseEvent', { type, x, y, button: 'left', buttons: type === 'mousePressed' ? 1 : 0, clickCount: 1 });
+      await mouse('mousePressed');
+      await sleep(ms);
+      await mouse('mouseReleased');
+      await sleep(100);
     },
     async close() {
       const gone = new Promise((r) => proc.once('exit', r));

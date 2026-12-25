@@ -140,7 +140,7 @@ pub struct Agent {
     /// The instructions and tools that the thinking in `messages` was made with.
     thinking_for: Option<u64>,
     sub_agent: bool,
-    /// Chat mode: the model that rejected tools (the Memory tool). It gets none.
+    /// Chat mode: the model that rejected tools (Memory and Planner). It gets none.
     no_tools: Option<String>,
     /// After a failed compaction: how full the context gets before the next try.
     compact_from: u64,
@@ -313,11 +313,18 @@ impl Agent {
             }
         }
         if !self.sub_agent {
+            let takes_tools = !(self.chat_mode && self.no_tools.as_ref() == Some(&self.model));
             // What Lumen remembers about the user, in every chat.
-            let tool = crate::memory::tool_enabled() && !(self.chat_mode && self.no_tools.as_ref() == Some(&self.model));
+            let tool = crate::memory::tool_enabled() && takes_tools;
             self.system.push_str(&crate::memory::prompt_section(tool));
             if tool {
                 self.tools.push(crate::memory::tool_spec());
+            }
+            // The user's tasks and events, looked up when they are needed.
+            let access = crate::planner::access();
+            if takes_tools && access != crate::planner::Access::Off {
+                self.system.push_str(&crate::planner::prompt_section(access));
+                self.tools.push(crate::planner::tool_spec(access));
             }
         }
         let custom = self.user_system.trim();
@@ -541,6 +548,7 @@ impl Agent {
         self.compact_from = 0;
         self.turn_start = self.messages.len();
         if !self.sub_agent {
+            self.ctx.planned.lock().unwrap().clear();
             // MCP servers still starting (e.g. right after launch) get a moment.
             tokio::select! {
                 _ = crate::mcp::wait_starting(std::time::Duration::from_secs(15)) => {}
@@ -637,7 +645,7 @@ impl Agent {
             let router = self.ctx.router();
             let call_start = std::time::Instant::now();
             let mut result = router.complete(&self.model, &req, &mut on, &self.ctx.cancel).await;
-            // Chat mode only offers the Memory tool; a model without tool support gets none.
+            // Chat mode only offers Memory and Planner; a model without tool support gets none.
             if let Err(e) = &result {
                 if self.chat_mode && !self.tools.is_empty() && !self.ctx.cancel.load(Ordering::Relaxed) && format!("{e:#}").to_lowercase().contains("tool") {
                     self.no_tools = Some(self.model.clone());

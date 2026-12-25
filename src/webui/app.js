@@ -47,6 +47,7 @@ const ICON = {
   coins: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M15 9.2C14.5 8 13.4 7.5 12 7.5c-1.7 0-3 .8-3 2.2 0 3 6 1.6 6 4.6 0 1.4-1.3 2.2-3 2.2-1.5 0-2.7-.6-3.2-1.8M12 5.5v13"/></svg>',
   climb: '<svg viewBox="0 0 24 24"><path d="M3 20h5v-5h5v-5h5V5h3"/></svg>',
   shield: '<svg viewBox="0 0 24 24"><path d="M12 3 5 6v6c0 4.5 3 7.7 7 9 4-1.3 7-4.5 7-9V6z"/></svg>',
+  calendar: '<svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="15" rx="2"/><path d="M4 10h16M8 3v4M16 3v4"/></svg>',
   brain: '<svg viewBox="0 0 24 24"><path d="M9 4a3 3 0 0 0-3 3 3 3 0 0 0-2 5 3 3 0 0 0 2 5 3 3 0 0 0 6 1V5a3 3 0 0 0-3-1zM15 4a3 3 0 0 1 3 3 3 3 0 0 1 2 5 3 3 0 0 1-2 5 3 3 0 0 1-6 1"/></svg>',
   file: '<svg viewBox="0 0 24 24"><path d="M14 3H6v18h12V7zM14 3v4h4"/></svg>',
   gear: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1 7 17M17 7l2.1-2.1"/></svg>',
@@ -102,7 +103,7 @@ const S = {
   stream: null, // the reply this page is reading: { id: chat id, ctl }
   streamItem: null, // assistant item being streamed
   draft: { model: '', mode: 'agent', cwd: '', permission_mode: 'ask' },
-  view: 'chat', // 'chat' | 'projects' (list) | 'project' (one project's page)
+  view: 'chat', // 'chat' | 'projects' (list) | 'project' (one project's page) | 'planner' (planner/*.js)
   project: null, // the open project page: {project, chats, knowledge_chars, capacity}
   projects: [], // project list, for names and the move-to-project dialog
   projQuery: '', projSort: 'recent', projArchived: false,
@@ -694,7 +695,7 @@ function showPanel(on, remember = true) {
   if (remember && PANEL_WIDE.matches) localStorage.setItem('lumen.panel', on ? '1' : '0');
   renderPanel();
   if (on) { loadConnectors(); loadDiff(); }
-  if (atBottom) scrollBottom();
+  if (atBottom && !isPage(S.view)) scrollBottom();
 }
 
 /// What the chat's replies changed on disk, all together.
@@ -899,10 +900,12 @@ function renderHeader() {
   const pid = S.view === 'chat' && S.chat ? S.chat.project : null;
   $('#crumb').hidden = !pid;
   if (pid) { $('#crumb').href = '#/p/' + pid; $('#crumb-label').textContent = projectName(pid); }
-  $('#nav-projects').classList.toggle('active', S.view !== 'chat');
+  $('#nav-projects').classList.toggle('active', S.view === 'projects' || S.view === 'project');
+  $('#nav-planner').classList.toggle('active', S.view === 'planner');
   $('#new-chat').classList.toggle('active', S.view === 'chat' && !S.chat);
   renderPanel();
   document.title = S.view === 'projects' ? 'Projects · Lumen'
+    : S.view === 'planner' ? 'Planner · Lumen'
     : S.view === 'project' && S.project ? `${S.project.project.name} · Lumen`
     : S.chat ? `${S.chat.title} · Lumen` : 'Lumen';
 }
@@ -1235,8 +1238,21 @@ function renderMemoryTool(p) {
     h('button', { class: 'link-btn', onclick: () => openSettings('personalization') }, 'Manage'));
 }
 
+/// What the Planner tool changed, as a line like the one of Memory. The result names
+/// the task or event; the input of a change may only hold its id.
+function renderPlannerTool(p) {
+  const said = str(p.result).split('\n')[0].replace(/^[^:]*: (task|event) \[\w+\] /, '');
+  const label = p.result == null ? 'Updating planner…' : p.is_error ? 'Planner not updated'
+    : { add: 'Added to planner', update: 'Planner updated', delete: 'Moved to planner trash', restore: 'Restored in planner' }[p.input.action];
+  return h('div', { class: 'mem-note' + (p.is_error ? ' err' : '') },
+    h('span', { class: 'mem-ic', html: p.result == null ? ICON.spin : ICON.calendar }),
+    h('span', { class: 'mem-label' }, label),
+    p.result == null ? null : h('span', { class: 'mem-text', title: said }, said));
+}
+
 function renderTool(p) {
   if (p.name === 'Memory') return renderMemoryTool(p);
+  if (p.name === 'Planner' && ['add', 'update', 'delete', 'restore'].includes((p.input || {}).action)) return renderPlannerTool(p);
   const running = p.result == null && S.busy;
   // A quiet line of text, as in Claude; only what still runs or went wrong stands out.
   const det = h('details', { class: 'tool' },
@@ -1518,20 +1534,24 @@ function renderAssistant(item, isLast) {
   return h('div', { class: 'msg assistant', role: 'group', 'aria-label': 'Reply' }, body);
 }
 
+/// The pages that are no chat: they have no message box.
+const isPage = (view) => view === 'projects' || view === 'planner';
+
 function renderThread() {
   const thread = $('#thread');
   thread.innerHTML = '';
   const main = $('#main');
-  main.classList.toggle('is-page', S.view === 'projects');
+  main.classList.toggle('is-page', isPage(S.view));
   main.classList.toggle('is-project', S.view === 'project');
   $('#proj-panel').hidden = S.view !== 'project';
-  const wasPage = main.dataset.view === 'projects';
+  if (!plHere()) plLeave();
+  const wasPage = isPage(main.dataset.view);
   main.dataset.view = S.view;
-  if (wasPage && S.view !== 'projects') autoGrow(); // the composer was hidden; size it now
-  if (S.view === 'projects') {
+  if (wasPage && !isPage(S.view)) autoGrow(); // the composer was hidden; size it now
+  if (isPage(S.view)) {
     main.classList.remove('is-empty');
     $('#below').innerHTML = '';
-    thread.append(projectsPage());
+    thread.append(S.view === 'planner' ? plannerPage() : projectsPage());
     renderTodos();
     return;
   }
@@ -2518,7 +2538,7 @@ const TABS = [
   { k: 'models', label: 'Models', icon: 'cube', keys: 'default task fast model hide show', render: modelsTab },
   { k: 'images', label: 'Images', icon: 'image', keys: 'image generation dall-e gpt-image size quality vision picture', render: imagesTab },
   { k: 'search', label: 'Web Search', icon: 'globe', keys: 'internet websearch brave tavily searxng key', render: webSearchTab },
-  { k: 'personalization', label: 'Personalization', icon: 'brain', keys: 'memory remember forget personal preferences about me', render: personalizationTab },
+  { k: 'personalization', label: 'Personalization', icon: 'brain', keys: 'memory remember forget personal preferences about me planner tasks events calendar schedule', render: personalizationTab },
   { k: 'skills', label: 'Skills', icon: 'bolt', keys: 'skill slash command skill.md claude instructions', render: skillsTab },
   { k: 'mcp', label: 'MCP', icon: 'plug', keys: 'mcp model context protocol server tools connector integration npx', render: mcpTab },
   { k: 'chats', label: 'Chats', icon: 'chat', keys: 'import export archive archived delete', render: chatsTab },
@@ -3327,7 +3347,7 @@ async function patchProject(id, body) {
 
 async function deleteProject(p) {
   const n = p.chat_count != null ? p.chat_count : (S.project && S.project.chats ? S.project.chats.length : 0);
-  const ok = await confirm2('Delete project?', `"${p.name}" will be deleted permanently, together with its instructions, knowledge files and ${plural(n, 'chat')}. This cannot be undone.`);
+  const ok = await confirm2('Delete project?', `"${p.name}" will be deleted permanently, together with its instructions, knowledge files and ${plural(n, 'chat')}. This cannot be undone. Its tasks stay in the Planner.`);
   if (!ok) return;
   try {
     const r = await api('/api/projects/' + p.id, { method: 'DELETE' });
@@ -3447,6 +3467,7 @@ function renderProjectPanel() {
   const card = (title, action, ...kids) => h('section', { class: 'pp-card' }, h('div', { class: 'pp-head' }, h('h3', {}, title), action), ...kids);
   const modeLabel = { agent: 'Agent', chat: 'Chat' }[p.mode] || 'Default';
   panel.append(
+    plProjectCard(p),
     card('Instructions', h('button', { class: 'icon-btn sm', html: p.instructions ? ICON.edit : ICON.plus, title: 'Edit instructions', 'aria-label': 'Edit instructions', onclick: editInstructions }),
       p.instructions
         ? h('button', { class: 'pp-instr', onclick: editInstructions }, p.instructions)
@@ -3666,8 +3687,23 @@ function slashKey(e) {
 
 // --- Settings → Personalization (memory)
 
+/// What the assistant may do with the planner.
+async function plannerAccess(el) {
+  let access;
+  try { ({ access } = await api('/api/planner')); } catch (e) { el.append(h('div', { class: 'st-help' }, e.message), hr()); return; }
+  const select = selectEl(access, [['write', 'Read and change'], ['read', 'Read only'], ['off', 'Off']], async (v) => {
+    try { ({ access } = await api('/api/planner/settings', { method: 'PUT', body: { access: v } })); } catch (e) { toast(e.message, true); }
+    select.value = access;
+  });
+  select.setAttribute('aria-label', 'Planner access');
+  el.append(row('Planner', select, 'What Lumen may do with your tasks and events in chats. What it reads goes to the model you chat with.'), hr());
+}
+
 async function personalizationTab(el) {
   el.innerHTML = '';
+  const planner = h('div');
+  el.append(planner);
+  await plannerAccess(planner);
   let v;
   try { v = await api('/api/memory'); } catch (e) { el.append(h('div', { class: 'st-help' }, e.message)); return; }
   const call = async (path, opts) => {
@@ -4050,6 +4086,7 @@ function route() {
   let m;
   if ((m = hash.match(/^#\/c\/([\w-]+)/))) { if (!S.chat || S.chat.id !== m[1] || !S.items.length || S.view !== 'chat') openChat(m[1]); }
   else if (hash.startsWith('#/projects')) showProjects();
+  else if ((m = hash.match(/^#\/planner(?:\/(list|board|calendar|trash))?/))) showPlanner(m[1] || 'today');
   else if ((m = hash.match(/^#\/p\/([\w-]+)/))) openProject(m[1]);
   else if (S.chat || S.view !== 'chat' || S.draft.project) newChat();
   if (innerWidth <= 860) document.body.classList.add('sb-closed');
@@ -4183,7 +4220,7 @@ function bind() {
     if (!isFiles(e)) return;
     e.preventDefault();
     $('#composer').classList.remove('drag');
-    if (S.view !== 'projects') addFiles([...e.dataTransfer.files]); // no composer there
+    if (!isPage(S.view)) addFiles([...e.dataTransfer.files]); // no composer there
   });
   // Anywhere else the browser would open the file in place of Lumen.
   for (const type of ['dragover', 'drop']) window.addEventListener(type, (e) => { if (isFiles(e)) e.preventDefault(); });
@@ -4213,6 +4250,7 @@ function bind() {
       if (menuOpen) $('#menu-root').innerHTML = '';
       else if (top) { if (top.closeModal) top.closeModal(); }
       else if (e.target.id === 'search' && e.target.value) return; // Esc empties the search box
+      else if (plClose()) return;
       else if (!$('#stop').hidden) $('#stop').click();
     }
   });
@@ -4353,11 +4391,12 @@ async function boot() {
   resetDraft();
   renderHeader();
   // Open a linked chat or project right away instead of flashing the new-chat screen first.
-  if (!/^#\/(c|p|projects)/.test(location.hash)) renderThread();
+  if (!/^#\/(c|p|projects|planner)/.test(location.hash)) renderThread();
   if (PANEL_WIDE.matches) showPanel(localStorage.getItem('lumen.panel') !== '0', false);
   const lists = Promise.all([loadChats(), refreshModels(), loadProjects()]);
   route();
   await lists;
+  if (S.view === 'planner') renderThread(); // now with the names of the projects
   autoGrow();
   $('#input').focus();
 }

@@ -1,5 +1,5 @@
 //! Backup and restore of everything that is the user's in ~/.lumen: chats (with
-//! their images), generated images, projects, settings and profile, memory,
+//! their images), generated images, projects, settings and profile, memory, the planner,
 //! skills, MCP servers, connections, terminal sessions and spending, as one .zip file.
 //!
 //! API keys and tokens are replaced by a placeholder unless the user asks to
@@ -18,7 +18,7 @@ const MAX_UNPACKED: u64 = 8 * 1024 * 1024 * 1024;
 /// What a backup holds, relative to ~/.lumen. Files that hold secrets are
 /// handled by `redact` / `unredact`.
 const FILES: &[&str] = &["config.toml", "webui.toml", "LUMEN.md", "ORION.md", "memory.json", "mcp.json", "skills.json"];
-const DIRS: &[&str] = &["webui", "skills", "sessions", "usage"];
+const DIRS: &[&str] = &["webui", "skills", "sessions", "usage", "planner"];
 
 fn home() -> PathBuf {
     crate::config::home_dir()
@@ -435,7 +435,7 @@ mod tests {
         unredact(&mut v, Some(&current));
         assert_eq!(v["providers"]["openai"]["api_key"], "sk-here");
         assert!(v["mcpServers"]["gh"]["env"].get("GITHUB_TOKEN").is_none());
-        assert!(allowed("webui/chats/a.json") && allowed("memory.json") && allowed("usage/2026-12.jsonl"));
+        assert!(allowed("webui/chats/a.json") && allowed("memory.json") && allowed("planner/planner.json") && allowed("usage/2026-12.jsonl"));
         assert!(!allowed("target/x") && !allowed("desktop/webview/x"));
     }
 

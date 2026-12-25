@@ -96,6 +96,17 @@ fn load_or_404(id: &str) -> Result<Project, Response> {
     load(id).ok_or_else(|| err(StatusCode::NOT_FOUND, "project not found"))
 }
 
+/// Every project, archived ones too.
+fn all() -> Vec<Project> {
+    let Ok(rd) = std::fs::read_dir(projects_dir()) else { return Vec::new() };
+    rd.flatten().filter_map(|e| e.file_name().to_str().and_then(load)).collect()
+}
+
+/// (id, name) of every project.
+pub fn names() -> Vec<(String, String)> {
+    all().into_iter().map(|p| (p.id, p.name)).collect()
+}
+
 /// Text added to the system prompt of every chat in the project.
 pub fn context(id: &str) -> Option<String> {
     let p = load(id)?;
@@ -145,16 +156,7 @@ struct ListQuery {
 
 async fn list(Query(q): Query<ListQuery>) -> Response {
     let counts = chat_counts();
-    let mut out: Vec<Project> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(projects_dir()) {
-        for e in rd.flatten() {
-            if let Some(p) = e.file_name().to_str().and_then(load) {
-                if p.archived == q.archived {
-                    out.push(p);
-                }
-            }
-        }
-    }
+    let mut out: Vec<Project> = all().into_iter().filter(|p| p.archived == q.archived).collect();
     out.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.updated.cmp(&a.updated)));
     let list: Vec<Value> = out
         .into_iter()
@@ -302,6 +304,8 @@ async fn remove(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -> Respo
     if let Err(e) = std::fs::remove_dir_all(project_dir(&id)) {
         return err(StatusCode::INTERNAL_SERVER_ERROR, format!("could not delete the project: {e}"));
     }
+    // Its tasks stay. If the planner can't be changed now, they show no project all the same.
+    let _ = crate::planner::leave_project(&id);
     Json(json!({"ok": true, "deleted_chats": ids.len()})).into_response()
 }
 

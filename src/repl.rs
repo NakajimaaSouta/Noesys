@@ -78,6 +78,7 @@ fn new_chat(old: &tools::ToolCtx) -> Arc<tools::ToolCtx> {
         read_files: Default::default(),
         todos: Default::default(),
         changes: Default::default(),
+        planned: Default::default(),
     })
 }
 

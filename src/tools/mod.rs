@@ -51,6 +51,8 @@ pub struct ToolCtx {
     pub todos: Mutex<Vec<Todo>>,
     /// Records the running reply's file changes for "Revert" (web UI only).
     pub changes: Mutex<Option<crate::changes::Recorder>>,
+    /// What the running reply changed in the planner, for Climb to undo.
+    pub planned: Mutex<Vec<crate::planner::Change>>,
 }
 
 impl ToolCtx {
@@ -282,6 +284,7 @@ pub fn summarize(name: &str, input: &Value) -> String {
         "Agent" => s("description"),
         "Skill" => s("skill"),
         "Memory" => format!("{}: {}", s("action"), if input["text"].is_string() { s("text") } else { s("id") }),
+        "Planner" => format!("{}: {}", s("action"), ["title", "id", "query", "from"].iter().map(|k| s(k)).find(|v| !v.is_empty()).unwrap_or_default()),
         n if n.starts_with("mcp__") => crate::mcp::summary_arg(input),
         "TodoWrite" => format!("{} items", input["todos"].as_array().map(|a| a.len()).unwrap_or(0)),
         _ => String::new(),
@@ -365,6 +368,7 @@ pub async fn execute(ctx: &Arc<ToolCtx>, name: &str, input: &Value, sink: &Sink)
         "GenerateImage" => generate_image(ctx, input).await,
         "Skill" => crate::skills::run_tool(ctx, input),
         "Memory" => crate::memory::run_tool(input),
+        "Planner" => crate::planner::run_tool(input, &ctx.planned),
         n if n.starts_with("mcp__") => {
             let folder = if crate::mcp::is_read_only(n) { None } else { ctx.before_command().await };
             let out = crate::mcp::call(n, input, &ctx.cancel).await;
@@ -418,6 +422,7 @@ pub(crate) fn test_ctx(name: &str) -> (ToolCtx, PathBuf) {
         read_files: Default::default(),
         todos: Default::default(),
         changes: Default::default(),
+        planned: Default::default(),
     };
     (ctx, dir)
 }

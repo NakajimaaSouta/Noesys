@@ -119,6 +119,17 @@ const sameText = (a, b) => {
   ok(a === b, `different from character ${i} on: ${near(a)} instead of ${near(b)}`);
 };
 
+/// Another Lumen on `home`: a function that starts it and gives { other: its API, stop }.
+async function anotherLumen({ exe, env, home, ws }) {
+  const port = await new Promise((r) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
+  return async () => {
+    const proc = spawn(exe, ['serve', '--port', String(port)], { cwd: ws, env: { ...env, LUMEN_HOME: home }, stdio: 'ignore', windowsHide: true });
+    const other = client(`http://127.0.0.1:${port}`, ws);
+    while (!(await other.call('/api/info').catch(() => null))) await sleep(100);
+    return { other, stop: () => new Promise((r) => { proc.once('exit', r); proc.kill(); }) };
+  };
+}
+
 export const serverChecks = {
   async 'PortScan finds an open port on this machine'({ api }) {
     // A listener of our own: nothing outside this test is touched.
@@ -787,6 +798,15 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     deepEqual((await climbs(api, id)).at(-1).attempts.map((a) => [a.model, a.ended]), [['mock/m1', 'answered']]);
   },
 
+  async 'Climb: what a failed attempt put in the planner is taken back'({ api, ws }) {
+    const id = await api.chat({ model: 'climb', cwd: climbProject(ws, 'climb-planner'), permission_mode: 'bypass' });
+    const plan = ['Planner', { action: 'add', title: 'Climb planner check' }];
+    await api.turn(id, by(steps([plan, ...BAD_FIX], 'Fixed.'), steps([plan, ...FIX], 'Fixed.')));
+    deepEqual((await climbs(api, id))[0].attempts.map((a) => a.ended), ['failed', 'passed']);
+    const { items, trash } = (await api.call('/api/planner')).value;
+    equal([...items, ...trash].filter((i) => i.title === plan[1].title).length, 1);
+  },
+
   async 'Climb: good work stays with the cheap model'({ api, ws }) {
     const cwd = climbProject(ws, 'climb-cheap');
     const id = await api.chat({ model: 'climb', cwd, permission_mode: 'bypass' });
@@ -1263,6 +1283,138 @@ async function damaged(home, name, text, check) {
 
 /// These damage the server's own files, stop every chat or keep the server busy, so they run one after another at the end.
 export const damageChecks = {
+  // Here because the setting changes the prompt of every chat.
+  async 'Planner: the model reads and changes it, as far as the user allows'({ api, base, mock, root }) {
+    const day = (n) => new Date(Date.now() + n * 864e5).toLocaleDateString('sv');
+    const id = await api.chat(); // asks first, but not for the planner
+    const plan = async (input) => { const e = await api.turn(id, tool('Planner', input)); ok(!asked(e)); return result(e); };
+    const found = async () => (await api.call('/api/planner')).value;
+    const added = await plan({ action: 'add', kind: 'event', title: 'Dentist', when: day(1) + 'T10:00', end: day(1) + 'T10:45' });
+    match(added, /^Added: event \[p\d+\] Dentist/);
+    const pid = /p\d+/.exec(added)[0];
+    match(await plan({ action: 'list', from: day(1), to: day(1) }), /Now: [\s\S]*Dentist .*10:00-10:45/);
+    await plan({ action: 'update', id: pid, when: day(3) + 'T15:00' });
+    const dentist = (await found()).items.find((i) => i.id === pid);
+    deepEqual([dentist.end, dentist.source], [day(3) + 'T15:45', 'lumen']);
+    await plan({ action: 'delete', id: pid });
+    ok((await found()).trash.some((i) => i.id === pid));
+
+    // By hand, and in a backup.
+    equal((await api.call('/api/planner/items/' + pid + '/restore', 'POST')).status, 200);
+    equal((await api.call('/api/planner/items', 'POST', { title: 'x', when: 'soon' })).status, 400);
+    const mine = (await api.call('/api/planner/items', 'POST', { title: 'Backed up task' })).value.id;
+    match(String(unzipped(root, 'planner.zip', await (await fetch(base + '/api/backup')).arrayBuffer())), /Backed up task/);
+    equal((await api.call(`/api/planner/items/${mine}?forever=true`, 'DELETE')).status, 400, 'only from the trash');
+    await api.call('/api/planner/items/' + mine, 'DELETE');
+    await api.call(`/api/planner/items/${mine}?forever=true`, 'DELETE');
+    const all = await found();
+    ok(![...all.items, ...all.trash].some((i) => i.id === mine));
+
+    // Chat mode has it too. A chat that is open notices the setting.
+    const chat = await api.chat({ mode: 'chat' });
+    match(result(await api.turn(chat, tool('Planner', { action: 'get', id: pid }))), /Dentist/);
+    try {
+      await api.call('/api/planner/settings', 'PUT', { access: 'read' });
+      match(await plan({ action: 'delete', id: pid }), /only lets you read/);
+      match(await plan({ action: 'list' }), /Dentist/);
+      await api.call('/api/planner/settings', 'PUT', { access: 'off' });
+      match(await plan({ action: 'list' }), /not available/);
+      await api.turn(id, 'planner off 1');
+      ok(!mock.systems.get('planner off 1').includes('# Planner'));
+    } finally {
+      await api.call('/api/planner/settings', 'PUT', { access: 'write' });
+    }
+    await api.turn(id, 'planner on 1');
+    match(mock.systems.get('planner on 1'), /# Planner\n/);
+  },
+
+  async 'Planner: tags, subtasks, comments and projects'({ api }) {
+    const p = (await api.call('/api/projects', 'POST', { name: 'Balcony' })).value;
+    const id = await api.chat();
+    const plan = async (input) => result(await api.turn(id, tool('Planner', input)));
+    const found = async (pid) => (await api.call('/api/planner')).value.items.find((i) => i.id === pid);
+    const added = await plan({ action: 'add', title: 'Grow herbs', project: 'balcony', start: '2030-03-01', when: '2030-03-09', tags: ['a/b c'], add_subtasks: ['Buy pots'], comment: 'Sunny side' });
+    match(added, /starts Fri 2030-03-01 · due Sat 2030-03-09 · to do · project "Balcony" · 0\/1 subtasks done · #a\/b c/);
+    const pid = /p\d+/.exec(added)[0];
+    match(await plan({ action: 'update', id: pid, project: 'Kitchen' }), /no project "Kitchen"[\s\S]*"Balcony"/);
+    const item = await found(pid);
+    deepEqual([item.project, item.comments[0].source], [p.id, 'lumen']);
+    const patch = async (body) => (await api.call('/api/planner/items/' + pid, 'PATCH', body)).value;
+    ok((await patch({ set_subtasks: [{ id: item.subtasks[0].id, done: true }] })).subtasks[0].done);
+    equal((await patch({ delete_comments: [item.comments[0].id], comment: 'Mine' })).comments.map((c) => c.source + c.text).join(), 'userMine');
+
+    const url = '/api/planner/tags/' + encodeURIComponent('a/b c');
+    equal((await api.call(url, 'PATCH', { color: 'javascript' })).status, 400);
+    const v = (await api.call(url, 'PATCH', { name: 'Herbs', color: 'green' })).value;
+    deepEqual([v.tags.find((t) => t.name === 'Herbs').color, v.items.find((i) => i.id === pid).tags], ['green', ['Herbs']]);
+    equal((await api.call('/api/planner/tags/Herbs', 'DELETE')).value.tags.some((t) => t.name === 'Herbs'), false);
+
+    await api.call('/api/projects/' + p.id, 'DELETE');
+    deepEqual([(await found(pid)).project, (await found(pid)).tags], ['', []], 'the task stays, without its project');
+  },
+
+  async 'Planner: everything is there after a restart'({ exe, env, home, ws, root }) {
+    const own = path.join(root, 'restart-home');
+    fs.mkdirSync(own);
+    fs.copyFileSync(path.join(home, 'config.toml'), path.join(own, 'config.toml'));
+    const start = await anotherLumen({ exe, env, home: own, ws });
+    let { other, stop } = await start();
+    try {
+      const call = async (...a) => { const r = await other.call(...a); equal(r.status, 200, JSON.stringify(r.value)); return r.value; };
+      const project = await call('/api/projects', 'POST', { name: 'Kebun 🌱' });
+      const task = await call('/api/planner/items', 'POST', { title: 'Tanam "cabai" <b>', notes: '# Rencana\n\n- satu', start: '2030-01-02', when: '2030-01-05T09:30', status: 'doing', priority: 'high',
+        tags: ['Luar', 'pagi'], project: project.id, add_subtasks: ['Beli pot', 'Isi tanah'], comment: 'Tanya Budi' });
+      await call('/api/planner/items/' + task.id, 'PATCH', { set_subtasks: [{ id: task.subtasks[1].id, done: true }], comment: 'Sudah' });
+      await call('/api/planner/items', 'POST', { kind: 'event', title: 'Panen', when: '2030-03-01', end: '2030-03-03' });
+      const gone = await call('/api/planner/items', 'POST', { title: 'Old' });
+      await call('/api/planner/items/' + gone.id, 'DELETE');
+      await call('/api/planner/tags/Luar', 'PATCH', { name: 'Outside', color: 'pink' });
+      await call('/api/planner/tags', 'POST', { name: 'Unused' });
+      await call('/api/planner/settings', 'PUT', { access: 'read' });
+      const before = await call('/api/planner');
+      deepEqual([before.items.length, before.trash.length, before.tags.length, before.access], [2, 1, 3, 'read']);
+      const saved = before.items.find((i) => i.id === task.id);
+      deepEqual([saved.tags, saved.subtasks.map((s) => s.done), saved.comments.length, saved.start, saved.when], [['Outside', 'pagi'], [false, true], 2, '2030-01-02', '2030-01-05T09:30']);
+      // Ended at once, as when the computer goes off: nothing waits to be saved.
+      await stop();
+      ({ other, stop } = await start());
+      deepEqual(await call('/api/planner'), before);
+      equal((await call('/api/projects')).find((p) => p.id === project.id).name, 'Kebun 🌱');
+      // And it goes on from there: a new id, and the trash gives back.
+      const used = JSON.stringify(before).match(/"id":"[psc]\d+"/g).map((s) => Number(s.match(/\d+/)[0]));
+      const next = await call('/api/planner/items', 'POST', { title: 'After' });
+      ok(Number(next.id.slice(1)) > Math.max(...used), next.id);
+      equal((await call('/api/planner/items/' + gone.id + '/restore', 'POST')).title, 'Old');
+    } finally {
+      await stop();
+    }
+  },
+
+  async 'Planner: two Lumens changing it at once lose nothing, also over a restart'({ api, exe, env, home, ws }) {
+    const start = await anotherLumen({ exe, env, home, ws });
+    let { other, stop } = await start();
+    try {
+      const add = (who, name) => who.call('/api/planner/items', 'POST', { title: 'At once ' + name });
+      const made = await Promise.all(Array.from({ length: 80 }, (_, n) => add(n % 2 ? api : other, n)));
+      deepEqual(made.filter((r) => r.status !== 200).map((r) => r.value), []);
+      equal(new Set(made.map((r) => r.value.id)).size, 80);
+      await stop();
+      ({ other, stop } = await start());
+      const kept = (await other.call('/api/planner')).value.items.filter((i) => i.title.startsWith('At once '));
+      equal(kept.length, 80);
+    } finally {
+      await stop();
+    }
+  },
+
+  async 'Saving does not wipe a damaged planner.json'({ api, home }) {
+    await damaged(home, 'planner/planner.json', '{"items":[{"id":"p1","title":"precious"}', async (read) => {
+      ok((await api.call('/api/planner/items', 'POST', { title: 'new' })).status >= 400);
+      match(read(), /precious/);
+      ok((await api.call('/api/planner')).status >= 400);
+    });
+  },
+
   // Here because a skill or MCP server that another check adds would change the prompt.
   async 'Claude: each request repeats the one before and caches up to its end'({ api, mock }) {
     await api.call('/api/connections/claude', 'PUT', { kind: 'anthropic', base_url: mock.url.replace(/\/v1$/, ''), models: ['claude-x'] });

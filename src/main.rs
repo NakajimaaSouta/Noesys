@@ -14,6 +14,7 @@ mod images;
 mod mcp;
 mod memory;
 mod permissions;
+mod planner;
 mod proof;
 mod providers;
 mod repl;
@@ -311,6 +312,7 @@ fn make_ctx(cwd: &std::path::Path, cfg: &Arc<Config>, router: &Arc<router::Route
         read_files: Mutex::new(Default::default()),
         todos: Mutex::new(Vec::new()),
         changes: Default::default(),
+        planned: Default::default(),
     })
 }
 

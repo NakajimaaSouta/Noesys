@@ -31,6 +31,19 @@ use tokio_stream::StreamExt;
 const INDEX_HTML: &str = include_str!("webui/index.html");
 const APP_JS: &str = include_str!("webui/app.js");
 const APP_CSS: &str = include_str!("webui/app.css");
+const PLANNER_CSS: &str = include_str!("webui/planner/planner.css");
+/// The scripts of the planner page by name, see index.html.
+const PLANNER_JS: &[(&str, &str)] = &[
+    ("store.js", include_str!("webui/planner/store.js")),
+    ("fields.js", include_str!("webui/planner/fields.js")),
+    ("today.js", include_str!("webui/planner/today.js")),
+    ("table.js", include_str!("webui/planner/table.js")),
+    ("board.js", include_str!("webui/planner/board.js")),
+    ("calendar.js", include_str!("webui/planner/calendar.js")),
+    ("project.js", include_str!("webui/planner/project.js")),
+    ("detail.js", include_str!("webui/planner/detail.js")),
+    ("page.js", include_str!("webui/planner/page.js")),
+];
 const ICON_PNG: &[u8] = include_bytes!("webui/icon.png");
 
 /// Only the app's own script runs, whatever ends up in the page's HTML.
@@ -49,8 +62,10 @@ macro_rules! tri {
 }
 
 mod projects;
+pub use projects::names as project_names;
 mod skills;
 mod memory;
+mod planner;
 mod mcp;
 mod backup;
 mod search;
@@ -320,6 +335,13 @@ pub fn routes() -> axum::Router<Shared> {
         .route("/", get(|| async { ([(header::CONTENT_SECURITY_POLICY, CSP), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], asset("text/html; charset=utf-8", INDEX_HTML)) }))
         .route("/assets/app.js", get(|| async { asset("text/javascript; charset=utf-8", APP_JS) }))
         .route("/assets/app.css", get(|| async { asset("text/css; charset=utf-8", APP_CSS) }))
+        .route("/assets/planner/planner.css", get(|| async { asset("text/css; charset=utf-8", PLANNER_CSS) }))
+        .route("/assets/planner/:script", get(|UrlPath(name): UrlPath<String>| async move {
+            match PLANNER_JS.iter().find(|(n, _)| *n == name) {
+                Some((_, js)) => asset("text/javascript; charset=utf-8", js),
+                None => StatusCode::NOT_FOUND.into_response(),
+            }
+        }))
         .route("/assets/icon.png", get(|| async { asset_png("image/png", ICON_PNG) }))
         .route("/api/info", get(info))
         .route("/api/models", get(models))
@@ -357,6 +379,7 @@ pub fn routes() -> axum::Router<Shared> {
         .merge(projects::routes())
         .merge(skills::routes())
         .merge(memory::routes())
+        .merge(planner::routes())
         .merge(mcp::routes())
         .merge(search::routes())
         .merge(backup::routes())
@@ -523,6 +546,7 @@ fn make_ctx(st: &AppState, meta: &ChatMeta, cancel: Arc<AtomicBool>) -> Arc<Tool
         read_files: Mutex::new(Default::default()),
         todos: Mutex::new(Vec::new()),
         changes: Default::default(),
+        planned: Default::default(),
     })
 }
 
@@ -545,6 +569,7 @@ fn refresh_config(st: &AppState, agent: &mut Agent) {
         read_files: Mutex::new(read_files),
         todos: Mutex::new(todos),
         changes: Default::default(),
+        planned: Default::default(),
     });
 }
 
@@ -1892,7 +1917,10 @@ async fn climb_up(h: &Arc<ChatHandle>, agent: &mut Agent, ladder: &[String], sys
         if !next || at_limit.is_some() {
             break result;
         }
-        let problems = agent.ctx.changes.lock().unwrap().as_mut().map(|r| r.rollback()).unwrap_or_default();
+        let mut problems = agent.ctx.changes.lock().unwrap().as_mut().map(|r| r.rollback()).unwrap_or_default();
+        // Or the next model would add the same tasks and events again.
+        let planned = std::mem::take(&mut *agent.ctx.planned.lock().unwrap());
+        problems.extend(crate::planner::undo(planned));
         agent.restore(start);
         let mut j = joined.lock().unwrap();
         let given = std::mem::take(&mut j.given);
