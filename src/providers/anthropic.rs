@@ -5,7 +5,7 @@
 //! - Handles `stop_reason: "refusal"` and opts into server-side fallbacks on
 //!   models that support them.
 
-use super::{check, classify_status, merge_extra, parse_tool_input, sse, Provider, ProviderError};
+use super::{check, classify_status, cut_off, merge_extra, parse_tool_input, sse, Provider, ProviderError};
 use crate::types::{Block, Completion, Event, Message, OnEvent, Request, Role, StopReason, Usage};
 use serde_json::{json, Value};
 use std::sync::atomic::AtomicBool;
@@ -26,6 +26,10 @@ fn supports_server_fallback(model: &str) -> bool {
     )
 }
 
+fn image(media_type: &str, data: &str) -> Value {
+    json!({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}})
+}
+
 fn to_wire_messages(provider: &str, messages: &[Message]) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     for m in messages {
@@ -33,23 +37,36 @@ fn to_wire_messages(provider: &str, messages: &[Message]) -> Vec<Value> {
         // tool_result blocks must come first in a user message.
         let mut ordered: Vec<&Block> = m.content.iter().filter(|b| matches!(b, Block::ToolResult { .. })).collect();
         ordered.extend(m.content.iter().filter(|b| !matches!(b, Block::ToolResult { .. })));
-        for b in ordered {
+        // Claude takes only text in the result of a failed call: its images follow the results.
+        let mut after = Vec::new();
+        let results = ordered.iter().filter(|b| matches!(b, Block::ToolResult { .. })).count();
+        for (i, b) in ordered.into_iter().enumerate() {
+            if i == results {
+                content.append(&mut after);
+            }
             match b {
                 Block::Text { text } if !text.trim().is_empty() => content.push(json!({"type": "text", "text": text})),
                 Block::Text { .. } => {}
                 Block::ToolUse { id, name, input } => {
                     content.push(json!({"type": "tool_use", "id": id, "name": name, "input": input}))
                 }
-                Block::ToolResult { tool_use_id, content: c, is_error } => content.push(json!({
-                    "type": "tool_result", "tool_use_id": tool_use_id,
-                    "content": if c.is_empty() { "(no output)" } else { c.as_str() },
-                    "is_error": is_error})),
-                Block::Image { media_type, data } => content.push(json!({
-                    "type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}})),
+                Block::ToolResult { tool_use_id, content: c, is_error, images } => {
+                    let text = if c.is_empty() { "(no output)" } else { c.as_str() };
+                    let mut result = json!({"type": "tool_result", "tool_use_id": tool_use_id, "content": text, "is_error": is_error});
+                    let images = images.iter().map(|i| image(&i.media_type, &i.data));
+                    if *is_error {
+                        after.extend(images);
+                    } else if images.len() > 0 {
+                        result["content"] = std::iter::once(json!({"type": "text", "text": text})).chain(images).collect();
+                    }
+                    content.push(result);
+                }
+                Block::Image { media_type, data } => content.push(image(media_type, data)),
                 Block::Opaque { provider: p, value } if p == provider => content.push(value.clone()),
                 Block::Opaque { .. } => {}
             }
         }
+        content.append(&mut after);
         if content.is_empty() {
             content.push(json!({"type": "text", "text": "(empty)"}));
         }
@@ -154,6 +171,7 @@ pub async fn complete(
     let mut stop_reason: Option<String> = None;
     let mut refusal_category = String::new();
     let mut served_model = model.to_string();
+    let mut ended = false;
 
     sse::for_each_event(resp, cancel, |ev| {
         let v: Value = match serde_json::from_str(&ev.data) {
@@ -238,7 +256,10 @@ pub async fn complete(
                     usage.output_tokens = o;
                 }
             }
-            "message_stop" => return Ok(false),
+            "message_stop" => {
+                ended = true;
+                return Ok(false);
+            }
             "error" => {
                 let et = v["error"]["type"].as_str().unwrap_or("");
                 let msg = format!("{et}: {}", v["error"]["message"].as_str().unwrap_or(""));
@@ -252,6 +273,9 @@ pub async fn complete(
         Ok(true)
     })
     .await?;
+    if stop_reason.is_none() && !ended {
+        return Err(cut_off());
+    }
 
     let mut blocks = Vec::new();
     for part in parts {
@@ -318,7 +342,7 @@ mod tests {
         };
         let result = Message {
             role: Role::User,
-            content: vec![Block::ToolResult { tool_use_id: "t1".into(), content: "data".into(), is_error: false }],
+            content: vec![Block::ToolResult { tool_use_id: "t1".into(), content: "data".into(), is_error: false, images: Vec::new() }],
         };
         let history = [Message::user_text("hi"), call, result];
         for n in [1, 3] {
@@ -331,6 +355,23 @@ mod tests {
             assert_eq!(last.as_object_mut().unwrap().remove("cache_control"), Some(json!({"type": "ephemeral"})));
             assert_eq!(json!(marked).to_string(), json!(plain).to_string());
         }
+    }
+
+    #[test]
+    fn images_of_tools_go_into_their_result() {
+        let result = |id: &str, is_error| Block::ToolResult {
+            tool_use_id: id.into(),
+            content: "shot".into(),
+            is_error,
+            images: vec![crate::types::Image { media_type: "image/png".into(), data: id.into() }],
+        };
+        let m = Message { role: Role::User, content: vec![result("a", true), result("b", false), Block::Text { text: "hi".into() }] };
+        let wire = to_wire_messages("p", &[m]);
+        let c = wire[0]["content"].as_array().unwrap();
+        let types: Vec<_> = c.iter().map(|b| b["type"].as_str().unwrap()).collect();
+        assert_eq!(types, ["tool_result", "tool_result", "image", "text"]);
+        assert_eq!((&c[0]["content"], &c[2]), (&json!("shot"), &image("image/png", "a")), "a failed call's result holds only text");
+        assert_eq!(c[1]["content"], json!([{"type": "text", "text": "shot"}, image("image/png", "b")]));
     }
 
     #[test]

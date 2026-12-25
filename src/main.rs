@@ -14,6 +14,7 @@ mod images;
 mod mcp;
 mod memory;
 mod permissions;
+mod planner;
 mod proof;
 mod providers;
 mod repl;
@@ -30,7 +31,7 @@ mod webui;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use config::{Config, PermissionMode};
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
@@ -120,6 +121,9 @@ async fn run() -> Result<()> {
     };
     // Strip Windows' \\?\ prefix from canonicalize for nicer display.
     let cwd = config::plain_path(&cwd);
+    if !cwd.is_dir() {
+        anyhow::bail!("bad --cwd {}: not a folder", cwd.display());
+    }
 
     if let Some(Cmd::Init) = cli.command {
         let path = config::init_config()?;
@@ -165,19 +169,29 @@ async fn run() -> Result<()> {
     // the web UI (or removed). Repair the default instead of refusing to open:
     // prefer a model of a connection that is on, otherwise ask the connections
     // what they offer. Saved to webui.toml so later reloads stay usable.
-    if router.canonical(&cfg.model).is_err() {
+    if let Err(e) = router.canonical(&cfg.model) {
+        // A model named with -m is never swapped for another one.
+        if cli.model.is_some() {
+            return Err(e);
+        }
+        // Only a broken default of the user's own is replaced on disk. A
+        // project's or --config file's model stays their business.
+        let own_is_broken = Config::load(&config::home_dir(), None)
+            .is_ok_and(|own| router::Router::from_config(&own).is_ok_and(|r| r.canonical(&own.model).is_err()));
         let fallback = match router.first_enabled_model(None) {
             Some(m) => Some(m),
             None => router.first_working_model(std::time::Duration::from_secs(12)).await,
         };
         if let Some(m) = fallback {
             cfg.model = m.clone();
-            let saved = config::read_overrides().and_then(|mut t| {
-                t.insert("model".into(), toml::Value::String(m));
-                config::write_overrides(&t)
-            });
-            if let Err(e) = saved {
-                eprintln!("note: could not save the fallback model: {e:#}");
+            if own_is_broken {
+                let saved = config::read_overrides().and_then(|mut t| {
+                    t.insert("model".into(), toml::Value::String(m));
+                    config::write_overrides(&t)
+                });
+                if let Err(e) = saved {
+                    eprintln!("note: could not save the fallback model: {e:#}");
+                }
             }
         }
     }
@@ -218,14 +232,21 @@ async fn run() -> Result<()> {
     }
 
     let interactive = cli.print.is_none();
+    // Redirected output of -p gets the answer alone; the progress goes to stderr.
+    let answer_only = !interactive && !std::io::stdout().is_terminal();
     let ctx = make_ctx(&cwd, &cfg, &router, interactive);
-    let mut agent = agent::Agent::new(ctx.clone(), cfg.model.clone(), false, agent::terminal_sink());
+    let sink = if answer_only { progress_sink() } else { agent::terminal_sink() };
+    let mut agent = agent::Agent::new(ctx.clone(), cfg.model.clone(), false, sink);
 
     let mut session_id = session::new_id();
     let resumed = if let Some(id) = &cli.resume {
         Some(session::Session::load(id)?)
     } else if cli.continue_ {
-        session::Session::latest_for(&cwd.display().to_string())
+        let last = session::Session::latest_for(&cwd.display().to_string());
+        if last.is_none() {
+            eprintln!("note: no earlier session in this folder; starting a new one");
+        }
+        last
     } else {
         None
     };
@@ -249,7 +270,7 @@ async fn run() -> Result<()> {
             prompt
         };
         repl::BUSY.store(true, std::sync::atomic::Ordering::Relaxed);
-        let ok = spending::scope("terminal", repl::run_turn_reporting(&mut agent, prompt)).await;
+        let answer = spending::scope("terminal", repl::run_turn_reporting(&mut agent, prompt)).await;
         let s = session::Session {
             id: session_id,
             cwd: cwd.display().to_string(),
@@ -259,13 +280,23 @@ async fn run() -> Result<()> {
             messages: agent.messages.clone(),
         };
         let _ = s.save();
-        if !ok {
-            std::process::exit(1);
+        let Some(answer) = answer else { std::process::exit(1) };
+        if answer_only {
+            println!("{answer}");
         }
         return Ok(());
     }
 
     spending::scope("terminal", repl::repl(agent, session_id)).await
+}
+
+/// What `-p` shows while its output goes to a file or another program.
+fn progress_sink() -> agent::Sink {
+    Arc::new(|ev| match ev {
+        agent::AgentEvent::ToolCall { summary, .. } => eprintln!("{summary}"),
+        agent::AgentEvent::Notice { text } => eprintln!("{text}"),
+        _ => {}
+    })
 }
 
 fn make_ctx(cwd: &std::path::Path, cfg: &Arc<Config>, router: &Arc<router::Router>, interactive: bool) -> Arc<tools::ToolCtx> {
@@ -281,6 +312,7 @@ fn make_ctx(cwd: &std::path::Path, cfg: &Arc<Config>, router: &Arc<router::Route
         read_files: Mutex::new(Default::default()),
         todos: Mutex::new(Vec::new()),
         changes: Default::default(),
+        planned: Default::default(),
     })
 }
 

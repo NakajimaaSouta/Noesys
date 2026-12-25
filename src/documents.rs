@@ -364,6 +364,24 @@ impl Styles {
     }
 }
 
+/// A character of a symbol font, as Word keeps it: F0FC in Wingdings is a tick.
+fn symbol(font: &str, code: &str) -> Option<char> {
+    let code = u32::from_str_radix(code, 16).ok()?;
+    let own = |from: &str, to: &str| {
+        let at = if (0xF000..=0xF0FF).contains(&code) { code - 0xF000 } else { code };
+        from.chars().zip(to.chars()).find(|(f, _)| *f as u32 == at).map(|(_, t)| t)
+    };
+    match font {
+        "Wingdings" => own("JLlnoq§¨Øßàáâèðûüýþ", "☺☹●■□❑▪□➢←→↑↓➔⇨✗✓☒☑"),
+        "Wingdings 2" => own("OPRT£", "✗✓☑☒□"),
+        "Symbol" => own(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ£¥¬®°±³´·¸¹»ÖÞ",
+            "αβχδεφγηιϕκλμνοπθρστυϖωξψζΑΒΧΔΕΦΓΗΙϑΚΛΜΝΟΠΘΡΣΤΥςΩΞΨΖ≤∞←→°±≥×•÷≠≈√⇒",
+        ),
+        _ => char::from_u32(code).filter(|c| !('\u{E000}'..='\u{F8FF}').contains(c)),
+    }
+}
+
 /// Word counts outline levels from 0; 9 is normal text.
 fn outline(level: usize) -> usize {
     if level < 9 { level + 1 } else { 0 }
@@ -488,6 +506,8 @@ struct WordReader {
     /// Text boxes put paragraphs into paragraphs, and cells hold tables.
     paragraphs: Vec<Paragraph>,
     tables: Vec<Table>,
+    /// How many columns each open cell spans.
+    spans: Vec<usize>,
 }
 
 impl WordReader {
@@ -517,7 +537,23 @@ impl WordReader {
                 }
                 Xml::Open("tbl", _) => self.tables.push(Vec::new()),
                 Xml::Open("tr", _) => self.tables.last_mut().into_iter().for_each(|t| t.push(Vec::new())),
-                Xml::Open("tc", _) => self.tables.last_mut().and_then(|t| t.last_mut()).into_iter().for_each(|r| r.push(String::new())),
+                Xml::Open("tc", _) => {
+                    self.spans.push(1);
+                    self.tables.last_mut().and_then(|t| t.last_mut()).into_iter().for_each(|r| r.push(String::new()));
+                }
+                // A cell over several columns: the ones after it stay under their headings. Word has at most 63.
+                Xml::Open("gridSpan", a) => self.spans.last_mut().into_iter().for_each(|s| *s = number(a, "val").unwrap_or(1).clamp(1, 63)),
+                Xml::Close("tc") => {
+                    let span = self.spans.pop().unwrap_or(1);
+                    if let Some(row) = self.tables.last_mut().and_then(|t| t.last_mut()) {
+                        row.resize(row.len() + span - 1, String::new());
+                    }
+                }
+                // An emoji, which newer Word writes this way, with a copy for old programs that is skipped.
+                Xml::Open("symEx", a) => {
+                    let c = attr(a, "char").and_then(|c| u32::from_str_radix(&c, 16).ok()).and_then(char::from_u32);
+                    self.paragraphs.last_mut().into_iter().zip(c).for_each(|(p, c)| p.text.push(c));
+                }
                 Xml::Close("tbl") => {
                     if let Some(t) = self.tables.pop() {
                         self.end_table(t);
@@ -540,6 +576,7 @@ impl WordReader {
                         Xml::Open("tab", _) if !in_settings => p.text.push('\t'), // else a tab stop
                         Xml::Open("br" | "cr", _) => p.text.push('\n'),
                         Xml::Open("noBreakHyphen", _) => p.text.push('-'),
+                        Xml::Open("sym", a) => p.text.extend(symbol(&attr(a, "font").unwrap_or_default(), &attr(a, "char").unwrap_or_default())),
                         Xml::Open("footnoteReference", a) => p.text.push_str(&format!("[^{}]", attr(a, "id").unwrap_or_default())),
                         Xml::Open("endnoteReference", a) => p.text.push_str(&format!("[^e{}]", attr(a, "id").unwrap_or_default())),
                         _ => {}
@@ -693,6 +730,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn word_merged_cells_keep_their_columns_and_emoji_stay() {
+        let cell = |span: &str, text: &str| format!("<w:tc><w:tcPr>{span}</w:tcPr><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc>");
+        let row = |cells: &[String]| format!("<w:tr>{}</w:tr>", cells.concat());
+        let table = format!(
+            "<w:tbl>{}{}</w:tbl>",
+            row(&[cell("", "Name"), cell("<w:gridSpan w:val=\"2\"/>", "Sales"), cell("", "Total")]),
+            row(&[cell("", "Ann"), cell("", "1"), cell("", "2"), cell("", "3")])
+        );
+        let smile = "<w:p><w:r><w:t>Hi </w:t><mc:AlternateContent><mc:Choice Requires=\"w16se\"><w16se:symEx w16se:font=\"Segoe UI Emoji\" w16se:char=\"1F60A\"/></mc:Choice><mc:Fallback><w:t>\u{1F60A}</w:t></mc:Fallback></mc:AlternateContent></w:r></w:p>";
+        let text = extract_here(&docx(&format!("{table}{smile}"), &[])).unwrap().text;
+        assert_eq!(text, "| Name | Sales |  | Total |\n|---|---|---|---|\n| Ann | 1 | 2 | 3 |\n\nHi \u{1F60A}");
+    }
+
+    #[test]
     fn word_headings_lists_and_tables_stay_readable() {
         let styles = r#"<w:styles><w:style w:styleId="berschrift1"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style>
             <w:style w:styleId="Mine"><w:name w:val="Mine"/><w:basedOn w:val="berschrift1"/></w:style>
@@ -718,6 +769,13 @@ pub(crate) mod tests {
         assert_eq!(doc.note, None);
         assert_eq!(doc.text, "# Plan\n\n# Aims & costs\n\nContents\n\nPlain\n\n- one\n- two\n3. x\n  3.a) y\n  3.b) z\n4. w\n  4.a) v\n\nno item\n\n\
             | Name | Sum |\n|---|---|\n| a\\|b in, ner |  |\n\nLeft right\ttab\nline[^2]\n\nBox\n\naround\n\n[^2]: By hand.");
+    }
+
+    #[test]
+    fn symbols_become_characters() {
+        let body = r#"<w:p><w:r><w:sym w:font="Wingdings" w:char="F0FC"/><w:t xml:space="preserve"> paid, </w:t><w:sym w:font="Symbol" w:char="F0B3"/><w:t>5</w:t><w:sym w:font="Arial" w:char="2192"/><w:sym w:font="Webdings" w:char="F041"/></w:r></w:p>"#;
+        assert_eq!(extract_here(&docx(body, &[])).unwrap().text, "✓ paid, ≥5→");
+        assert_eq!((symbol("Wingdings", "F0FE"), symbol("Symbol", "F05A"), symbol("Symbol", "F0DE")), (Some('☑'), Some('Ζ'), Some('⇒')));
     }
 
     #[test]

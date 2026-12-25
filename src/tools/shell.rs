@@ -19,9 +19,11 @@ const DRAIN: Duration = Duration::from_secs(2);
 fn shell_command(cmd: &str) -> Command {
     if cfg!(windows) {
         let mut c = Command::new("powershell.exe");
-        // Force UTF-8 output so non-ASCII survives the pipe.
+        // Force UTF-8 output so non-ASCII survives the pipe. The encoding for text piped to
+        // programs has no byte order mark: they would get it as part of the text.
+        // A console that reads UTF-8 already (`chcp 65001`) would add one of its own.
         let script = format!(
-            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8; {cmd}"
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.UTF8Encoding]::new($false); if ([Console]::InputEncoding.CodePage -eq 65001) {{ [Console]::InputEncoding=$OutputEncoding }}; {cmd}"
         );
         c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script]);
         c
@@ -47,7 +49,41 @@ fn kill_tree(pid: u32) {
             .status();
     }
     #[cfg(not(windows))]
-    let _ = pid;
+    kill_family(pid);
+}
+
+/// Linux and macOS, like `taskkill /T`: the program and everything it started. No process
+/// group of its own, so that Ctrl+C in a terminal still reaches the command.
+#[cfg_attr(windows, allow(dead_code))]
+fn kill_family(pid: u32) {
+    let ps = std::process::Command::new("ps").args(["-A", "-o", "pid=", "-o", "ppid="]).stderr(Stdio::null()).output();
+    let table = ps.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let pids: Vec<String> = family(&table, pid).iter().map(u32::to_string).collect();
+    // `kill` is part of every shell, not of every system.
+    let _ = std::process::Command::new("sh").args(["-c", &format!("kill -s KILL {}", pids.join(" "))]).stderr(Stdio::null()).status();
+}
+
+/// `pid` and its descendants, from lines of "pid parent".
+#[cfg_attr(windows, allow(dead_code))]
+fn family(table: &str, pid: u32) -> Vec<u32> {
+    let pairs: Vec<(u32, u32)> = table
+        .lines()
+        .filter_map(|l| {
+            let mut n = l.split_whitespace().map(|n| n.parse().ok());
+            Some((n.next()??, n.next()??))
+        })
+        .collect();
+    let mut found = vec![pid];
+    let mut next = 0;
+    while let Some(&parent) = found.get(next) {
+        for &(child, of) in &pairs {
+            if of == parent && !found.contains(&child) {
+                found.push(child);
+            }
+        }
+        next += 1;
+    }
+    found
 }
 
 static RUNNING: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
@@ -170,6 +206,16 @@ pub async fn run_exact(cmd: &str, cwd: &Path, env: &BTreeMap<String, String>, ti
     run(&cmd, cwd, env, timeout).await
 }
 
+/// Windows PowerShell calls a program that wrote to stderr a failure once that output is
+/// redirected (`cargo build 2>&1`), whatever its exit code. This doesn't use `exit`, which
+/// would drop a table that is still being laid out.
+fn real_result(cmd: &str) -> String {
+    if !cfg!(windows) {
+        return cmd.to_string();
+    }
+    format!("{cmd}\nif (-not $? -and -not (($Error | Select-Object -First 1 -ExpandProperty FullyQualifiedErrorId) -like 'NativeCommandError*' -and $LASTEXITCODE -eq 0)) {{ Write-Error . -ErrorAction SilentlyContinue }}")
+}
+
 async fn run(cmd: &str, cwd: &Path, env: &BTreeMap<String, String>, timeout: Duration) -> Result<Ran> {
     let mut c = shell_command(cmd);
     c.current_dir(cwd)
@@ -178,7 +224,11 @@ async fn run(cmd: &str, cwd: &Path, env: &BTreeMap<String, String>, timeout: Dur
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let mut child = c.spawn().map_err(|e| anyhow!("failed to start shell: {e}"))?;
+    let mut child = c.spawn().map_err(|e| match e.raw_os_error() {
+        // ERROR_FILENAME_EXCED_RANGE: Windows takes about 32,000 characters.
+        Some(206) if cfg!(windows) => anyhow!("the command is too long for Windows ({} characters; about 32,000 fit). Write the script or its data to a file, then run that", cmd.len()),
+        _ => anyhow!("failed to start shell: {e}"),
+    })?;
     let mut tree = ProcessTree::new(child.id());
     // Read the pipes on their own so a killed command still reports what it
     // printed before it was stopped.
@@ -226,7 +276,7 @@ pub async fn bash(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
         true => ctx.changes.lock().unwrap().as_ref().map(|r| r.state()),
         false => None,
     };
-    let ran = run(cmd, &ctx.cwd, &ctx.config.env, Duration::from_millis(timeout_ms)).await;
+    let ran = run(&real_result(cmd), &ctx.cwd, &ctx.config.env, Duration::from_millis(timeout_ms)).await;
     // First, so that what a check changed itself doesn't make it look outdated.
     ctx.after_command(folder).await;
     let ran = ran?;
@@ -267,6 +317,23 @@ mod tests {
         assert!(t.len() < 2 * KEEP + 100);
     }
 
+    #[test]
+    fn family_is_the_program_and_all_it_started() {
+        let table = "  1     0\n 10     1\n 11    10\n 12    11\n 13     1\n";
+        assert_eq!(family(table, 10), [10, 11, 12]);
+        assert_eq!(family("", 10), [10]);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_command_too_long_for_windows_says_so() {
+        let (ctx, dir) = test_ctx("toolong");
+        let input = json!({"command": format!("'{}'", "x".repeat(40_000))});
+        let e = bash(&ctx, &input).await.err().expect("an error").to_string();
+        assert!(e.contains("too long"), "{e}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn a_background_process_does_not_hold_the_turn() {
@@ -294,6 +361,34 @@ mod tests {
         }
         tokio::time::sleep(Duration::from_secs(6)).await;
         assert!(!mark.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn exit_codes_and_pipes_of_powershell() {
+        let (ctx, dir) = test_ctx("powershell");
+        let run = |cmd: &str| {
+            let (ctx, input) = (&ctx, json!({"command": cmd}));
+            async move { bash(ctx, &input).await.unwrap() }
+        };
+        for cmd in [
+            r#"cmd /c "echo note 1>&2" 2>&1"#,
+            r#"cmd /c "echo a 1>&2 & echo b 1>&2" 2>&1 | Select-Object -Last 5"#,
+            r#"cmd /c "echo note 1>&2" 2>$null"#,
+        ] {
+            let out = run(cmd).await;
+            assert!(!out.is_error && out.content.ends_with("[exit code 0]"), "{cmd}: {}", out.content);
+        }
+        for cmd in [r#"cmd /c "echo note 1>&2 & exit 3" 2>&1"#, r#"cmd /c "exit 3""#, r#"cmd /c "echo note 1>&2" 2>&1; Get-Item nope"#, "Get-Item nope", "exit 3", "if ("] {
+            let out = run(cmd).await;
+            assert!(out.is_error && !out.content.contains("[exit code 0]"), "{cmd}: {}", out.content);
+        }
+        let out = run("[pscustomobject]@{one=1;two=2}; Get-Item nope").await;
+        assert!(out.is_error && out.content.contains("two"), "{}", out.content);
+        // findstr sees a byte order mark as part of the line.
+        let out = run("'abc' | findstr /b abc").await;
+        assert!(!out.is_error && out.content.starts_with("abc"), "{}", out.content);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

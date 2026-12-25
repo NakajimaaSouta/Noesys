@@ -2,8 +2,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { docx, endlessPdf, hugePdf, lockedPdf, page, pdf, recursivePdf } from './documents.mjs';
+import { PIXEL } from './mock.mjs';
 
 const { deepEqual, equal, ok, match } = assert;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -109,7 +111,82 @@ const booked = (home, id) => ledger(home, id).map((e) => `${e.model}: ${e.usd ==
 const m1 = 'mock/m1: 20', m2 = 'mock/m2: 200';
 
 /// These run at the same time.
+/// For long texts: says where they part instead of showing both.
+const sameText = (a, b) => {
+  let i = 0;
+  while (i < a.length && a[i] === b[i]) i++;
+  const near = (s) => JSON.stringify(s.slice(Math.max(0, i - 80), i + 160));
+  ok(a === b, `different from character ${i} on: ${near(a)} instead of ${near(b)}`);
+};
+
+/// Another Lumen on `home`: a function that starts it and gives { other: its API, stop }.
+async function anotherLumen({ exe, env, home, ws }) {
+  const port = await new Promise((r) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
+  return async () => {
+    const proc = spawn(exe, ['serve', '--port', String(port)], { cwd: ws, env: { ...env, LUMEN_HOME: home }, stdio: 'ignore', windowsHide: true });
+    const other = client(`http://127.0.0.1:${port}`, ws);
+    while (!(await other.call('/api/info').catch(() => null))) await sleep(100);
+    return { other, stop: () => new Promise((r) => { proc.once('exit', r); proc.kill(); }) };
+  };
+}
+
 export const serverChecks = {
+  async 'PortScan finds an open port on this machine'({ api }) {
+    // A listener of our own: nothing outside this test is touched.
+    const server = net.createServer((s) => s.end('LUMEN-TEST\r\n'));
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const port = server.address().port;
+    try {
+      const id = await api.chat({ permission_mode: 'bypass' });
+      const events = await api.turn(id, tool('PortScan', { host: '127.0.0.1', ports: String(port) }));
+      const out = result(events);
+      ok(out.includes(`${port}/tcp  open`), out);
+      ok(out.includes('LUMEN-TEST'), 'no banner:\n' + out);
+    } finally {
+      server.close();
+    }
+  },
+
+  async 'PortScan refuses a URL and reports closed ports'({ api }) {
+    const id = await api.chat({ permission_mode: 'bypass' });
+    const bad = result(await api.turn(id, tool('PortScan', { host: 'http://example.com' })));
+    match(bad, /hostname or IP/);
+    // Port 1 is all but always closed; a closed scan is an ok answer, not an error.
+    const closed = await api.turn(id, tool('PortScan', { host: '127.0.0.1', ports: '1', timeout_ms: '300' }));
+    ok(!closed.some((e) => e.type === 'error'), JSON.stringify(closed));
+    match(result(closed), /No open TCP ports/);
+  },
+
+  async 'PortScan asks before it scans'({ api }) {
+    const events = await api.turn(await api.chat(), tool('PortScan', { host: '127.0.0.1', ports: '1' }));
+    ok(asked(events), 'it did not ask');
+  },
+
+  async 'WebAudit finds security header issues'({ api }) {
+    // A minimal server that returns no security headers. It also returns 200 for
+    // any path, so the tool finds "accessible paths" too.
+    // Only when asked: an answer before the request is an error to an HTTP client.
+    const server = net.createServer((s) => {
+      s.on('error', () => {}).once('data', () => s.end('HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><head><title>Test</title></head><body>Hi</body></html>'));
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const port = server.address().port;
+    try {
+      const id = await api.chat({ permission_mode: 'bypass' });
+      const events = await api.turn(id, tool('WebAudit', { url: `http://127.0.0.1:${port}/` }));
+      const out = result(events);
+      // The server returns 200 for everything, so we get both headers and paths.
+      ok(out.includes('Missing security headers') || out.includes('Found accessible paths'), out);
+    } finally {
+      server.close();
+    }
+  },
+
+  async 'WebAudit asks before it audits'({ api }) {
+    const events = await api.turn(await api.chat(), tool('WebAudit', { url: 'http://127.0.0.1:1/' }));
+    ok(asked(events), 'it did not ask');
+  },
+
   async 'Reading outside the workspace asks first'({ api, root }) {
     const file = path.join(root, 'outside.txt');
     fs.writeFileSync(file, 'SECRET');
@@ -304,6 +381,119 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     }
   },
 
+  async 'An MCP server is stopped, renewed and read as it should be'({ api, ws, root }) {
+    const cwd = calcProject(ws, 'mcp-life');
+    // Stdio: bytes on stderr and stdout that are not UTF-8, then a call that never ends.
+    const server = path.join(root, 'stuck.mjs');
+    const log = path.join(root, 'stuck.log');
+    fs.writeFileSync(server, `import fs from 'node:fs';
+import readline from 'node:readline';
+process.stderr.write(Buffer.from([0xe9, 10]));
+process.stdout.write(Buffer.from([0xe9, 10]));
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'tools/call') fs.writeFileSync(${JSON.stringify(log)}, String(process.pid));
+  if (id === undefined || method === 'tools/call') return;
+  const result = method === 'initialize' ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'stuck', version: '1' } }
+    : { tools: [{ name: 'hang', inputSchema: {} }] };
+  console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+});`);
+    // HTTP: a session that expires after the tool list.
+    let session = 0, expired = false;
+    const seen = [];
+    const http = (await import('node:http')).createServer((req, res) => {
+      let body = '';
+      req.on('data', (d) => (body += d)).on('end', () => {
+        const { id, method, params } = JSON.parse(body);
+        seen.push(method);
+        if (method === 'initialize') session++;
+        else if (expired && req.headers['mcp-session-id'] !== String(session)) { res.writeHead(404).end(); return; }
+        if (id === undefined) { res.writeHead(202).end(); return; }
+        const result = method === 'initialize' ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'web', version: '1' } }
+          : method === 'tools/list' ? { tools: [{ name: 'say', inputSchema: { type: 'object' } }] }
+          : { content: [{ type: 'text', text: 'said' }] };
+        res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': String(session) });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+      });
+    });
+    await new Promise((r) => http.listen(0, '127.0.0.1', r));
+    const one = async (name) => (await api.call('/api/mcp')).value.servers.find((s) => s.name === name);
+    const ready = async (name) => {
+      for (let i = 0; i < 100 && (await one(name)).status === 'connecting'; i++) await sleep(100);
+      equal((await one(name)).status, 'ready', (await one(name)).error);
+    };
+    try {
+      await api.call('/api/mcp/servers/web', 'PUT', { config: { url: `http://127.0.0.1:${http.address().port}/mcp` } });
+      await ready('web');
+      expired = true;
+      session++; // the server forgot the old one
+      const id = await api.chat({ cwd, permission_mode: 'bypass' });
+      equal(result(await api.turn(id, tool('mcp__web__say', {}))), 'said');
+
+      await api.call('/api/mcp/servers/stuck', 'PUT', { config: { command: process.execPath, args: [server] } });
+      await ready('stuck');
+      const turn = api.turn(id, tool('mcp__stuck__hang', {}));
+      for (let i = 0; i < 100 && !fs.existsSync(log); i++) await sleep(100);
+      const pid = Number(fs.readFileSync(log, 'utf8'));
+      // Turning the server off ends the call that runs, and the server.
+      await api.call('/api/mcp/servers/stuck', 'PUT', { config: { command: process.execPath, args: [server], disabled: true } });
+      match(result(await turn), /turned off or restarted/);
+      const running = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+      for (let i = 0; i < 50 && running(); i++) await sleep(100);
+      ok(!running(), 'the server still runs');
+    } finally {
+      await api.call('/api/mcp/servers/web', 'DELETE');
+      await api.call('/api/mcp/servers/stuck', 'DELETE');
+      http.closeAllConnections();
+      http.close();
+    }
+  },
+
+  async 'The model sees the images of Read and MCP tools'({ api, mock, home, ws, root }) {
+    const cwd = calcProject(ws, 'tool-images');
+    fs.writeFileSync(path.join(cwd, 'shot.png'), Buffer.from(PIXEL, 'base64'));
+    const url = 'data:image/png;base64,' + PIXEL;
+    const seen = () => mock.shown.splice(0);
+    const read = tool('Read', { file_path: 'shot.png' });
+    seen();
+
+    const id = await api.chat({ cwd, permission_mode: 'bypass' });
+    match(result(await api.turn(id, read)), /^\[image .*shot\.png: image\/png, 1x1, 1 KB\]$/);
+    deepEqual(seen(), [url]);
+    // Kept with the chat, but not shown as something the user sent.
+    ok(fs.readFileSync(path.join(home, 'webui', 'chats', id + '.json'), 'utf8').includes(PIXEL));
+    ok(!JSON.stringify((await api.call('/api/chats/' + id)).value.items).includes(PIXEL));
+
+    // A model that can't see goes on without the image, also in later messages.
+    const blind = await api.chat({ cwd, permission_mode: 'bypass' });
+    const events = await api.turn(blind, read + ' #blind');
+    match(JSON.stringify(events), /going on without them/);
+    match(JSON.stringify(events), /TOOLSAID .*no longer shown/);
+    ok(!JSON.stringify(await api.turn(blind, 'thanks')).includes('going on without'));
+    deepEqual(seen(), []);
+
+    const server = path.join(root, 'camera.mjs');
+    fs.writeFileSync(server, `import readline from 'node:readline';
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, method, params } = JSON.parse(line);
+  if (id === undefined) return;
+  const result = method === 'initialize' ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'camera', version: '1' } }
+    : method === 'tools/list' ? { tools: [{ name: 'snap', inputSchema: { type: 'object' } }] }
+    : { content: [{ type: 'image', data: '${PIXEL}', mimeType: 'image/png' }] };
+  console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+});`);
+    equal((await api.call('/api/mcp/servers/camera', 'PUT', { config: { command: process.execPath, args: [server] } })).status, 200);
+    try {
+      const ready = async () => JSON.stringify((await api.call('/api/mcp')).value).includes('"snap"');
+      for (let i = 0; i < 100 && !(await ready()); i++) await sleep(100);
+      const chat = await api.chat({ cwd, permission_mode: 'bypass' });
+      equal(result(await api.turn(chat, tool('mcp__camera__snap', {}))), '[image: image/png, 1x1, 1 KB]');
+      deepEqual(seen(), [url]);
+    } finally {
+      await api.call('/api/mcp/servers/camera', 'DELETE');
+    }
+  },
+
   async 'Climb undoes what the commands of a failed attempt changed'({ api, ws }) {
     const cwd = climbProject(ws, 'climb-commands');
     const id = await api.chat({ model: 'climb', cwd, permission_mode: 'bypass' });
@@ -487,6 +677,20 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     equal((await api.call('/api/chats/' + free)).value.meta.permission_mode, 'bypass');
   },
 
+  async 'An imported chat brings no permissions and no folder on a server'({ api, base, ws }) {
+    const chat = { id: 'x', model: 'mock/m1', mode: 'agent', cwd: ws, permission_mode: 'ask', created: 1, updated: 1, messages: [] };
+    const list = [{ ...chat, title: 'Import A', permission_mode: 'accept-edits' }, { ...chat, title: 'Import B', cwd: '\\\\127.0.0.1\\C$' }];
+    // An export with images can be larger than 64 MB.
+    const body = JSON.stringify(list) + ' '.repeat(65 * 1024 * 1024);
+    const r = await fetch(base + '/api/chats-import', { method: 'POST', headers: { 'content-type': 'application/json' }, body });
+    equal(r.status, 200);
+    equal((await r.json()).imported, 2);
+    const chats = (await api.call('/api/chats?q=import')).value;
+    const [a, b] = ['Import A', 'Import B'].map((t) => chats.find((c) => c.title === t));
+    deepEqual([a.permission_mode, a.cwd], ['ask', ws]);
+    equal(b.cwd, (await api.call('/api/info')).value.cwd);
+  },
+
   async 'Only the original can revert its changes, and a branch knows what was reverted'({ api, ws, mock }) {
     const cwd = path.join(ws, 'branch-files');
     fs.mkdirSync(cwd);
@@ -592,6 +796,15 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     await api.turn(id, 'hello');
     ok(!mock.systems.get('hello').includes('already worked on'));
     deepEqual((await climbs(api, id)).at(-1).attempts.map((a) => [a.model, a.ended]), [['mock/m1', 'answered']]);
+  },
+
+  async 'Climb: what a failed attempt put in the planner is taken back'({ api, ws }) {
+    const id = await api.chat({ model: 'climb', cwd: climbProject(ws, 'climb-planner'), permission_mode: 'bypass' });
+    const plan = ['Planner', { action: 'add', title: 'Climb planner check' }];
+    await api.turn(id, by(steps([plan, ...BAD_FIX], 'Fixed.'), steps([plan, ...FIX], 'Fixed.')));
+    deepEqual((await climbs(api, id))[0].attempts.map((a) => a.ended), ['failed', 'passed']);
+    const { items, trash } = (await api.call('/api/planner')).value;
+    equal([...items, ...trash].filter((i) => i.title === plan[1].title).length, 1);
   },
 
   async 'Climb: good work stays with the cheap model'({ api, ws }) {
@@ -738,27 +951,6 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     deepEqual([JSON.stringify(v.items), v.busy], [before, false]);
   },
 
-  async 'Claude: each request repeats the one before and caches up to its end'({ api, mock }) {
-    await api.call('/api/connections/claude', 'PUT', { kind: 'anthropic', base_url: mock.url.replace(/\/v1$/, ''), models: ['claude-x'] });
-    const id = await api.chat({ model: 'claude/claude-x', permission_mode: 'bypass' });
-    await api.turn(id, tool('LS', {}));
-    const events = await api.turn(id, 'thanks');
-    equal(events.at(-1).usage.cache_read_tokens, 21);
-    equal(mock.anthropic.length, 3);
-    const marked = (o) => JSON.stringify(o).split('cache_control').length - 1;
-    const plain = (o) => JSON.stringify(o, (k, v) => (k === 'cache_control' ? undefined : v));
-    let last = null;
-    for (const r of mock.anthropic) {
-      ok(r.messages.at(-1).content.at(-1).cache_control, 'the end of the conversation is marked');
-      deepEqual([marked(r.system), marked(r.messages), marked(r.tools)], [1, 1, 0]);
-      if (last) {
-        deepEqual([plain(r.tools), plain(r.system)], [plain(last.tools), plain(last.system)]);
-        equal(plain(r.messages.slice(0, last.messages.length)), plain(last.messages));
-      }
-      last = r;
-    }
-  },
-
   // ---- Spending
 
   async 'Spending: every call is booked once, under the model that answered'({ api, home }) {
@@ -894,6 +1086,24 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     equal((await api.call('/api/instructions?path=' + encodeURIComponent(path.join(cwd, 'nowhere')))).status, 400);
   },
 
+  async 'Instructions keep the line ends of Windows'({ api, ws }) {
+    const cwd = path.join(ws, 'crlf'), file = path.join(cwd, 'AGENTS.md');
+    fs.mkdirSync(cwd);
+    fs.writeFileSync(file, 'one\r\ntwo\r\n');
+    const was = (await api.call('/api/instructions?path=' + encodeURIComponent(cwd))).value.text;
+    // A text box makes them plain ones.
+    equal((await api.call('/api/instructions', 'PUT', { path: cwd, text: 'one\n2\n', was })).status, 200);
+    equal(fs.readFileSync(file, 'utf8'), 'one\r\n2\r\n');
+  },
+
+  async 'Knowledge files whose names differ only in case are one file'({ api }) {
+    const { id } = (await api.call('/api/projects', 'POST', { name: 'Case' })).value;
+    const add = async (name, text) => (await api.call(`/api/projects/${id}/files`, 'POST', { name, text })).value.project.files.map((f) => `${f.name} ${f.chars}`);
+    deepEqual(await add('README.md', 'first'), ['README.md 5']);
+    deepEqual(await add('readme.md', 'second'), ['README.md 6']);
+    equal((await api.call(`/api/projects/${id}/files/README.md`)).value, 'second');
+  },
+
   // One check, because they all change the same settings.
   async 'Web search: settings, approval, sub-agents, errors, Stop, backup'({ api, base, home, root, mock }) {
     const put = (body) => api.call('/api/web-search', 'PUT', body);
@@ -983,6 +1193,68 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     }
   },
 
+  async 'A mistyped model is refused and the saved default stays'({ exe, env, root, mock }) {
+    const home = path.join(root, 'models'), ws = path.join(root, 'models-ws');
+    for (const d of [home, path.join(ws, '.lumen')]) fs.mkdirSync(d, { recursive: true });
+    fs.writeFileSync(path.join(home, 'config.toml'), `model = "mock/m1"\n[providers.mock]\nkind = "openai"\nbase_url = "${mock.url}"\nmodels = ["m1"]\n[providers.anthropic]\nenabled = false\n[providers.openai]\nenabled = false\n[providers.openrouter]\nenabled = false\n`);
+    const run = (...args) => new Promise((resolve) => {
+      const proc = spawn(exe, args, { cwd: ws, env: { ...env, LUMEN_HOME: home }, windowsHide: true });
+      let out = '', err = '';
+      proc.stdout.on('data', (d) => { out += d; });
+      proc.stderr.on('data', (d) => { err += d; });
+      proc.stdin.end();
+      const timer = setTimeout(() => proc.kill(), 15000);
+      proc.on('close', (code) => { clearTimeout(timer); resolve({ code, out, err }); });
+    });
+    const typo = await run('-m', 'mokc/m1', '-p', 'hello');
+    equal(typo.code, 1, typo.out + typo.err);
+    match(typo.err, /unknown provider `mokc`/, typo.out);
+    // A project's model that isn't there is stood in for, but not saved as the user's default.
+    fs.writeFileSync(path.join(ws, '.lumen', 'config.toml'), 'model = "nothere/x"\n');
+    equal((await run('-p', 'hello')).code, 0);
+    ok(!fs.existsSync(path.join(home, 'webui.toml')), 'the saved settings were changed');
+  },
+
+  async 'Redirected output of -p is the answer alone'({ exe, env, root, mock }) {
+    const home = path.join(root, 'print'), ws = path.join(root, 'print-ws');
+    for (const d of [home, ws]) fs.mkdirSync(d);
+    fs.writeFileSync(path.join(home, 'config.toml'), `model = "mock/m1"\n[providers.mock]\nkind = "openai"\nbase_url = "${mock.url}"\n`);
+    const proc = spawn(exe, ['-p', tool('LS', { path: '.' })], { cwd: ws, env: { ...env, LUMEN_HOME: home }, windowsHide: true });
+    let out = '';
+    proc.stdout.on('data', (d) => { out += d; });
+    proc.stderr.resume();
+    proc.stdin.end();
+    const timer = setTimeout(() => proc.kill(), 15000);
+    await new Promise((r) => proc.on('close', r));
+    clearTimeout(timer);
+    ok(out.startsWith('TOOLSAID'), JSON.stringify(out));
+    ok(!out.includes('\x1b'), JSON.stringify(out));
+  },
+
+  async '/clear in the terminal forgets "Always allow"'({ exe, env, root, mock }) {
+    const home = path.join(root, 'clear'), ws = path.join(root, 'clear-ws');
+    for (const d of [home, ws]) fs.mkdirSync(d);
+    fs.writeFileSync(path.join(home, 'config.toml'), `model = "mock/m1"\n[providers.mock]\nkind = "openai"\nbase_url = "${mock.url}"\n`);
+    const proc = spawn(exe, [], { cwd: ws, env: { ...env, LUMEN_HOME: home }, windowsHide: true });
+    let out = '';
+    for (const s of [proc.stdout, proc.stderr]) s.on('data', (d) => { out += d; });
+    try {
+      const see = async (text, n) => { for (let i = 0; i < 100 && out.split(text).length <= n; i++) await sleep(100); ok(out.split(text).length > n, out); };
+      const ask = tool('Bash', { command: 'echo cleared' }) + '\n';
+      proc.stdin.write(ask);
+      await see('[y]es', 1);
+      proc.stdin.write('a\n');
+      await see('TOOLSAID', 1);
+      proc.stdin.write('/clear\n');
+      await see('conversation cleared', 1);
+      proc.stdin.write(ask);
+      await see('[y]es', 2);
+      proc.stdin.write('n\n');
+    } finally {
+      proc.kill();
+    }
+  },
+
   async 'The gateway stops the provider when its client leaves'({ base, mock }) {
     const prompt = '#slow 50 gateway ' + Date.now();
     const abort = new AbortController();
@@ -1011,6 +1283,187 @@ async function damaged(home, name, text, check) {
 
 /// These damage the server's own files, stop every chat or keep the server busy, so they run one after another at the end.
 export const damageChecks = {
+  // Here because the setting changes the prompt of every chat.
+  async 'Planner: the model reads and changes it, as far as the user allows'({ api, base, mock, root }) {
+    const day = (n) => new Date(Date.now() + n * 864e5).toLocaleDateString('sv');
+    const id = await api.chat(); // asks first, but not for the planner
+    const plan = async (input) => { const e = await api.turn(id, tool('Planner', input)); ok(!asked(e)); return result(e); };
+    const found = async () => (await api.call('/api/planner')).value;
+    const added = await plan({ action: 'add', kind: 'event', title: 'Dentist', when: day(1) + 'T10:00', end: day(1) + 'T10:45' });
+    match(added, /^Added: event \[p\d+\] Dentist/);
+    const pid = /p\d+/.exec(added)[0];
+    match(await plan({ action: 'list', from: day(1), to: day(1) }), /Now: [\s\S]*Dentist .*10:00-10:45/);
+    await plan({ action: 'update', id: pid, when: day(3) + 'T15:00' });
+    const dentist = (await found()).items.find((i) => i.id === pid);
+    deepEqual([dentist.end, dentist.source], [day(3) + 'T15:45', 'lumen']);
+    await plan({ action: 'delete', id: pid });
+    ok((await found()).trash.some((i) => i.id === pid));
+
+    // By hand, and in a backup.
+    equal((await api.call('/api/planner/items/' + pid + '/restore', 'POST')).status, 200);
+    equal((await api.call('/api/planner/items', 'POST', { title: 'x', when: 'soon' })).status, 400);
+    const mine = (await api.call('/api/planner/items', 'POST', { title: 'Backed up task' })).value.id;
+    match(String(unzipped(root, 'planner.zip', await (await fetch(base + '/api/backup')).arrayBuffer())), /Backed up task/);
+    equal((await api.call(`/api/planner/items/${mine}?forever=true`, 'DELETE')).status, 400, 'only from the trash');
+    await api.call('/api/planner/items/' + mine, 'DELETE');
+    await api.call(`/api/planner/items/${mine}?forever=true`, 'DELETE');
+    const all = await found();
+    ok(![...all.items, ...all.trash].some((i) => i.id === mine));
+
+    // Chat mode has it too. A chat that is open notices the setting.
+    const chat = await api.chat({ mode: 'chat' });
+    match(result(await api.turn(chat, tool('Planner', { action: 'get', id: pid }))), /Dentist/);
+    try {
+      await api.call('/api/planner/settings', 'PUT', { access: 'read' });
+      match(await plan({ action: 'delete', id: pid }), /only lets you read/);
+      match(await plan({ action: 'list' }), /Dentist/);
+      await api.call('/api/planner/settings', 'PUT', { access: 'off' });
+      match(await plan({ action: 'list' }), /not available/);
+      await api.turn(id, 'planner off 1');
+      ok(!mock.systems.get('planner off 1').includes('# Planner'));
+    } finally {
+      await api.call('/api/planner/settings', 'PUT', { access: 'write' });
+    }
+    await api.turn(id, 'planner on 1');
+    match(mock.systems.get('planner on 1'), /# Planner\n/);
+  },
+
+  async 'Planner: tags, subtasks, comments and projects'({ api }) {
+    const p = (await api.call('/api/projects', 'POST', { name: 'Balcony' })).value;
+    const id = await api.chat();
+    const plan = async (input) => result(await api.turn(id, tool('Planner', input)));
+    const found = async (pid) => (await api.call('/api/planner')).value.items.find((i) => i.id === pid);
+    const added = await plan({ action: 'add', title: 'Grow herbs', project: 'balcony', start: '2030-03-01', when: '2030-03-09', tags: ['a/b c'], add_subtasks: ['Buy pots'], comment: 'Sunny side' });
+    match(added, /starts Fri 2030-03-01 · due Sat 2030-03-09 · to do · project "Balcony" · 0\/1 subtasks done · #a\/b c/);
+    const pid = /p\d+/.exec(added)[0];
+    match(await plan({ action: 'update', id: pid, project: 'Kitchen' }), /no project "Kitchen"[\s\S]*"Balcony"/);
+    const item = await found(pid);
+    deepEqual([item.project, item.comments[0].source], [p.id, 'lumen']);
+    const patch = async (body) => (await api.call('/api/planner/items/' + pid, 'PATCH', body)).value;
+    ok((await patch({ set_subtasks: [{ id: item.subtasks[0].id, done: true }] })).subtasks[0].done);
+    equal((await patch({ delete_comments: [item.comments[0].id], comment: 'Mine' })).comments.map((c) => c.source + c.text).join(), 'userMine');
+
+    const url = '/api/planner/tags/' + encodeURIComponent('a/b c');
+    equal((await api.call(url, 'PATCH', { color: 'javascript' })).status, 400);
+    const v = (await api.call(url, 'PATCH', { name: 'Herbs', color: 'green' })).value;
+    deepEqual([v.tags.find((t) => t.name === 'Herbs').color, v.items.find((i) => i.id === pid).tags], ['green', ['Herbs']]);
+    equal((await api.call('/api/planner/tags/Herbs', 'DELETE')).value.tags.some((t) => t.name === 'Herbs'), false);
+
+    await api.call('/api/projects/' + p.id, 'DELETE');
+    deepEqual([(await found(pid)).project, (await found(pid)).tags], ['', []], 'the task stays, without its project');
+  },
+
+  async 'Planner: everything is there after a restart'({ exe, env, home, ws, root }) {
+    const own = path.join(root, 'restart-home');
+    fs.mkdirSync(own);
+    fs.copyFileSync(path.join(home, 'config.toml'), path.join(own, 'config.toml'));
+    const start = await anotherLumen({ exe, env, home: own, ws });
+    let { other, stop } = await start();
+    try {
+      const call = async (...a) => { const r = await other.call(...a); equal(r.status, 200, JSON.stringify(r.value)); return r.value; };
+      const project = await call('/api/projects', 'POST', { name: 'Kebun 🌱' });
+      const task = await call('/api/planner/items', 'POST', { title: 'Tanam "cabai" <b>', notes: '# Rencana\n\n- satu', start: '2030-01-02', when: '2030-01-05T09:30', status: 'doing', priority: 'high',
+        tags: ['Luar', 'pagi'], project: project.id, add_subtasks: ['Beli pot', 'Isi tanah'], comment: 'Tanya Budi' });
+      await call('/api/planner/items/' + task.id, 'PATCH', { set_subtasks: [{ id: task.subtasks[1].id, done: true }], comment: 'Sudah' });
+      await call('/api/planner/items', 'POST', { kind: 'event', title: 'Panen', when: '2030-03-01', end: '2030-03-03' });
+      const gone = await call('/api/planner/items', 'POST', { title: 'Old' });
+      await call('/api/planner/items/' + gone.id, 'DELETE');
+      await call('/api/planner/tags/Luar', 'PATCH', { name: 'Outside', color: 'pink' });
+      await call('/api/planner/tags', 'POST', { name: 'Unused' });
+      await call('/api/planner/settings', 'PUT', { access: 'read' });
+      const before = await call('/api/planner');
+      deepEqual([before.items.length, before.trash.length, before.tags.length, before.access], [2, 1, 3, 'read']);
+      const saved = before.items.find((i) => i.id === task.id);
+      deepEqual([saved.tags, saved.subtasks.map((s) => s.done), saved.comments.length, saved.start, saved.when], [['Outside', 'pagi'], [false, true], 2, '2030-01-02', '2030-01-05T09:30']);
+      // Ended at once, as when the computer goes off: nothing waits to be saved.
+      await stop();
+      ({ other, stop } = await start());
+      deepEqual(await call('/api/planner'), before);
+      equal((await call('/api/projects')).find((p) => p.id === project.id).name, 'Kebun 🌱');
+      // And it goes on from there: a new id, and the trash gives back.
+      const used = JSON.stringify(before).match(/"id":"[psc]\d+"/g).map((s) => Number(s.match(/\d+/)[0]));
+      const next = await call('/api/planner/items', 'POST', { title: 'After' });
+      ok(Number(next.id.slice(1)) > Math.max(...used), next.id);
+      equal((await call('/api/planner/items/' + gone.id + '/restore', 'POST')).title, 'Old');
+    } finally {
+      await stop();
+    }
+  },
+
+  async 'Planner: two Lumens changing it at once lose nothing, also over a restart'({ api, exe, env, home, ws }) {
+    const start = await anotherLumen({ exe, env, home, ws });
+    let { other, stop } = await start();
+    try {
+      const add = (who, name) => who.call('/api/planner/items', 'POST', { title: 'At once ' + name });
+      const made = await Promise.all(Array.from({ length: 80 }, (_, n) => add(n % 2 ? api : other, n)));
+      deepEqual(made.filter((r) => r.status !== 200).map((r) => r.value), []);
+      equal(new Set(made.map((r) => r.value.id)).size, 80);
+      await stop();
+      ({ other, stop } = await start());
+      const kept = (await other.call('/api/planner')).value.items.filter((i) => i.title.startsWith('At once '));
+      equal(kept.length, 80);
+    } finally {
+      await stop();
+    }
+  },
+
+  async 'Saving does not wipe a damaged planner.json'({ api, home }) {
+    await damaged(home, 'planner/planner.json', '{"items":[{"id":"p1","title":"precious"}', async (read) => {
+      ok((await api.call('/api/planner/items', 'POST', { title: 'new' })).status >= 400);
+      match(read(), /precious/);
+      ok((await api.call('/api/planner')).status >= 400);
+    });
+  },
+
+  // Here because a skill or MCP server that another check adds would change the prompt.
+  async 'Claude: each request repeats the one before and caches up to its end'({ api, mock }) {
+    await api.call('/api/connections/claude', 'PUT', { kind: 'anthropic', base_url: mock.url.replace(/\/v1$/, ''), models: ['claude-x'] });
+    const id = await api.chat({ model: 'claude/claude-x', permission_mode: 'bypass' });
+    await api.turn(id, tool('LS', {}));
+    const events = await api.turn(id, 'thanks');
+    equal(events.at(-1).usage.cache_read_tokens, 21);
+    equal(mock.anthropic.length, 3);
+    const marked = (o) => JSON.stringify(o).split('cache_control').length - 1;
+    const plain = (o) => JSON.stringify(o, (k, v) => (k === 'cache_control' ? undefined : v));
+    let last = null;
+    for (const r of mock.anthropic) {
+      ok(r.messages.at(-1).content.at(-1).cache_control, 'the end of the conversation is marked');
+      deepEqual([marked(r.system), marked(r.messages), marked(r.tools)], [1, 1, 0]);
+      if (last) {
+        sameText(plain(r.tools), plain(last.tools));
+        sameText(plain(r.system), plain(last.system));
+        sameText(plain(r.messages.slice(0, last.messages.length)), plain(last.messages));
+      }
+      last = r;
+    }
+  },
+
+  async 'Two windows do not undo each other\'s settings'({ api }) {
+    const before = (await api.call('/api/ui-settings')).value;
+    await api.call('/api/ui-settings', 'PUT', { name: 'First window' });
+    const r = await api.call('/api/ui-settings', 'PUT', { theme: 'light' });
+    deepEqual([r.value.name, r.value.theme], ['First window', 'light']);
+    deepEqual((await api.call('/api/ui-settings')).value, r.value);
+    await api.call('/api/ui-settings', 'PUT', { name: before.name ?? null, theme: before.theme ?? null });
+  },
+
+  async 'Editing and deleting a skill touches the folder that is shown'({ api, home }) {
+    const dir = (folder) => path.join(home, 'skills', folder);
+    const text = (body) => `---\nname: copied\ndescription: a copy\n---\n\n${body}\n`;
+    for (const folder of ['copied', 'copied2']) {
+      fs.mkdirSync(dir(folder), { recursive: true });
+      fs.writeFileSync(path.join(dir(folder), 'SKILL.md'), text(folder));
+    }
+    // The later folder is the one listed: it is the one to change.
+    equal((await api.call('/api/skills/copied')).value.body, 'copied2');
+    equal((await api.call('/api/skills/copied', 'PUT', { description: 'a copy', body: 'edited' })).status, 200);
+    equal(fs.readFileSync(path.join(dir('copied'), 'SKILL.md'), 'utf8'), text('copied'));
+    equal((await api.call('/api/skills/copied')).value.body, 'edited');
+    equal((await api.call('/api/skills/copied', 'DELETE')).status, 200);
+    deepEqual(['copied', 'copied2'].map((f) => fs.existsSync(dir(f))), [true, false]);
+    await api.call('/api/skills/copied', 'DELETE');
+  },
+
   async 'Spending: at the limit nothing new starts and running work is kept'({ api, ws }) {
     const spent = async () => (await api.call('/api/spending')).value.total.usd;
     // Room for `n` more calls to m1; the next one after those is refused.
@@ -1083,11 +1536,100 @@ export const damageChecks = {
     deepEqual(await textOf(base, pdf([page('Still here')])), [200, 'Still here', null]);
   },
 
+  async 'Two Lumens on the same data keep what the other one saved'({ api, exe, env, home, ws }) {
+    const port = await new Promise((r) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
+    const proc = spawn(exe, ['serve', '--port', String(port)], { cwd: ws, env: { ...env, LUMEN_HOME: home }, stdio: 'ignore', windowsHide: true });
+    try {
+      const other = client(`http://127.0.0.1:${port}`, ws);
+      while (!(await other.call('/api/info').catch(() => null))) await sleep(100);
+      const id = await api.chat({ mode: 'chat' });
+      await api.turn(id, 'one');
+      await other.turn(id, 'two');
+      await api.call('/api/chats/' + id, 'PATCH', { title: 'Named here' });
+      await api.turn(id, 'three');
+      const v = (await other.call('/api/chats/' + id)).value;
+      deepEqual([v.meta.title, ...v.items.filter((i) => i.role === 'user').map((i) => i.text)], ['Named here', 'one', 'two', 'three']);
+    } finally {
+      proc.kill();
+    }
+  },
+
+  async 'Connections: turned on against config.toml, and models of a server without a key'({ api, home, mock }) {
+    const file = path.join(home, 'config.toml'), before = fs.readFileSync(file, 'utf8');
+    const body = '{"data":[{"id":"llama"}]}';
+    // Not an address that Lumen knows as this computer: like a server on the network.
+    const server = net.createServer((s) => s.on('error', () => {}).on('data', () => s.end(`HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: ${body.length}\r\nconnection: close\r\n\r\n${body}`)));
+    await new Promise((r) => server.listen(0, '127.0.0.2', r));
+    try {
+      fs.writeFileSync(file, before + `[providers.off]\nkind = "openai"\nbase_url = "${mock.url}"\nenabled = false\n`);
+      equal((await api.call('/api/connections/lan', 'PUT', { kind: 'openai', base_url: `http://127.0.0.2:${server.address().port}/v1`, models: [] })).status, 200);
+      for (const enabled of [true, false, true]) {
+        await api.call('/api/connections/off/enabled', 'POST', { enabled });
+        equal((await api.call('/api/connections')).value.find((c) => c.name === 'off').enabled, enabled);
+      }
+      ok((await api.call('/api/models')).value.some((m) => m.id === 'lan/llama'), 'its models are offered');
+    } finally {
+      server.close();
+      for (const name of ['lan', 'off']) await api.call('/api/connections/' + name, 'DELETE');
+      fs.writeFileSync(file, before);
+    }
+  },
+
   async 'Saving does not wipe a webui.toml with a typo'({ api, home }) {
     await damaged(home, 'webui.toml', '[providers.precious]\nkind = "openai"\nbase_url = "http://x/v1"\nthis is a typo\n', async (read) => {
       const r = await api.call('/api/connections/extra', 'PUT', { kind: 'openai', base_url: 'http://127.0.0.1:1/v1', models: [] });
       ok(r.status >= 400, `HTTP ${r.status}`);
       match(read(), /precious/);
+    });
+  },
+
+  async 'Connections: a saved key is not sent or kept for another server'({ api }) {
+    const seen = [];
+    // 127.0.0.2 is not an address that Lumen knows as this computer.
+    const server = net.createServer((s) => s.on('error', () => {}).on('data', (d) => { seen.push(String(d)); s.end('HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 11\r\nconnection: close\r\n\r\n{"data":[]}'); }));
+    await new Promise((r) => server.listen(0, '127.0.0.2', r));
+    const other = `http://127.0.0.2:${server.address().port}/v1`;
+    const put = (body) => api.call('/api/connections/keyed', 'PUT', { kind: 'openai', models: [], ...body });
+    const verify = (body) => api.call('/api/connections-verify', 'POST', { name: 'keyed', kind: 'openai', ...body });
+    try {
+      equal((await put({ base_url: 'http://127.0.0.1:1/v1', api_key: 'sk-saved' })).status, 200);
+      const withheld = await verify({ base_url: other });
+      equal(withheld.value.ok, false);
+      match(withheld.value.error, /saved key was not sent/);
+      equal(seen.length, 0);
+      const refused = await put({ base_url: other });
+      equal(refused.status, 400);
+      match(refused.value.error.message, /Type the key again/);
+      equal((await api.call('/api/connections')).value.find((c) => c.name === 'keyed').base_url, 'http://127.0.0.1:1/v1');
+      equal((await put({ base_url: 'http://127.0.0.1:2/v1' })).status, 200); // this computer, another port
+      equal((await verify({ base_url: other, api_key: 'sk-new' })).value.ok, true);
+      ok(seen.at(-1).includes('sk-new') && !seen.join('').includes('sk-saved'));
+      equal((await put({ base_url: other, api_key: 'sk-new' })).status, 200);
+    } finally {
+      server.close();
+      await api.call('/api/connections/keyed', 'DELETE');
+    }
+  },
+
+  async 'A typo in webui.toml does not show the key on the line'({ api, home }) {
+    await damaged(home, 'webui.toml', '[providers.a]\napi_key = "sk-secret-123\n', async () => {
+      const r = await api.call('/api/connections/extra', 'PUT', { kind: 'openai', base_url: 'http://127.0.0.1:1/v1', models: [] });
+      match(r.value.error.message, /line 2/);
+      ok(!r.value.error.message.includes('sk-secret'), r.value.error.message);
+    });
+  },
+
+  async 'A damaged settings.json is copied before it is changed'({ api, home }) {
+    fs.mkdirSync(path.join(home, 'webui'), { recursive: true });
+    await damaged(home, path.join('webui', 'settings.json'), '{"system":"precious",}', async () => {
+      const copy = path.join(home, 'webui', 'settings.json.damaged');
+      equal((await api.call('/api/ui-settings', 'PUT', { theme: 'dark' })).status, 200);
+      equal(fs.readFileSync(copy, 'utf8'), '{"system":"precious",}');
+      fs.writeFileSync(path.join(home, 'webui', 'settings.json'), 'other');
+      equal((await api.call('/api/ui-settings', 'PUT', { theme: 'dark' })).status, 200);
+      equal(fs.readFileSync(copy, 'utf8'), '{"system":"precious",}');
+      equal(fs.readFileSync(copy + '2', 'utf8'), 'other');
+      for (const f of [copy, copy + '2']) fs.rmSync(f);
     });
   },
 

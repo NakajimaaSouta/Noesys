@@ -11,6 +11,12 @@ const { deepEqual, equal, ok, match } = assert;
 /// Turned back into a file inside the page.
 const b64 = (file) => file.toString('base64');
 
+async function emptyPlanner(api) {
+  const { items, trash } = (await api.call('/api/planner')).value;
+  for (const i of items) await api.call('/api/planner/items/' + i.id, 'DELETE');
+  for (const i of [...items, ...trash]) await api.call(`/api/planner/items/${i.id}?forever=true`, 'DELETE');
+}
+
 export const pageChecks = {
   // ---- What the model writes
 
@@ -35,6 +41,476 @@ export const pageChecks = {
         || /^javascript/i.test(e.getAttribute('href') || '')));
     });
     deepEqual(bad, []);
+  },
+
+  async 'Planner page: Today, quick add, the panel, trash'({ page, api }) {
+    const r = await page.run(async () => {
+      const r = {};
+      const add = (body) => api('/api/planner/items', { method: 'POST', body });
+      const today = plToday();
+      await add({ title: 'Late one', when: plAfter(today, -2) });
+      await add({ title: 'Some day' });
+      await add({ kind: 'event', title: 'Trip', when: plAfter(today, -1), end: plAfter(today, 1) });
+      const meet = await add({ kind: 'event', title: 'Meet', when: plAfter(today, 2) + 'T10:00', end: plAfter(today, 2) + 'T10:45' });
+      const text = () => $('.pn-body').innerText;
+      const get = async (title) => (await api('/api/planner')).items.find((i) => i.title === title);
+      const row = (title) => [...document.querySelectorAll('.pn-row')].find((e) => e.querySelector('.pn-title').textContent === title);
+      const prop = (label) => $(`#pn-detail [aria-label^="${label}:"]`);
+      const pick = async (label, value) => { prop(label).click(); T.button('#menu-root', value).click(); await T.sleep(150); };
+      const date = async (label, day, time = '') => {
+        prop(label).click();
+        const [d, t] = document.querySelectorAll('#menu-root input');
+        d.value = day; t.value = time;
+        closeMenu();
+        await T.sleep(150);
+      };
+
+      $('#nav-planner').click();
+      await T.until(() => row('Late one'), 'Today');
+      r.today = [/Overdue1?\s*1?[\s\S]*Late one[\s\S]*Today[\s\S]*Trip[\s\S]*Next 7 days[\s\S]*Meet[\s\S]*10:00–10:45/.test(text()), text().includes('Some day')];
+      // Under its days an event is listed once, with its end.
+      r.trip = [document.querySelectorAll('.pn-row .pn-title').length, /until Tomorrow/.test(row('Trip').innerText)];
+      r.composer = getComputedStyle($('#composer-wrap')).display;
+      const box = $('.pn-add input');
+      box.value = 'Quick <i>one</i>'; box.dispatchEvent(new Event('input'));
+      $('.pn-add').requestSubmit();
+      await T.until(() => row('Quick <i>one</i>'), 'the new task');
+      r.quick = [(await get('Quick <i>one</i>')).when === today, box.value];
+      row('Quick <i>one</i>').querySelector('.pn-check').click();
+      await T.until(() => row('Quick <i>one</i>').classList.contains('done'), 'the tick');
+
+      // A moved event stays as long. What a chat changed meanwhile stays too.
+      row('Meet').querySelector('.pn-open').click();
+      r.eventProps = [...document.querySelectorAll('.pn-plabel')].map((e) => e.textContent).join();
+      await api('/api/planner/items/' + meet.id, { method: 'PATCH', body: { notes: 'from a chat' } });
+      await date('Starts', plAfter(today, 3), '23:30');
+      const m = await get('Meet');
+      r.meet = [m.when === plAfter(today, 3) + 'T23:30', m.end === plAfter(today, 4) + 'T00:15', m.notes];
+
+      // Something new waits for Add, and needs a title.
+      T.button('.page-head', 'New').click();
+      await pick('Type', 'Event');
+      T.button('#pn-detail', 'Add').click();
+      await T.sleep(150);
+      r.open = PL.open;
+      await date('Starts', plAfter(today, 1));
+      const title = $('.pn-dtitle');
+      title.value = 'Party'; title.dispatchEvent(new Event('input'));
+      T.button('#pn-detail', 'Add').click();
+      await T.until(() => PL.open && PL.open !== 'new', 'it to be added');
+      const party = await get('Party');
+      r.party = [party.kind, party.when === plAfter(today, 1), PL.open === party.id];
+
+      row('Late one').querySelector('.pn-open').click();
+      $('#pn-detail [aria-label="Delete"]').click();
+      await T.until(() => !row('Late one'), 'the task to go');
+      r.closed = $('#pn-detail').hidden;
+      location.hash = '#/planner/trash';
+      await T.until(() => S.view === 'planner' && PL.tab === 'trash' && row('Late one'), 'the trash');
+      T.button('.pn-body', 'Restore').click();
+      await T.until(() => !row('Late one'), 'it to be restored');
+      r.restored = !!(await get('Late one'));
+      $('#new-chat').click();
+      await T.until(() => S.view === 'chat', 'the chat');
+      r.back = getComputedStyle($('#composer-wrap')).display !== 'none' && !$('#pn-detail');
+      return r;
+    });
+    await emptyPlanner(api);
+    deepEqual(r, { today: [true, false], trip: [3, true], composer: 'none', quick: [true, ''], eventProps: 'Starts,Ends,Project,Tags,Type', meet: [true, true, 'from a chat'],
+      open: 'new', party: ['event', true, true], closed: true, restored: true, back: true });
+  },
+
+  async 'Planner page: the table edits, filters and sorts, and the board follows'({ page, api }) {
+    const p = (await api.call('/api/projects', 'POST', { name: 'Garden' })).value;
+    const add = (body) => api.call('/api/planner/items', 'POST', body);
+    await add({ title: 'Plant trees', project: p.id, priority: 'high', tags: ['Outside'], when: '2030-05-01' });
+    await add({ title: 'Read', notes: 'a book', add_subtasks: ['chapter one'], when: '2030-04-01', priority: 'low' });
+    await add({ title: 'Archive', status: 'done' });
+    equal((await add({ title: 'x', project: 'nope' })).status, 400);
+    await page.load('#/planner/list', { clear: true });
+    const r = await page.run(async () => {
+      const r = {};
+      const titles = (root = '.pn-body') => [...document.querySelectorAll(root + ' .pn-title')].map((e) => e.textContent);
+      const get = async (title) => (await api('/api/planner')).items.find((i) => i.title === title);
+      const row = (title) => [...document.querySelectorAll('tr[data-id]')].find((e) => e.querySelector('.pn-title')?.textContent === title);
+      const cell = (title, label) => row(title).querySelector(`[aria-label^="${label}:"]`);
+      const pick = async (value) => { T.button('#menu-root', value).click(); await T.sleep(150); };
+      const filter = async (name, value) => { document.querySelector(`[data-key="f.${name}"]`).click(); await pick(value); closeMenu(); return titles(); };
+      await T.until(() => titles().length === 2 && $('[data-key="f.project"]'), 'the table');
+      r.start = titles(); // by date; what is done is folded away
+      r.row = [...row('Plant trees').querySelectorAll('.pn-val')].map((e) => e.textContent.replace(/\S+ \S+ \S+ 2030|.*2030.*/, 'date'));
+
+      // Every cell is an editor.
+      cell('Read', 'Status').click(); await pick('Doing');
+      cell('Read', 'Priority').click(); await pick('Medium');
+      cell('Read', 'Project').click(); await pick('Garden');
+      cell('Read', 'Due').click();
+      $('#menu-root input').value = '2030-06-01'; closeMenu(); await T.sleep(150);
+      cell('Read', 'Due').click(); // Esc changes nothing
+      $('#menu-root input').value = '2031-01-01';
+      $('#menu-root input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      await T.sleep(100);
+      cell('Read', 'Tags').click();
+      let q = $('#menu-root .pn-input');
+      q.value = 'Cosy'; q.dispatchEvent(new Event('input'));
+      q.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await T.until(() => plTagOf('Cosy'), 'the new tag');
+      $('#menu-root [aria-label="Outside"]').click(); await T.sleep(150);
+      let i = await get('Read');
+      r.edited = [i.status, i.priority, i.project === PL.items.find((x) => x.title === 'Plant trees').project, i.when, i.tags.join()];
+
+      // A tag is renamed and coloured everywhere.
+      $('#menu-root [aria-label="Edit tag Outside"]').click();
+      $('#menu-root [aria-label="red"]').click();
+      await T.until(() => $('#menu-root [aria-label="Edit tag Outside"]'), 'the colour');
+      $('#menu-root [aria-label="Edit tag Outside"]').click();
+      $('#menu-root .pn-input').value = 'Outdoors'; T.button('#menu-root', 'Save').click();
+      await T.until(() => plTagOf('Outdoors'), 'the new name');
+      closeMenu();
+      r.tag = [cell('Plant trees', 'Tags').textContent, cell('Plant trees', 'Tags').querySelector('.c-red') !== null];
+
+      // The name: a refused one puts the old one back.
+      const rename = async (from, to) => {
+        row(from).querySelector('.pn-ren').click();
+        const f = $('.pn-rename');
+        f.value = to; f.dispatchEvent(new Event('input'));
+        f.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+        await T.sleep(250);
+        return titles();
+      };
+      T.rules.push([/PATCH/, { status: 500 }]);
+      r.refused = await rename('Read', 'Lost');
+      T.rules.length = 0;
+      r.empty = await rename('Read', ' ');
+      r.renamed = await rename('Read', 'Read more');
+
+      // Sorting: up, down, off; the empty ones stay last.
+      const sort = (k) => { $(`[data-key="h.${k}"]`).click(); return titles(); };
+      await api('/api/planner/items', { method: 'POST', body: { title: 'Empty' } });
+      await loadPlanner();
+      r.sort = [sort('priority'), sort('priority'), sort('priority'), sort('title')];
+      r.aria = $('th.pc-title').getAttribute('aria-sort');
+
+      const search = (v) => { const q = $('.page-search input'); q.value = v; q.dispatchEvent(new Event('input')); return titles(); };
+      r.search = [search('BOOK'), search('#outdoors'), search('chapter'), search('zzz'), search('archive'), search('').length];
+      r.status = await filter('status', 'Doing');
+      r.two = await filter('status', 'To do');
+      T.button('.pn-filters', 'Clear').click();
+      r.priority = await filter('priority', 'High');
+      T.button('.pn-filters', 'Clear').click();
+      r.due = await filter('due', 'No date');
+      T.button('.pn-filters', 'Clear').click();
+      document.querySelector('[data-key="f.due"]').click();
+      const from = $('#menu-root [aria-label="Due from"]');
+      from.value = '2030-05-15'; from.dispatchEvent(new Event('change'));
+      closeMenu();
+      r.range = titles();
+      T.button('.pn-filters', 'Clear').click();
+      r.project = await filter('project', 'Garden');
+
+      // A new task fits the filters. The board has the same ones, and so has a new start.
+      const box = $('.pn-add input');
+      box.value = 'Mow'; $('.pn-add').requestSubmit();
+      await T.until(() => row('Mow'), 'the new task');
+      return r;
+    });
+    deepEqual(r, {
+      start: ['Read', 'Plant trees'], row: ['To do', 'High', 'date', 'Garden', 'Outside'],
+      edited: ['doing', 'medium', true, '2030-06-01', 'Cosy,Outside'], tag: ['Outdoors', true],
+      refused: ['Plant trees', 'Read'], empty: ['Plant trees', 'Read'], renamed: ['Plant trees', 'Read more'],
+      sort: [['Plant trees', 'Read more', 'Empty'], ['Read more', 'Plant trees', 'Empty'], ['Plant trees', 'Read more', 'Empty'], ['Empty', 'Plant trees', 'Read more']], aria: 'ascending',
+      search: [['Read more'], ['Plant trees', 'Read more'], ['Read more'], [], ['Archive'], 3],
+      status: ['Read more'], two: ['Empty', 'Plant trees', 'Read more'], priority: ['Plant trees'], due: ['Empty'], range: ['Read more'], project: ['Plant trees', 'Read more'],
+    });
+    // On a phone the names have the most room, and nothing sticks out.
+    await page.size(390, 700);
+    await page.load('#/planner/list');
+    const phone = await page.run(async () => {
+      await T.until(() => $('.pn-table .pn-open'), 'the narrow table');
+      const wide = (q) => $(q).getBoundingClientRect().width;
+      return [wide('td.pc-title') > 130, wide('.pn-table') <= wide('.pn-scroll') + 1, wide('td.pc-tags')];
+    });
+    await page.size();
+    deepEqual(phone, [true, true, 0]);
+    await page.load('#/planner/board');
+    const b = await page.run(async () => {
+      const r = {};
+      const titles = (root) => [...document.querySelectorAll(root + ' .pn-title')].map((e) => e.textContent);
+      await T.until(() => titles('[data-status="todo"]').length === 2, 'the board');
+      r.board = [titles('[data-status="todo"]'), titles('[data-status="doing"]'), titles('[data-status="done"]')];
+      // A column adds to itself, and keeps the keyboard for the next one.
+      const f = $('[data-status="doing"] input');
+      f.focus(); f.value = 'Dig'; f.dispatchEvent(new Event('input'));
+      f.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      await T.until(() => titles('[data-status="doing"]').length === 2, 'the new card');
+      const dig = PL.items.find((i) => i.title === 'Dig');
+      r.added = [dig.status, !!dig.project, document.activeElement.value, document.activeElement === $('[data-status="doing"] input')];
+      const card = [...document.querySelectorAll('.pn-card')].find((c) => c.innerText.includes('Mow'));
+      card.click(); // anywhere on it
+      r.opened = PL.open === PL.items.find((i) => i.title === 'Mow').id;
+      await plDelete(dig);
+      const dataTransfer = new DataTransfer();
+      card.dispatchEvent(new DragEvent('dragstart', { dataTransfer, bubbles: true }));
+      $('[data-status="done"]').dispatchEvent(new DragEvent('drop', { dataTransfer, bubbles: true, cancelable: true }));
+      await T.until(() => titles('[data-status="done"]').length, 'the dropped card');
+      // And without a mouse. When the server refuses, the card stays where it is.
+      T.rules.push([/PATCH/, { status: 500 }]);
+      const move = async (to) => { $('[data-status="doing"] .icon-btn').click(); T.button('#menu-root', to).click(); await T.sleep(250); };
+      await move('Done');
+      r.refused = titles('[data-status="doing"]');
+      T.rules.length = 0;
+      await move('Done');
+      r.done = titles('[data-status="done"]');
+      return r;
+    });
+    await emptyPlanner(api);
+    await api.call('/api/projects/' + p.id, 'DELETE');
+    deepEqual(b, { added: ['doing', true, '', true], opened: true, board: [['Mow', 'Plant trees'], ['Read more'], []], refused: ['Read more'], done: ['Mow', 'Read more'] });
+  },
+
+  async 'Planner board: long columns come in parts, and a filter says what it hides'({ page, api }) {
+    for (let n = 0; n < 60; n += 10) await Promise.all(Array.from({ length: 10 }, (_, k) => api.call('/api/planner/items', 'POST', { title: 'Card ' + (n + k), tags: ['a', 'b', 'c', 'd', 'e'] })));
+    await page.load('#/planner/board', { clear: true });
+    const r = await page.run(async () => {
+      const cards = () => document.querySelectorAll('[data-status="todo"] .pn-card').length;
+      await T.until(cards, 'the cards');
+      const r = [cards(), $('.pn-meta').textContent];
+      T.button('.pn-cards', 'Show more (10 left)').click();
+      r.push(cards());
+      PL.filter.status = ['doing'];
+      drawPlanner();
+      r.push(cards(), $('[data-status="todo"] .pn-none').textContent, $('[data-status="doing"] .pn-none').textContent);
+      return r;
+    });
+    await emptyPlanner(api);
+    deepEqual(r, [50, 'abc+2', 60, 0, 'Hidden by the status filter', 'No tasks']);
+  },
+
+  async 'Planner calendar: tasks and events in their month, adding, moving, filters'({ page, api }) {
+    const add = async (body) => (await api.call('/api/planner/items', 'POST', body)).value;
+    await add({ title: 'Tax', when: '2030-05-14T09:00', priority: 'high' });
+    await add({ title: 'No date' });
+    await add({ kind: 'event', title: 'Trip', when: '2030-05-10', end: '2030-05-14' }); // over a weekend
+    await add({ kind: 'event', title: 'Party', when: '2030-05-22T20:00', end: '2030-05-23T00:00' });
+    for (let n = 0; n < 7; n++) await add({ title: 'Many ' + n, when: '2030-05-29' });
+    await page.load('#/planner/calendar', { clear: true });
+    const r = await page.run(async () => {
+      const r = {};
+      const cell = (day) => $(`[data-key="d.${day}"]`);
+      const bars = (title) => [...document.querySelectorAll('.pn-bar2')].filter((b) => b.querySelector('.pn-title').textContent === title);
+      const get = (title) => PL.items.find((i) => i.title === title);
+      const key = (el, k) => el.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true }));
+      // The days a bar lies over.
+      const days = (b) => { const x = b.getBoundingClientRect(); return [...b.parentNode.querySelectorAll('.pn-cell')].filter((c) => { const y = c.getBoundingClientRect(); return y.left < x.right - 5 && y.right > x.left + 5; }).map((c) => c.dataset.day.slice(8)); };
+      await T.until(() => $('.pn-cell'), 'the calendar');
+      r.now = [!!$('.pn-cell.today'), PL.month === plToday().slice(0, 7)];
+      $('[data-key="next"]').click();
+      r.next = PL.month === plMonthAfter(plToday().slice(0, 7), 1);
+      PL.month = '2030-05'; drawPlanner();
+      r.weeks = [plWeeks('2026-02').length, plWeeks('2030-05').every((w) => w.length === 7), plWeeks('2030-05').flat().includes('2030-05-31'), plMonthAfter('2026-12', 1), plMonthAfter('2026-01', -1)];
+      r.trip = [bars('Trip').flatMap(days).join(), bars('Trip').length > 1];
+      // The first free line is used, also before something longer.
+      const at = (title, when, end) => ({ kind: end ? 'event' : 'task', title, when, end, priority: 'none', created: 1 });
+      r.lanes = plLanes([at('a', '2030-05-07'), at('b', '2030-05-08'), at('c', '2030-05-10'), at('long', '2030-05-08', '2030-05-10')], Array.from({ length: 7 }, (_, n) => plAfter('2030-05-05', n))).map((x) => x.i.title + x.lane).sort().join();
+      r.party = bars('Party').flatMap(days).join(); // it ends at midnight
+      r.hidden = [bars('No date').length, $('.pn-calmore').textContent, document.querySelectorAll('.pn-bar2[aria-label*="Many"]').length];
+      $('.pn-calmore').click();
+      r.list = document.querySelectorAll('#menu-root .mi').length;
+      closeMenu();
+
+      // A click on a day adds there. Another click moves the new one, with what was typed.
+      cell('2030-05-02').click();
+      const title = () => $('.pn-dtitle');
+      title().value = 'Call Budi'; title().dispatchEvent(new Event('input'));
+      cell('2030-05-03').click();
+      r.draft = [title().value, PL.draft.when, cell('2030-05-03').classList.contains('on')];
+      key(title(), 'Enter');
+      await T.until(() => bars('Call Budi').length, 'the new task');
+      r.added = [get('Call Budi').when, days(bars('Call Budi')[0]).join()];
+      plClose();
+      cell('2030-05-06').click(); plClose();
+      r.back = document.activeElement === cell('2030-05-06');
+      key(document.activeElement, 'ArrowDown'); key(document.activeElement, 'ArrowRight');
+      r.keys = document.activeElement.dataset.day;
+
+      // Dragged by the days between where it was taken and where it is put.
+      const drag = async (bar, from, to) => {
+        const dataTransfer = new DataTransfer(), at = (day) => { const x = cell(day).getBoundingClientRect(); return { clientX: x.left + 9, clientY: x.top + 40, dataTransfer, bubbles: true, cancelable: true }; };
+        bar.dispatchEvent(new DragEvent('dragstart', at(from)));
+        cell(to).dispatchEvent(new DragEvent('drop', at(to)));
+        await T.sleep(250);
+      };
+      await drag(bars('Tax')[0], '2030-05-14', '2030-05-16');
+      await drag(bars('Trip').at(-1), '2030-05-14', '2030-05-15');
+      r.moved = [get('Tax').when, get('Trip').when, get('Trip').end];
+
+      const titles = () => [...new Set([...document.querySelectorAll('.pn-bar2 .pn-title')].map((e) => e.textContent))].sort().join();
+      const filter = (v) => { PL.filter = { ...PL_FILTER, ...v }; drawPlanner(); return titles(); };
+      r.filters = [filter({ priority: ['high'] }), filter({ due: 'range', from: '2030-05-20', to: '2030-05-23' })];
+      filter({});
+      const q = $('.page-search input'); q.value = 'trip'; q.dispatchEvent(new Event('input'));
+      r.search = titles();
+      r.sort = !!$('[data-key="f.sort"]');
+      return r;
+    });
+    await page.size(390, 700);
+    await page.load('#/planner/calendar');
+    const phone = await page.run(async () => { await T.until(() => $('.pn-cell'), 'the calendar'); const m = $('#messages');
+      const fits = m.scrollWidth <= m.clientWidth;
+      // A tap on a day with something on it lists that first; the bars are too small to hit.
+      PL.query = ''; PL.month = '2030-05'; drawPlanner();
+      $('[data-key="d.2030-05-29"]').click();
+      const list = [...document.querySelectorAll('#menu-root .mi')].map((e) => e.innerText.trim());
+      T.button('#menu-root', 'Add a task').click();
+      return [fits, getComputedStyle($('.pn-bar2')).pointerEvents, list.length, PL.draft.when];
+    });
+    await page.size();
+    await emptyPlanner(api);
+    deepEqual(phone, [true, 'none', 8, '2030-05-29']);
+    deepEqual(r, { now: [true, true], next: true, weeks: [r.weeks[0], true, true, '2027-01', '2025-12'], trip: ['10,11,12,13,14', true], lanes: 'a0,b1,c1,long0', party: '22', hidden: [0, '+3 more', 4], list: 8, // the seven, and "Add a task"
+      draft: ['Call Budi', '2030-05-03', true], added: ['2030-05-03', '03'], back: true, keys: '2030-05-14', moved: ['2030-05-16T09:00', '2030-05-11', '2030-05-15'],
+      filters: ['Tax', 'Party'], search: 'Trip', sort: false });
+  },
+
+  async 'Planner: leaving a field with a click saves it, and the click still counts'({ page, api }) {
+    await api.call('/api/planner/items', 'POST', { title: 'Old name' });
+    await page.load('#/planner/list', { clear: true });
+    await page.run(async () => { await T.until(() => $('.pn-table .pn-open'), 'the table'); $('.pn-table .pn-open').click(); });
+    const type = (v) => page.run((v) => { const t = $('.pn-dtitle'); t.focus(); t.value = v; t.dispatchEvent(new Event('input')); }, v);
+    await type('New name');
+    await page.click(() => $('.pn-table .pc-status .pn-val'));
+    const table = await page.run(() => [PL.items[0].title, !!$('#menu-root .pn-pop')]);
+    await page.run(async () => { closeMenu(); plClose(); location.hash = '#/planner/calendar'; await T.until(() => $('.pn-cell'), 'the calendar'); });
+    await page.click(() => document.querySelectorAll('.pn-cell')[8]);
+    await type('Typed');
+    await page.click(() => document.querySelectorAll('.pn-cell')[9]);
+    const day = await page.run(() => [PL.draft?.title, PL.draft?.when === document.querySelectorAll('.pn-cell')[9].dataset.day, document.activeElement === $('.pn-dtitle')]);
+    await emptyPlanner(api);
+    deepEqual([table, day], [['New name', true], ['Typed', true, true]]);
+  },
+
+  async 'Planner: a project page shows its tasks, and opens them there'({ page, api }) {
+    const [p, other] = [(await api.call('/api/projects', 'POST', { name: 'Garden' })).value, (await api.call('/api/projects', 'POST', { name: 'House' })).value];
+    const add = (body) => api.call('/api/planner/items', 'POST', body);
+    await add({ title: 'Plant', project: p.id, when: '2030-05-01', priority: 'high' });
+    await add({ title: 'Dug', project: p.id, status: 'done' });
+    await add({ title: 'Past fair', kind: 'event', project: p.id, when: '2020-01-01' });
+    await add({ title: 'Paint', project: other.id });
+    await add({ title: 'Loose' });
+    await page.load('#/p/' + p.id, { clear: true });
+    const r = await page.run(async (otherId) => {
+      const r = {};
+      const titles = () => [...document.querySelectorAll('.pn-pcard .pn-title')].map((e) => e.textContent);
+      const add = async (v) => { const f = $('.pn-pcard input'); f.focus(); f.value = v; f.dispatchEvent(new Event('input')); f.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); await T.until(() => titles().includes(v), v); };
+      await T.until(() => titles().length, 'the tasks');
+      r.start = [titles(), $('.pn-pfoot').innerText.replace(/\s+/g, ' ').trim()];
+      const input = $('#input');
+      await add('Water');
+      r.added = PL.items.find((i) => i.title === 'Water').project === S.project.project.id;
+      $('.pn-pcard .pn-open').click();
+      r.open = [$('.pn-dtitle').value, S.view, $('#input') === input];
+      $('#pn-detail .pn-check, #pn-detail [aria-label^="Status"]').click();
+      T.button('#menu-root', 'Done').click();
+      await T.until(() => !titles().includes('Plant'), 'the finished one to go');
+      plClose();
+      r.closed = $('#pn-detail').hidden;
+      $('.pn-pcard [data-key="new"]').click();
+      r.draft = PL.draft.project === S.project.project.id;
+      location.hash = '#/p/' + otherId;
+      await T.until(() => titles().join() === 'Paint', 'the other project');
+      r.other = $('#pn-detail')?.hidden ?? true;
+      T.button('.pn-pfoot', 'Open in Planner').click();
+      await T.until(() => $('.pn-table .pn-title'), 'the planner');
+      r.planner = [...document.querySelectorAll('.pn-table .pn-title')].map((e) => e.textContent);
+      return r;
+    }, other.id);
+    await emptyPlanner(api);
+    for (const x of [p, other]) await api.call('/api/projects/' + x.id, 'DELETE');
+    deepEqual(r, { start: [['Plant'], '1 done Open in Planner'], added: true, open: ['Plant', 'project', true], closed: true, draft: true, other: true, planner: ['Paint'] });
+  },
+
+  async 'Planner panel: description, subtasks and comments save by themselves'({ page, api }) {
+    await api.call('/api/planner/items', 'POST', { title: 'Move', notes: 'Old <img src=x onerror=1> **plan**' });
+    await page.load('#/planner/list', { clear: true });
+    const r = await page.run(async () => {
+      const r = {};
+      const item = async () => (await api('/api/planner')).items[0];
+      const panel = (s) => $('#pn-detail ' + s);
+      const type = (el, v) => { el.focus(); el.value = v; el.dispatchEvent(new Event('input')); };
+      const enter = (el) => el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      await T.until(() => $('.pn-table .pn-open'), 'the table');
+      $('.pn-table .pn-open').click();
+      r.md = [panel('.pn-md strong').textContent, !!panel('.pn-md img[onerror]')];
+
+      // While it is written, a change from elsewhere redraws the page: nothing is lost.
+      T.button('#pn-detail', 'Edit').click();
+      type(panel('.pn-notes'), 'New plan ');
+      panel('.pn-notes').setSelectionRange(3, 3);
+      await api('/api/planner/items/' + PL.open, { method: 'PATCH', body: { priority: 'high' } });
+      await loadPlanner();
+      r.writing = [panel('.pn-notes').value, document.activeElement === panel('.pn-notes'), panel('.pn-notes').selectionStart, panel('[aria-label^="Priority"]').textContent];
+      await T.until(() => PL.items[0].notes === 'New plan', 'it to save by itself');
+      r.still = panel('.pn-notes').value;
+      // Refused: the text stays in its field.
+      T.rules.push([/PATCH/, { status: 500 }]);
+      type(panel('.pn-notes'), 'Newer plan');
+      panel('.pn-notes').blur();
+      await T.sleep(300);
+      r.kept = panel('.pn-notes')?.value;
+      T.rules.length = 0;
+      panel('.pn-notes').focus(); panel('.pn-notes').blur();
+      await T.until(() => PL.items[0].notes === 'Newer plan' && !panel('.pn-notes'), 'the second try');
+
+      for (const t of ['Pack', 'Rent a van']) { const f = panel('[aria-label="Add a subtask"]'); type(f, t); enter(f); }
+      await T.until(() => PL.items[0].subtasks.length === 2, 'the subtasks');
+      r.focus = document.activeElement.getAttribute('aria-label');
+      panel('[aria-label="Done: Pack"]').click();
+      await T.until(() => PL.items[0].subtasks[0].done, 'the tick');
+      const sub = document.querySelectorAll('#pn-detail [aria-label="Subtask"]')[1];
+      type(sub, 'Borrow a van'); enter(sub);
+      await T.until(() => PL.items[0].subtasks[1].title === 'Borrow a van', 'the new title');
+      const c = panel('[aria-label="Add a comment"]');
+      type(c, 'Budi **helps**'); enter(c);
+      await T.until(() => panel('.pn-comment strong'), 'the comment');
+      r.marks = [...document.querySelectorAll('.pn-table .pn-mark')].map((e) => e.title);
+
+      // Esc: first the field, then the panel.
+      const esc = () => (document.activeElement || document.body).dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      type(panel('.pn-dtitle'), 'Nope');
+      esc(); r.esc = [panel('.pn-dtitle').value, !!PL.open];
+      esc(); r.esc.push(PL.open, document.activeElement === $('.pn-table .pn-open'));
+      const i = await item();
+      r.saved = [i.title, i.notes, i.priority, i.subtasks.map((s) => s.title + s.done).join(), i.comments[0].source + ': ' + i.comments[0].text];
+      return r;
+    });
+    await emptyPlanner(api);
+    deepEqual(r, {
+      md: ['plan', false], writing: ['New plan ', true, 3, 'High'], still: 'New plan ', kept: 'Newer plan', focus: 'Add a subtask',
+      marks: ['1 of 2 subtasks done', '1 comment', 'Has a description'], esc: ['Move', true, null, true],
+      saved: ['Move', 'Newer plan', 'high', 'Packtrue,Borrow a vanfalse', 'user: Budi **helps**'],
+    });
+  },
+
+  async 'Planner: a change shows as one line, and the access can be set'({ page, api }) {
+    const line = await page.run(async () => {
+      await T.open(await T.chat('#tool Planner {"action":"add","title":"Buy <b>milk</b>","when":"2030-01-05"}'));
+      await T.until(() => document.querySelector('.mem-note'), 'the line');
+      const el = document.querySelector('.mem-note');
+      return [el.innerText, el.querySelectorAll('b').length];
+    });
+    match(line[0], /Added to planner\s+Buy <b>milk<\/b> · due Sat 2030-01-05/);
+    equal(line[1], 0);
+    await page.run(async () => {
+      openSettings('personalization');
+      await T.until(() => document.querySelector('[aria-label="Planner access"]'), 'the setting');
+      const s = document.querySelector('[aria-label="Planner access"]');
+      s.value = 'read';
+      s.dispatchEvent(new Event('change'));
+    });
+    let access;
+    for (let i = 0; i < 40 && access !== 'read'; i++) { await new Promise((r) => setTimeout(r, 50)); ({ access } = (await api.call('/api/planner')).value); }
+    equal(access, 'read');
+    await api.call('/api/planner/settings', 'PUT', { access: 'write' });
   },
 
   async 'A script in a reply does not run'({ page }) {
@@ -71,6 +547,36 @@ export const pageChecks = {
   async 'Markdown: code blocks end where they should'({ page }) {
     const blocks = await page.run(() => ['```\n```js\nx\n```\nafter', '````md\n```\na\n```\n````\nz'].map((s) => T.html(s).querySelectorAll('.code').length));
     deepEqual(blocks, [1, 1]);
+  },
+
+  async 'Markdown: asterisks that are not emphasis stay'({ page }) {
+    const r = await page.run(() => ['*.txt and *.md', 'a * b + c * d', '**Use *.txt files**', '**a * b**', '***x***', 'x *y* **z**', '**a *b***', '*see **this***', '*.md and src/**/*.rs', '# C#', '## F# ##']
+      .map((s) => md(s)));
+    deepEqual(r, ['<p>*.txt and *.md</p>', '<p>a * b + c * d</p>', '<p><strong>Use *.txt files</strong></p>', '<p><strong>a * b</strong></p>',
+      '<p><strong><em>x</em></strong></p>', '<p>x <em>y</em> <strong>z</strong></p>',
+      '<p><strong>a <em>b</em></strong></p>', '<p><em>see <strong>this</strong></em></p>', '<p>*.md and src/**/*.rs</p>', '<h1>C#</h1>', '<h2>F#</h2>']);
+  },
+
+  async 'Markdown: tables with pipes in cells, and under a line of text'({ page }) {
+    const r = await page.run(() => ['| a | b |\n|---|---|\n| `x|y` | u\\|v |', 'Results:\n| a | b |\n|---|---|\n| 1 |  |']
+      .map((s) => [...T.html(s).querySelectorAll('p, td')].map((e) => e.textContent)));
+    deepEqual(r, [['x|y', 'u|v'], ['Results:', '1', '']]);
+  },
+
+  async 'Dialogs: Esc and a click beside them keep what is being written'({ page }) {
+    const r = await page.run(() => {
+      const open = () => $('#modal-root').children.length;
+      const outside = () => $('#modal-root').lastElementChild.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+      const esc = (isComposing) => document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', isComposing, bubbles: true }));
+      const ta = h('textarea', {}, 'as saved');
+      modal('t', ta);
+      const seen = [];
+      esc(true); seen.push(open());
+      ta.value = 'changed'; outside(); seen.push(open());
+      ta.value = 'as saved'; outside(); seen.push(open());
+      return seen;
+    });
+    deepEqual(r, [1, 1, 0]);
   },
 
   async 'Markdown: very deep nesting does not crash'({ page }) {
@@ -131,6 +637,25 @@ export const pageChecks = {
     equal(repeated, false);
   },
 
+  async 'The end of a reply keeps the place and the open cards of someone reading'({ page }) {
+    const r = await page.run(async () => {
+      await T.open(await T.chat('#md ' + 'A paragraph\n\n'.repeat(80), { permission_mode: 'bypass' }));
+      const turn = send('#tool LS {} #thenhang');
+      await T.until(() => $('details.tool') && !$('details.tool .run'), 'the result');
+      $('details.tool summary').click();
+      await T.sleep(100);
+      const sc = $('#messages');
+      sc.scrollTop = 50;
+      $('#stop').click();
+      await turn;
+      const r = { top: sc.scrollTop, open: $('details.tool').open };
+      sc.scrollTop = sc.scrollHeight;
+      await send('and now');
+      return { ...r, follows: sc.scrollHeight - sc.scrollTop - sc.clientHeight < 2 };
+    });
+    deepEqual(r, { top: 50, open: true, follows: true });
+  },
+
   async 'Switching away and back follows the running reply'({ page }) {
     const r = await page.run(async () => {
       const other = await T.chat('BBB');
@@ -146,6 +671,31 @@ export const pageChecks = {
       return { clean, complete: /w34/.test(T.thread()), copies: T.thread().split('w10 ').length - 1 };
     });
     deepEqual(r, { clean: true, complete: true, copies: 1 });
+  },
+
+  async 'A running reply and its approval come back when the connection breaks twice'({ page }) {
+    const r = await page.run(async () => {
+      const real = window.fetch;
+      let breaks = 2;
+      window.fetch = async (url, o) => {
+        const res = await real(url, o);
+        if (!breaks || !/\/(send|live)$/.test(url)) return res;
+        breaks--;
+        const reader = res.body.getReader();
+        const lost = T.sleep(400).then(() => { throw new TypeError('network error'); });
+        lost.catch(() => {});
+        return new Response(new ReadableStream({ pull: (c) => Promise.race([reader.read(), lost]).then((x) => (x.done ? c.close() : c.enqueue(x.value))) }), { headers: res.headers });
+      };
+      await T.open(await T.chat('earlier'));
+      send('#tool Bash ' + JSON.stringify({ command: 'echo 1' }));
+      await T.until(() => !breaks, 'the second connection');
+      await T.sleep(2200);
+      const r = { card: !!$('.perm'), errors: document.querySelectorAll('.error-box').length, sent: S.items.filter((x) => x.role === 'user').length };
+      $('#stop').click();
+      await T.until(() => !S.busy, 'the end');
+      return r;
+    });
+    deepEqual(r, { card: true, errors: 0, sent: 2 });
   },
 
   async 'The last chat opened wins over a slower one'({ page }) {
@@ -164,6 +714,45 @@ export const pageChecks = {
       return { lastWins, newChatStays: !S.chat };
     });
     deepEqual(r, { lastWins: true, newChatStays: true });
+  },
+
+  async 'A message sent right after a reply stays on the screen'({ page }) {
+    const r = await page.run(async () => {
+      const id = await T.chat('one');
+      await T.open(id);
+      T.rules.push([new RegExp(`GET /api/chats/${id}$`), { delay: 500 }]);
+      T.submit('two');
+      await T.until(() => /echo: two/.test(T.thread()) && !S.busy, 'the reply to end');
+      T.submit('#tool Bash ' + JSON.stringify({ command: 'echo 1' }));
+      await T.sleep(900); // the chat as it was after the reply has loaded by now
+      const r = { card: !!$('.perm'), sent: S.items.filter((x) => x.role === 'user').length };
+      $('#stop').click();
+      await T.until(() => !S.busy, 'the end');
+      return r;
+    });
+    deepEqual(r, { card: true, sent: 3 });
+  },
+
+  async 'A message written while another chat opens does not go to the one before'({ page }) {
+    const r = await page.run(async () => {
+      const a = await T.chat('AAA'), b = await T.chat('BBB');
+      await T.open(a);
+      T.rules.push([new RegExp(`GET /api/chats/${b}$`), { delay: 500 }]);
+      location.hash = '#/c/' + b;
+      await T.sleep(100);
+      T.submit('for B');
+      const typed = $('#input').value;
+      await T.until(() => S.chat.id === b, 'the other chat');
+      const r = { typed, busy: S.busy, inA: (await api('/api/chats/' + a)).items.length };
+      // Back before the other one has loaded: the first stays.
+      await T.open(a);
+      location.hash = '#/c/' + b;
+      await T.sleep(100);
+      location.hash = '#/c/' + a;
+      await T.sleep(700);
+      return { ...r, stays: S.chat.id === a };
+    });
+    deepEqual(r, { typed: 'for B', busy: false, inA: 2, stays: true });
   },
 
   async 'A slow project page does not replace the chat'({ page }) {
@@ -302,6 +891,26 @@ export const pageChecks = {
     deepEqual(r, { stayed: true, busy: false, sent: true });
   },
 
+  async 'Leaving the chat does not stop a message on its way'({ page }) {
+    const r = await page.run(async () => {
+      const a = await T.chat('AAA'), b = await T.chat('BBB');
+      await T.open(a);
+      T.rules.push([/send$/, { delay: 400 }]);
+      T.submit('from A');
+      await T.sleep(100);
+      await T.open(b);
+      await T.sleep(900);
+      const arrived = (await api('/api/chats/' + a)).items.some((x) => x.text === 'from A');
+      T.rules = [[/send$/, { delay: 400, status: 500 }]];
+      T.submit('refused');
+      await T.sleep(100);
+      await T.open(a);
+      await T.sleep(600);
+      return { arrived, busy: S.busy, typed: $('#input').value };
+    });
+    deepEqual(r, { arrived: true, busy: false, typed: 'refused' });
+  },
+
   async 'A failed send keeps the text and attachments'({ page }) {
     const r = await page.run(async () => {
       await T.open(await T.chat('x'));
@@ -313,6 +922,19 @@ export const pageChecks = {
       return { attachments: S.attachments.length, typed: $('#input').value };
     });
     deepEqual(r, { attachments: 1, typed: 'look' });
+  },
+
+  async 'A failed send keeps what was typed since, too'({ page }) {
+    const typed = await page.run(async () => {
+      await T.open(await T.chat('x'));
+      T.rules.push([/send$/, { delay: 300, status: 500 }]);
+      T.submit('first');
+      await T.sleep(100);
+      $('#input').value = 'second';
+      await T.sleep(700);
+      return $('#input').value;
+    });
+    equal(typed, 'first\n\nsecond');
   },
 
   async 'PDF and Word files are attached as text'({ page }) {
@@ -348,6 +970,34 @@ export const pageChecks = {
       return { left: S.attachments.length, toast: $('#toast').textContent };
     });
     deepEqual(r, { left: 0, toast: '' });
+  },
+
+  async 'Send waits for pictures that are still scaled'({ page }) {
+    const r = await page.run(async () => {
+      const c = document.createElement('canvas');
+      c.width = 3000;
+      c.height = 2000;
+      c.getContext('2d').fillRect(0, 0, 9, 9);
+      const png = await new Promise((done) => c.toBlob(done));
+      const adding = addFiles([1, 2, 3].map((n) => new File([png], n + '.png', { type: 'image/png' })));
+      const early = [...document.querySelectorAll('#attachments .att')].map((e) => e.className);
+      T.submit('what is this?');
+      const held = { busy: S.busy, typed: $('#input').value };
+      await adding;
+      $('#composer').requestSubmit();
+      await T.until(() => S.chat && !S.busy && S.items.length === 2, 'the reply');
+      return { early, held, sent: S.items[0].images.length, left: S.attachments.length };
+    });
+    deepEqual(r, { early: Array(3).fill('att reading'), held: { busy: false, typed: 'what is this?' }, sent: 3, left: 0 });
+  },
+
+  async 'A text file in the old Windows encoding keeps its letters'({ page }) {
+    const texts = await page.run(async () => {
+      const file = (bytes, name) => new File([Uint8Array.from(bytes)], name);
+      await addFiles([file([...'Größe;Köln'].map((c) => c.charCodeAt(0)), 'excel.csv'), file(new TextEncoder().encode('Größe \uFFFD'), 'utf8.txt')]);
+      return S.attachments.map((a) => a.text);
+    });
+    deepEqual(texts, ['Größe;Köln', 'Größe \uFFFD']);
   },
 
   async 'PDF and Word files as project knowledge'({ page, mock }) {
@@ -684,6 +1334,19 @@ export const pageChecks = {
     deepEqual(r, { offered: false, error: true });
   },
 
+  async 'A picture stays when making it again fails'({ page }) {
+    const r = await page.run(async () => {
+      await T.open(await T.chat('x'));
+      await generateImage('#imgslow a cat');
+      T.rules.push([/image$/, { status: 502 }]);
+      $('[title=Regenerate]').click();
+      await T.until(() => $('.error-box') && !S.busy, 'the error');
+      await T.sleep(200);
+      return { picture: !!$('.gen-img'), offered: !!$('[title=Regenerate]') };
+    });
+    deepEqual(r, { picture: true, offered: true });
+  },
+
   async 'A running image does not block other chats'({ page }) {
     const r = await page.run(async () => {
       const b = await T.chat('BBB');
@@ -855,6 +1518,143 @@ export const pageChecks = {
     });
     match(text, /Keyboard/);
     ok(!/OpenAI API/.test(text), 'the Connections tab is shown too');
+  },
+
+  async 'Forms: adding a connection does not replace another'({ page, api }) {
+    await api.call('/api/connections/openai', 'PUT', { kind: 'openai', base_url: 'https://example.invalid/v1', api_key: 'sk-page-old', models: [] });
+    try {
+      const r = await page.run(async () => {
+        openSettings('connections');
+        await T.until(() => $('.conn-list'), 'the tab');
+        $('.st-pane [aria-label="Add Connection"]').click();
+        const box = () => $('#modal-root').lastElementChild;
+        const preset = box().querySelector('select');
+        const inputs = () => [...box().querySelectorAll('input.st-input')];
+        const pick = (v) => { preset.value = v; preset.dispatchEvent(new Event('change')); };
+        const name = () => inputs().find((i) => i.placeholder === 'e.g. groq').value;
+        pick('OpenAI'); pick('Groq');
+        const followed = name();
+        pick('OpenAI');
+        T.button('#modal-root .modal-back:last-child', 'Save').click();
+        await T.sleep(500);
+        const openai = (await api('/api/connections')).find((c) => c.name === 'openai');
+        // A model ID typed but not added with + is saved too.
+        pick('Groq');
+        inputs().find((i) => i.placeholder === 'Add a model ID').value = 'typed-model';
+        T.button('#modal-root .modal-back:last-child', 'Save').click();
+        await T.sleep(600);
+        const groq = (await api('/api/connections')).find((c) => c.name === 'groq');
+        return { followed, url: openai.base_url, models: groq && groq.models };
+      });
+      deepEqual(r, { followed: 'groq', url: 'https://example.invalid/v1', models: ['typed-model'] });
+    } finally {
+      await api.call('/api/connections/openai', 'DELETE');
+      await api.call('/api/connections/groq', 'DELETE').catch(() => {});
+    }
+  },
+
+  async 'Forms: the Claude skills switch works on the first click'({ page, api }) {
+    await api.call('/api/skills/settings', 'PUT', { include_claude: true });
+    const r = await page.run(async () => {
+      openSettings('skills');
+      await T.until(() => !/Loading/.test($('.skill-list').innerText), 'the skills');
+      const sw = $('.st-pane .switch');
+      const was = sw.getAttribute('aria-checked');
+      sw.click();
+      await T.sleep(500);
+      return [was, sw.getAttribute('aria-checked'), (await api('/api/skills')).include_claude];
+    });
+    await api.call('/api/skills/settings', 'PUT', { include_claude: true });
+    deepEqual(r, ['true', 'false', false]);
+  },
+
+  async 'Forms: Models Save sends only what was changed'({ page }) {
+    const sent = await page.run(async () => {
+      const bodies = [];
+      const f = window.fetch;
+      window.fetch = (url, o = {}) => { if (o.method === 'PUT' && url === '/api/settings') bodies.push(JSON.parse(o.body)); return f(url, o); };
+      openSettings('models');
+      await T.until(() => T.button('.st-pane', 'Save'), 'the tab');
+      T.button('.st-pane', 'Save').click();
+      await T.until(() => !$('.settings'), 'it to close');
+      openSettings('models');
+      await T.until(() => T.button('.st-pane', 'Save'), 'the tab again');
+      [...document.querySelectorAll('.st-pane .field input')][1].value = 'mock/m2';
+      T.button('.st-pane', 'Save').click();
+      await T.until(() => !$('.settings'), 'it to close');
+      return bodies;
+    });
+    deepEqual(sent, [{ fast_model: 'mock/m2' }]);
+  },
+
+  async 'Forms: typing goes on while a Climb price is saved'({ page, api }) {
+    const r = await page.run(async () => {
+      openSettings('models');
+      await T.until(() => $('.climb-row'), 'the tab');
+      const [input, output] = $('.climb-row').querySelectorAll('input.price');
+      input.focus();
+      input.value = '3';
+      input.dispatchEvent(new Event('change'));
+      output.focus();
+      await T.until(() => !output.isConnected, 'the redraw');
+      return document.activeElement.getAttribute('aria-label');
+    });
+    await api.call('/api/settings', 'PUT', { prices: { 'mock/m1': { input: 1, output: 2 } } });
+    equal(r, 'output price of mock/m1');
+  },
+
+  async 'Forms: numbers with a comma'({ page, api }) {
+    const r = await page.run(async () => {
+      const sizes = ['1,5m', '32,000', '1,5k', '128k'].map(parseTokens);
+      openSettings('spending');
+      await T.until(() => $('.st-input.usd'), 'the tab');
+      const el = $('.st-input.usd');
+      el.value = '1,000';
+      el.dispatchEvent(new Event('change'));
+      await T.until(() => $('.st-input.usd') !== el, 'the limit');
+      return { sizes, limit: (await api('/api/spending/limit')).dollars };
+    });
+    await api.call('/api/spending/limit', 'PUT', { dollars: null });
+    deepEqual(r, { sizes: [1500000, 32000, 1500, 128000], limit: 1000 });
+  },
+
+  async 'Forms: MCP edit keeps multi-line values, Add keeps the other server'({ page, api }) {
+    const env = { KEY: 'line one\nline two' };
+    await api.call('/api/mcp/servers/pagec', 'PUT', { config: { command: 'x', args: ['a b'], env, disabled: true } });
+    try {
+      await page.run(async () => {
+        openSettings('mcp');
+        await T.until(() => $('.mcp-card'), 'the server');
+        $('[aria-label="Edit pagec"]').click();
+        $('#modal-root .modal-back:last-child form').requestSubmit();
+        await T.until(() => $('#modal-root').children.length === 1, 'the save');
+        T.button('.st-pane', 'Add server').click();
+        const form = $('#modal-root .modal-back:last-child form');
+        form.querySelector('input').value = 'pagec';
+        form.querySelectorAll('input')[1].value = 'other';
+        form.requestSubmit();
+        await T.sleep(500);
+      });
+      const s = (await api.call('/api/mcp', 'GET')).value.servers.find((x) => x.name === 'pagec');
+      deepEqual([s.config.command, s.config.env], ['x', env]);
+    } finally {
+      await api.call('/api/mcp/servers/pagec', 'DELETE');
+    }
+  },
+
+  async 'A long project description wraps'({ page, api }) {
+    const description = 'https://example.invalid/' + 'a'.repeat(300);
+    const p = (await api.call('/api/projects', 'POST', { name: 'Wrap', description })).value;
+    try {
+      const over = await page.run(async (id) => {
+        location.hash = '#/p/' + id;
+        await T.until(() => $('.ph-desc'), 'the project');
+        return $('.ph-desc').scrollWidth - $('.ph-desc').clientWidth;
+      }, p.id);
+      ok(over <= 1, over + ' px too wide');
+    } finally {
+      await api.call('/api/projects/' + p.id, 'DELETE');
+    }
   },
 
   async 'MCP arguments survive the edit form'({ page }) {

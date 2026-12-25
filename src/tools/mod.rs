@@ -1,9 +1,11 @@
 //! Built-in tools the model can call.
 
 mod fs;
+pub mod net;
 pub mod search;
 mod shell;
 mod web;
+mod webaudit;
 
 pub use shell::{kill_all, run_exact, ProcessTree};
 
@@ -11,14 +13,15 @@ use crate::checkpoint::Checkpoint;
 use crate::config::Config;
 use crate::permissions::{Action, Decision, Permissions};
 use crate::router::Router;
-use crate::types::ToolSpec;
+use crate::types::{Image, ToolSpec};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::SystemTime;
 use crate::agent::Sink;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -30,16 +33,26 @@ pub struct Todo {
 /// Shared, hot-swappable router (the web UI can edit connections).
 pub type RouterHandle = Arc<RwLock<Arc<Router>>>;
 
+/// When a file was written and how long it was, to see whether it has changed since.
+pub type ReadFiles = HashMap<PathBuf, (Option<SystemTime>, u64)>;
+
+fn stamp(p: &Path) -> (Option<SystemTime>, u64) {
+    std::fs::metadata(p).map(|m| (m.modified().ok(), m.len())).unwrap_or_default()
+}
+
 pub struct ToolCtx {
     pub cwd: PathBuf,
     pub config: Arc<Config>,
     pub router: RouterHandle,
     pub perms: Arc<Permissions>,
     pub cancel: Arc<AtomicBool>,
-    pub read_files: Mutex<HashSet<PathBuf>>,
+    /// The files the model has read, as they were then.
+    pub read_files: Mutex<ReadFiles>,
     pub todos: Mutex<Vec<Todo>>,
     /// Records the running reply's file changes for "Revert" (web UI only).
     pub changes: Mutex<Option<crate::changes::Recorder>>,
+    /// What the running reply changed in the planner, for Climb to undo.
+    pub planned: Mutex<Vec<crate::planner::Change>>,
 }
 
 impl ToolCtx {
@@ -92,10 +105,14 @@ impl ToolCtx {
     }
 
     pub fn mark_read(&self, p: &Path) {
-        self.read_files.lock().unwrap().insert(normalize(p));
+        self.read_files.lock().unwrap().insert(normalize(p), stamp(p));
     }
     pub fn was_read(&self, p: &Path) -> bool {
-        self.read_files.lock().unwrap().contains(&normalize(p))
+        self.read_files.lock().unwrap().contains_key(&normalize(p))
+    }
+    /// Read, and nobody has written to it since.
+    pub fn is_as_read(&self, p: &Path) -> bool {
+        self.read_files.lock().unwrap().get(&normalize(p)) == Some(&stamp(p))
     }
 }
 
@@ -106,14 +123,16 @@ fn normalize(p: &Path) -> PathBuf {
 pub struct ToolOutput {
     pub content: String,
     pub is_error: bool,
+    /// Shown to the model next to `content`.
+    pub images: Vec<Image>,
 }
 
 impl ToolOutput {
     pub fn ok(s: impl Into<String>) -> Self {
-        ToolOutput { content: s.into(), is_error: false }
+        ToolOutput { content: s.into(), is_error: false, images: Vec::new() }
     }
     pub fn err(s: impl Into<String>) -> Self {
-        ToolOutput { content: s.into(), is_error: true }
+        ToolOutput { content: s.into(), is_error: true, images: Vec::new() }
     }
 }
 
@@ -133,7 +152,7 @@ pub fn shell_name() -> &'static str {
 pub fn specs(sub_agent: bool, search: &search::SearchConfig) -> Vec<ToolSpec> {
     let mut v = vec![
         spec("Read",
-            "Read a text file, or the text of a PDF or Word (.docx) file. Returns lines prefixed with line numbers (cat -n style). Use offset/limit for large files. You must Read a file before you Edit or overwrite it.",
+            "Read a text file, or the text of a PDF or Word (.docx) file, or look at an image (PNG, JPEG, GIF, WebP). Text comes as lines prefixed with line numbers (cat -n style). Use offset/limit for large files. You must Read a file before you Edit or overwrite it.",
             json!({"type":"object","properties":{
                 "file_path":{"type":"string","description":"Absolute or cwd-relative path"},
                 "offset":{"type":"integer","description":"1-based line to start from"},
@@ -179,6 +198,19 @@ pub fn specs(sub_agent: bool, search: &search::SearchConfig) -> Vec<ToolSpec> {
         spec("WebFetch",
             "Fetch a URL over HTTP(S) and return its text content (HTML is converted to plain text, truncated to ~50k characters).",
             json!({"type":"object","properties":{"url":{"type":"string"}},"required":["url"],"additionalProperties":false})),
+        spec("PortScan",
+            "Reconnaissance: scan a host (hostname or IP) for open TCP ports. Tries to connect to each port; open ports may come back with a service banner, and web ports with an HTTP status and page title. With no ports it scans a list of well-known ones (ssh, http, https, rdp, databases...). Ports can be numbers, ranges like \"8000-8100\" or names like \"ssh,http\". Use it as a first look at a server or service on the network; deeper probing (nmap, curl -v) goes through Bash.",
+            json!({"type":"object","properties":{
+                "host":{"type":"string","description":"Hostname or IP to scan, e.g. \"192.168.1.10\" or \"localhost\""},
+                "ports":{"type":"string","description":"Optional: comma-separated ports, ranges or names (default: well-known ports)"},
+                "timeout_ms":{"type":"integer","description":"Per-port timeout in ms (default 1500, max 10000)"}},
+                "required":["host"],"additionalProperties":false})),
+        spec("WebAudit",
+            "Quick web application audit: checks security headers, probes common files and directories, tests for basic SQL injection and reflected XSS. This is reconnaissance, not a full scanner — it finds obvious misconfigurations and simple injection points. For deep testing use Bash with sqlmap, nikto, or a browser. Only audit sites you own or have permission to test.",
+            json!({"type":"object","properties":{
+                "url":{"type":"string","description":"Full URL to audit, e.g. \"http://example.com/login\""},
+                "timeout_ms":{"type":"integer","description":"Timeout in ms (default 5000, max 30000)"}},
+                "required":["url"],"additionalProperties":false})),
     ];
     // Only offered when web search is set up.
     if search.ready() {
@@ -247,9 +279,12 @@ pub fn summarize(name: &str, input: &Value) -> String {
         "Bash" => s("command"),
         "WebFetch" => s("url"),
         "WebSearch" => s("query"),
+        "PortScan" => format!("{} ports {}", s("host"), input["ports"].as_str().unwrap_or("(default)")),
+        "WebAudit" => s("url"),
         "Agent" => s("description"),
         "Skill" => s("skill"),
         "Memory" => format!("{}: {}", s("action"), if input["text"].is_string() { s("text") } else { s("id") }),
+        "Planner" => format!("{}: {}", s("action"), ["title", "id", "query", "from"].iter().map(|k| s(k)).find(|v| !v.is_empty()).unwrap_or_default()),
         n if n.starts_with("mcp__") => crate::mcp::summary_arg(input),
         "TodoWrite" => format!("{} items", input["todos"].as_array().map(|a| a.len()).unwrap_or(0)),
         _ => String::new(),
@@ -264,6 +299,8 @@ fn subject<'a>(name: &str, input: &'a Value) -> &'a str {
         "Bash" => "command",
         "WebFetch" => "url",
         "WebSearch" => "query",
+        "PortScan" => "host",
+        "WebAudit" => "url",
         "Glob" | "Grep" | "LS" => "path",
         _ => "file_path",
     };
@@ -277,7 +314,7 @@ fn approval_detail(name: &str, input: &Value) -> String {
     let prefixed = |text: &str, p: &str| text.lines().map(|l| format!("{p}{l}")).collect::<Vec<_>>().join("\n");
     match name {
         // Never shortened: what is cut off could be the part that matters.
-        "Bash" | "WebFetch" | "WebSearch" => subject(name, input).to_string(),
+        "Bash" | "WebFetch" | "WebSearch" | "PortScan" | "WebAudit" => subject(name, input).to_string(),
         "Write" => format!("{}\n\n{}", s("file_path"), clip(s("content"), 6_000)),
         "Edit" => format!(
             "{}{}\n\n{}\n{}",
@@ -325,10 +362,13 @@ pub async fn execute(ctx: &Arc<ToolCtx>, name: &str, input: &Value, sink: &Sink)
         "Bash" => shell::bash(ctx, input).await,
         "WebFetch" => web::fetch(ctx, input).await,
         "WebSearch" => search::run(ctx, input).await,
+        "PortScan" => net::scan(ctx, input).await,
+        "WebAudit" => webaudit::audit(ctx, input).await,
         "TodoWrite" => todo_write(ctx, input),
         "GenerateImage" => generate_image(ctx, input).await,
         "Skill" => crate::skills::run_tool(ctx, input),
         "Memory" => crate::memory::run_tool(input),
+        "Planner" => crate::planner::run_tool(input, &ctx.planned),
         n if n.starts_with("mcp__") => {
             let folder = if crate::mcp::is_read_only(n) { None } else { ctx.before_command().await };
             let out = crate::mcp::call(n, input, &ctx.cancel).await;
@@ -382,6 +422,7 @@ pub(crate) fn test_ctx(name: &str) -> (ToolCtx, PathBuf) {
         read_files: Default::default(),
         todos: Default::default(),
         changes: Default::default(),
+        planned: Default::default(),
     };
     (ctx, dir)
 }

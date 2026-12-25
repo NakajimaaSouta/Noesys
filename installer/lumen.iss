@@ -78,7 +78,7 @@ end;
 function InitializeSetup: Boolean;
 begin
   Result := True;
-  if not WebView2Installed then
+  if not WebView2Installed and not WizardSilent then
     MsgBox('Lumen needs the Microsoft Edge WebView2 Runtime, which is not installed.' + #13#10 +
       'Windows 11 normally has it. Otherwise get it from:' + #13#10 +
       'https://go.microsoft.com/fwlink/p/?LinkId=2124703', mbInformation, MB_OK);
@@ -91,7 +91,8 @@ begin
   if CurUninstallStep = usPostUninstall then
   begin
     DataDir := ExpandConstant('{%USERPROFILE}\.lumen');
-    if DirExists(DataDir) then
+    { A silent uninstall has nobody to ask: the data stays. }
+    if DirExists(DataDir) and not UninstallSilent then
       if MsgBox('Also delete your Lumen data (chats, settings, API keys) in' + #13#10 + DataDir + '?',
         mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
         DelTree(DataDir, True, True, True);

@@ -73,6 +73,7 @@ where
             }
         }
     }
+    dec.push(b"\n", &mut events); // the last line may lack its end
     dec.flush(&mut events);
     for ev in events.drain(..) {
         if !handle(ev)? {

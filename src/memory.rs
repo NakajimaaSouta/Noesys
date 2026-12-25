@@ -70,7 +70,7 @@ pub fn load() -> Store {
 
 /// Like `load`, but a damaged file is an error, so it is never overwritten with
 /// an empty one.
-fn read() -> Result<Store> {
+pub fn read() -> Result<Store> {
     let p = path();
     if !p.exists() {
         return Ok(Store::default());

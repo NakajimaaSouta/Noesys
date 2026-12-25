@@ -24,6 +24,10 @@ fn done<T>(r: anyhow::Result<T>) -> Response {
 }
 
 async fn list() -> Response {
+    // A damaged file would look like an empty memory.
+    if let Err(e) = mem::read() {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
+    }
     Json(view()).into_response()
 }
 

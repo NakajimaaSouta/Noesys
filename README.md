@@ -127,7 +127,8 @@ trusted_folders = ["C:/work/my-project"]
 
 Provider options: `kind` (`openai` | `anthropic`), `enabled` (default true), `base_url`, `api_key_env` /
 `api_key`, `headers`, `extra_body` (merged into each request), `models` (advertised
-by the gateway), `max_tokens_field`, `timeout_secs`; Anthropic only: `thinking`,
+by the gateway), `max_tokens_field`, `timeout_secs` (the longest silence before
+giving up, default 600; a reply may take longer); Anthropic only: `thinking`,
 `effort`, `api_version`, `server_fallbacks`.
 
 **Context size.** Before a conversation fills 85% of the model's context, Lumen
@@ -190,7 +191,7 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
 - **Local profile, no account**: on first start Lumen asks only for a name (and an
   optional photo); change both any time in *Settings → Account*. Nothing leaves this computer.
 - **Backup & restore** (*Settings → Account → Backup*): one `.zip` with chats and their
-  images, generated images, projects, profile and settings, memory, skills, MCP servers,
+  images, generated images, projects, profile and settings, memory, the planner, skills, MCP servers,
   connections, terminal sessions and spending. API keys and tokens are left out unless you tick
   *Include API keys and tokens*; restoring such a backup keeps the keys already on the
   computer. Restore replaces files with the same name (calls in the spending ledger are added, not replaced) and first saves the current data
@@ -218,6 +219,28 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
   *Settings → Personalization* turns memory or self-saving off and lists, adds,
   edits and deletes memories. In Chat mode a model without tool support still gets
   the memories, just not the tool. Stored in `~/.lumen/memory.json`.
+- **Planner** (sidebar → Planner): your tasks and events in one place.
+  - *Ask in any chat*, in both modes: *what's on tomorrow?*, *add a task to pay the rent by
+    Friday*, *move the dentist to 3 pm*, *what is left in the Garden project?* The model looks
+    things up with its `Planner` tool, so nothing of the planner is sent until it is needed; what it
+    reads goes to the model's provider. It changes things without asking, each change shows as a line
+    in the chat, and what it deletes goes to the trash (single subtasks are deleted at once). *Settings
+    → Personalization* makes the planner read-only for the model or turns it off. It needs a model
+    with tool support.
+  - *A task* has a status, a priority, a start and a due date, a project, tags, a description
+    (Markdown), subtasks and comments. A click on it opens a panel with all of that; each change is
+    saved at once. An event has a start, an end, a project, tags, a description and comments.
+  - *Today*: what is overdue, what is on today, and the next 7 days.
+  - *List*: a table. Click a cell to edit it, a column's name to sort, the pencil (or F2) to rename.
+  - *Board*: by status. Drag a card or use its ⋯ menu; each column has a field to add a task.
+  - *Calendar*: a month with your events, and the tasks on the day they are due. Click a day to add a
+    task, drag something to another day to move it. On a phone, tap a day to see what is on it.
+  - List, Board and Calendar share the search and the filters (status, priority, due date, project,
+    tags). The ⋯ beside a tag, where you choose tags, renames, colours or deletes it everywhere.
+  - *Projects*: a project's page lists its open tasks and coming events. Deleting a project keeps
+    its tasks.
+  - Events can't repeat yet, and there are no reminders. Stored in `~/.lumen/planner/planner.json`; it is
+    part of a backup, and two running Lumens can change it at the same time.
 - **Skills** (as in Claude): a skill is a folder with a `SKILL.md` (front matter with
   `name` and `description`, then instructions; the folder may hold scripts and
   references). Type `/` in the message box to pick one, or `/name arguments` to run
@@ -245,7 +268,9 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
   fail only without the change prove that it works; tests that pass either way say
   nothing about it. Your files are only read, but the tests run for real, so a database
   they use is the usual one. The copy links `node_modules` and `.venv`, leaves out `.git`
-  and build caches, and can be up to 500 MB. Tests belong in
+  and build caches, and can be up to 500 MB. If a linked workspace package or an editable
+  install leads back to your folder, tests that pass without the change count as unclear:
+  they may have run the changed code. Tests belong in
   their own files, or for Rust in a `#[cfg(test)]` module at the end of the file. Proof
   sees the same changes as *Revert*, those of commands and MCP tools included.
 - **Climb**: use a cheap model, and pay for a strong one only when the work needs it.
@@ -339,6 +364,9 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
   message) for vision models (Claude, GPT-4o and later, Gemini, Llama 3.2 Vision,
   Qwen-VL…). Images larger than 2048 px or 4.5 MB are scaled down in the browser
   first. Click a picture to open it full size. Editing a message keeps its images.
+  The agent also sees images it opens with `Read` and those MCP tools return, such as
+  screenshots (up to 5 MB and 8000 px a side). A model that can't see images goes on without
+  them. A long chat keeps only the newest ones; the agent can open a file again.
 - **Images out**: with image generation set up (*Settings → Images*), the **Image**
   button in the composer turns the next message into a prompt. The picture appears
   in the chat and is saved in `~/.lumen/webui/images/`. In Agent mode the agent
@@ -377,7 +405,9 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
     and **Test**, which makes one real search. Each service keeps its own key.
   - *Chats*: import and export all chats (one JSON file, including attached
     images; generated images stay in `~/.lumen/webui/images/`), archived chats,
-    archive all, delete all.
+    archive all, delete all. An imported chat asks at least as often as your default
+    approval mode does; if its folder is missing or on a network share, it starts in
+    the default folder.
   - *Spending*: what the model calls cost, and a monthly limit (see above).
   - *Account*: your name and avatar, the gateway endpoint, sign out (when a key is set).
   - *About*: version, file locations, keyboard shortcuts.
@@ -391,7 +421,9 @@ which sits above `~/.lumen/config.toml` and below a project's `.lumen/config.tom
 (turning off a connection from `config.toml` writes only `enabled = false` there).
 Everything else from the Settings dialog is in `~/.lumen/webui/settings.json`. API
 keys entered in the UI are stored in plain text on this computer; `api_key_env` in
-`config.toml` keeps them out of files. Chats are saved in `~/.lumen/webui/chats/`.
+`config.toml` keeps them out of files. A saved key is only used for the server it was
+saved for: after changing a connection's address to another server you type it again.
+Chats are saved in `~/.lumen/webui/chats/`.
 
 The server listens on 127.0.0.1 by default and rejects requests whose `Host` is not
 local (blocks DNS rebinding) and requests sent by pages of other sites. `LUMEN_HOME`
@@ -407,13 +439,16 @@ multi-line input; Ctrl+C interrupts a running turn.
 
 | Tool | What it does | Approval |
 |---|---|---|
-| Read | numbered lines, offset/limit; the text of PDF and Word files | only outside the workspace |
+| Read | numbered lines, offset/limit; the text of PDF and Word files; shows the model PNG, JPEG, GIF and WebP images | only outside the workspace |
 | Write / Edit | create, overwrite (after Read), exact-string replace (CRLF-aware) | yes (or `accept-edits`) |
 | Glob / Grep / LS | `.gitignore`-aware search | only outside the workspace |
 | Bash | PowerShell on Windows, bash elsewhere; timeout, output capped | yes |
-| WebFetch | GET + HTML to text | yes |
+| WebFetch | GET + HTML to text; at most 5 MB, follows redirects only within the site | yes |
+| PortScan | open TCP ports of a host, with banners | yes |
+| WebAudit | headers, common files and simple injection checks of your own site | yes |
 | WebSearch | title, URL and snippet of the best results (only when *Settings → Web Search* is on) | yes |
 | TodoWrite | task list | no |
+| Planner | looks up and changes your tasks and events (unless *Settings → Personalization* says otherwise) | no |
 | Agent | sub-agent with its own context, returns a report | no (its tools still ask) |
 | GenerateImage | image from a prompt, saved to a file (only when *Settings → Images* is on) | yes (or `accept-edits`) |
 
@@ -451,7 +486,7 @@ src/
   router.rs          aliases, retries with backoff, fallback chains
   providers/         openai.rs, anthropic.rs (streaming SSE adapters)
   agent.rs           agent loop, system prompt, compaction, sub-agents
-  tools/             fs.rs, shell.rs, web.rs, search.rs, mod.rs (specs + dispatch)
+  tools/             fs.rs, shell.rs, web.rs, search.rs, net.rs, webaudit.rs, mod.rs (specs + dispatch)
   permissions.rs     ask / accept-edits / bypass + allow/deny rules
   changes.rs         copies of changed files, for Revert
   checkpoint.rs      finds what commands and MCP tools changed in a folder
@@ -464,7 +499,7 @@ src/
   repl.rs            interactive loop and slash commands
   server.rs          HTTP server, auth/host guard, OpenAI-compatible gateway
   webui.rs           web UI API: chats, streaming turns, approvals, connections
-  webui/             index.html, app.js, app.css, icon.svg (embedded in the binary)
+  webui/             index.html, app.js, planner/ (one file per view), their .css, icon.svg (embedded in the binary)
   session.rs         ~/.lumen/sessions persistence
 tests/ui/            web UI tests (run with test-ui.ps1)
 ```

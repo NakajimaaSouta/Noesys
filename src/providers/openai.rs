@@ -1,6 +1,6 @@
 //! OpenAI-compatible Chat Completions adapter (streaming + function tools).
 
-use super::{check, classify_status, merge_extra, new_id, parse_tool_input, sse, Provider, ProviderError};
+use super::{check, classify_status, cut_off, merge_extra, new_id, parse_tool_input, sse, Provider, ProviderError};
 use crate::types::{Block, Completion, Event, Message, OnEvent, Request, Role, StopReason, Usage};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -21,23 +21,29 @@ fn to_wire_messages(system: &str, messages: &[Message]) -> Vec<Value> {
     for m in messages {
         match m.role {
             Role::User => {
+                let image = |mt: &str, data: &str| json!({"type": "image_url", "image_url": {"url": format!("data:{mt};base64,{data}")}});
+                // Only a user message can hold images: those of tools come after all results.
+                let mut parts = Vec::new();
                 // Tool results must directly follow the assistant tool_calls.
                 for b in &m.content {
-                    if let Block::ToolResult { tool_use_id, content, is_error } = b {
+                    if let Block::ToolResult { tool_use_id, content, is_error, images } = b {
                         let content = if *is_error { format!("ERROR: {content}") } else { content.clone() };
                         out.push(json!({"role": "tool", "tool_call_id": tool_use_id, "content": content}));
+                        if !images.is_empty() {
+                            parts.push(json!({"type": "text", "text": format!("Returned by the tool call {tool_use_id}, not sent by the user:")}));
+                            parts.extend(images.iter().map(|i| image(&i.media_type, &i.data)));
+                        }
                     }
                 }
                 let text = m.text();
                 let images = m.images();
-                if !images.is_empty() {
+                if !images.is_empty() || !parts.is_empty() {
                     // Vision input: an array of text and image_url parts.
-                    let mut parts = Vec::new();
                     if !text.is_empty() {
                         parts.push(json!({"type": "text", "text": text}));
                     }
                     for (mt, data) in images {
-                        parts.push(json!({"type": "image_url", "image_url": {"url": format!("data:{mt};base64,{data}")}}));
+                        parts.push(image(mt, data));
                     }
                     out.push(json!({"role": "user", "content": parts}));
                 } else if !text.is_empty() {
@@ -147,9 +153,11 @@ pub async fn complete(
     let mut calls: BTreeMap<u64, PartialCall> = BTreeMap::new();
     let mut finish: Option<String> = None;
     let mut usage = Usage::default();
+    let mut done = false;
 
     sse::for_each_event(resp, cancel, |ev| {
         if ev.data.trim() == "[DONE]" {
+            done = true;
             return Ok(false);
         }
         let v: Value = match serde_json::from_str(&ev.data) {
@@ -206,6 +214,9 @@ pub async fn complete(
         Ok(true)
     })
     .await?;
+    if finish.is_none() && !done {
+        return Err(cut_off());
+    }
 
     let mut blocks = Vec::new();
     if !text.is_empty() {
@@ -284,6 +295,19 @@ mod tests {
         let wire = to_wire_messages("", &[empty, call]);
         assert_eq!(wire[0]["content"], "");
         assert!(wire[1]["content"].is_null());
+    }
+
+    #[test]
+    fn images_of_tools_follow_all_results() {
+        let result = |id: &str, images| Block::ToolResult { tool_use_id: id.into(), content: "shot".into(), is_error: false, images };
+        let png = crate::types::Image { media_type: "image/png".into(), data: "AA".into() };
+        let m = Message { role: Role::User, content: vec![result("a", vec![png]), result("b", vec![]), Block::Text { text: "hi".into() }] };
+        let wire = to_wire_messages("", &[m]);
+        assert_eq!(wire.iter().map(|m| m["role"].as_str().unwrap()).collect::<Vec<_>>(), ["tool", "tool", "user"]);
+        assert_eq!(wire[0]["content"], "shot");
+        let parts = wire[2]["content"].as_array().unwrap();
+        assert!(parts[0]["text"].as_str().unwrap().contains("tool call a"));
+        assert_eq!((&parts[1]["image_url"]["url"], &parts[2]["text"]), (&json!("data:image/png;base64,AA"), &json!("hi")));
     }
 
     #[test]

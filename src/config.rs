@@ -53,7 +53,7 @@ pub struct ProviderConfig {
     /// server-side refusal fallback. Default true.
     #[serde(default)]
     pub server_fallbacks: Option<bool>,
-    /// Request timeout in seconds (default 600).
+    /// The longest silence in seconds before giving up (default 600), not the length of a reply.
     #[serde(default)]
     pub timeout_secs: Option<u64>,
     /// Turned off connections stay configured but are not routed to.
@@ -353,8 +353,9 @@ pub fn write_file(path: &Path, data: impl AsRef<[u8]>) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    // A name of its own: another Lumen may be writing the same file.
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
+    tmp.push(format!(".{}.tmp", std::process::id()));
     std::fs::write(&tmp, data)?;
     Ok(std::fs::rename(&tmp, path)?)
 }

@@ -27,7 +27,7 @@ pub enum Class {
 pub fn class_of(tool: &str) -> Class {
     match tool {
         "Write" | "Edit" | "GenerateImage" => Class::Edit,
-        "Bash" | "WebFetch" | "WebSearch" => Class::Exec,
+        "Bash" | "WebFetch" | "WebSearch" | "PortScan" | "WebAudit" => Class::Exec,
         // MCP tools can do anything, unless the server marks them read-only.
         t if t.starts_with("mcp__") => {
             if crate::mcp::is_read_only(t) {

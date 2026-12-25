@@ -179,16 +179,47 @@ fn kind(segment: &str) -> Option<Kind> {
     loop {
         let (a, b) = (program(t.first()?), t.get(1).copied().unwrap_or(""));
         t = match (a.as_str(), b) {
-            ("&" | "time" | "npx" | "bunx" | "pnpx" | "env" | "sudo", _) => &t[1..],
+            ("&" | "time" | "env" | "sudo", _) => &t[1..],
+            ("npx" | "bunx" | "pnpx", _) => {
+                let mut rest = &t[1..];
+                while let Some(flag) = rest.first().filter(|f| f.starts_with('-')) {
+                    let value = ["-p", "--package"].contains(flag);
+                    rest = rest.get(if value { 2 } else { 1 }..)?;
+                }
+                rest
+            }
             ("pnpm" | "npm" | "yarn", "exec" | "dlx") | ("uv" | "poetry" | "pipenv" | "pdm" | "hatch", "run") | ("bundle", "exec") => &t[2..],
             ("python" | "python3" | "py", "-m") => &t[2..],
             _ => break,
         };
     }
     let name = program(t[0]);
-    let args: Vec<&str> = t[1..].iter().copied().filter(|a| !a.starts_with(['-', '+'])).collect();
+    // Options whose value comes as a word of its own, before the task's name.
+    let valued: &[&str] = match name.as_str() {
+        "npm" => &["--prefix", "-w", "--workspace"],
+        "pnpm" => &["--filter", "-F", "-C", "--dir"],
+        "yarn" | "bun" => &["--cwd", "--filter"],
+        "make" | "nmake" => &["-C", "-f"],
+        "go" => &["-C"],
+        "cargo" => &["--manifest-path", "--config"],
+        _ => &[],
+    };
+    let (mut args, mut value) = (Vec::new(), false);
+    for &a in &t[1..] {
+        if !std::mem::replace(&mut value, valued.contains(&a)) && !a.starts_with(['-', '+']) {
+            args.push(a);
+        }
+    }
+    // "yarn workspace web test"
+    if name == "yarn" && args.first() == Some(&"workspace") {
+        args.drain(..args.len().min(2));
+    }
     let first = args.first().copied().unwrap_or("");
     let has = |flag: &str| t.contains(&flag);
+    // Django's tests, run through python or by themselves.
+    if matches!(name.as_str(), "python" | "python3" | "py" | "manage.py") && t.windows(2).any(|w| program(w[0]) == "manage.py" && w[1] == "test") {
+        return Some(Kind::Test);
+    }
     match name.as_str() {
         "cargo" => match first {
             "test" | "t" | "nextest" if has("--no-run") => Some(Kind::Build),
@@ -207,6 +238,9 @@ fn kind(segment: &str) -> Option<Kind> {
             "t" => Some(Kind::Test),
             "run" | "run-script" => named(args.get(1)?),
             "test" | "build" | "lint" => named(first),
+            // A test tool of the project, run by its name.
+            "jest" | "vitest" | "mocha" | "ava" if name != "npm" => Some(Kind::Test),
+            "playwright" | "cypress" if name != "npm" => args.get(1).is_some_and(|a| ["test", "run"].contains(a)).then_some(Kind::Test),
             _ if name != "npm" && !["add", "install", "remove", "x", "why", "info"].contains(&first) => named(first),
             _ => None,
         },
@@ -220,7 +254,12 @@ fn kind(segment: &str) -> Option<Kind> {
         "make" | "just" | "task" | "nmake" => if first.is_empty() { Some(Kind::Build) } else { named(first) },
         "mvn" | "mvnw" | "gradle" | "gradlew" => {
             let any = |list: &[&str]| args.iter().any(|a| list.contains(&a.rsplit(':').next().unwrap_or(a)));
-            if any(&["test", "verify", "check", "install"]) {
+            // Told to leave the tests out, it only builds.
+            let skipped = t.iter().any(|a| matches!(*a, "-DskipTests" | "-DskipTests=true" | "-Dmaven.test.skip=true"))
+                || t.windows(2).any(|w| matches!(w[0], "-x" | "--exclude-task") && w[1].rsplit(':').next() == Some("test"));
+            if skipped {
+                any(&["test", "verify", "check", "install", "build", "compile", "package", "assemble"]).then_some(Kind::Build)
+            } else if any(&["test", "verify", "check", "install"]) {
                 Some(Kind::Test)
             } else {
                 any(&["build", "compile", "package", "assemble"]).then_some(if name.starts_with('g') && any(&["build"]) { Kind::Test } else { Kind::Build })
@@ -264,7 +303,7 @@ fn checks(line: &str, windows: bool) -> Vec<Check> {
     let mut out = Vec::new();
     for (i, (text, _)) in parts.iter().enumerate() {
         let lower = text.to_ascii_lowercase();
-        if ["cd ", "set-location ", "push-location ", "pushd ", "$env:", "export "].iter().any(|p| lower.starts_with(p)) {
+        if ["cd ", "set-location ", "push-location ", "pushd ", "$env:", "export ", ". ", "source "].iter().any(|p| lower.starts_with(p)) {
             before.push(text.as_str());
             continue;
         }
@@ -305,13 +344,15 @@ fn passed_tests(output: &str) -> Option<u32> {
         re(r"(?mi)\b(\d+) (?:tests? )?pass(?:ed|ing)\b|^(?:\W|ℹ)*pass (\d+)\s*$|^Ran (\d+) tests?\b|\bPassed:\s+(\d+)|^OK \((\d+) tests?|\b(\d+) examples?, 0 failures")
     });
     static NONE: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)no tests? (?:ran|found|collected|to run|files?)|collected 0 items"));
+    // Go says it per package: one without tests doesn't mean that none ran.
+    static GO_RAN: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)^ok\s+\S+\s+(?:\(cached\)|[\d.]+s)(?:\s+coverage:[^\[\n]*)?\s*$"));
     let counts: Vec<u32> =
         COUNT.captures_iter(output).filter_map(|c| c.iter().skip(1).flatten().next()?.as_str().parse().ok()).collect();
     // Jest counts test suites too, on a line of their own above the tests.
     static SUITES: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)^\s*(?:Test Suites|Test Files):?\s.*?\b(\d+) passed"));
     let suites: u32 = SUITES.captures_iter(output).filter_map(|c| c[1].parse::<u32>().ok()).fold(0, u32::saturating_add);
     if counts.is_empty() {
-        return NONE.is_match(output).then_some(0);
+        return (NONE.is_match(output) && !GO_RAN.is_match(output)).then_some(0);
     }
     Some(counts.into_iter().fold(0, u32::saturating_add).saturating_sub(suites))
 }
@@ -321,14 +362,16 @@ fn judge(c: &Check, code: i32, output: &str) -> (Outcome, Option<u32>) {
     static FAIL: LazyLock<Regex> = LazyLock::new(|| {
         re(r"(?m)\b[1-9]\d* (?:tests? |examples?, )?(?:failed|failing|failures?|errors?)\b|^test result: FAILED|^(?:--- )?FAIL(?:ED)?\b|^not ok\b|^(?:\W|ℹ)*fail [1-9]|^Failed!|^error(?:\[\w+\])?:|\berror TS\d+")
     });
-    static PASS: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)^test result: ok|^ok\s+\S|^OK\b|^Passed!|^\s*Finished `|\bBUILD SUCCESS|^Build succeeded"));
+    static PASS: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)^test result: ok|^ok\s+\S|^OK\b|^Passed!|\bBUILD SUCCESS"));
+    // Printed before the tests run, so it only speaks for a build.
+    static BUILT: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)^\s*Finished `|^Build succeeded"));
     let output = ANSI.replace_all(output, "");
     let count = if c.kind == Kind::Test { passed_tests(&output) } else { None };
     let result = match code {
         0 if c.zero => Outcome::Passed,
         1.. | ..=-1 if c.nonzero => Outcome::Failed,
         _ if FAIL.is_match(&output) => Outcome::Failed,
-        _ if PASS.is_match(&output) || count.is_some() => Outcome::Passed,
+        _ if PASS.is_match(&output) || count.is_some() || c.kind != Kind::Test && BUILT.is_match(&output) => Outcome::Passed,
         _ => Outcome::Unclear,
     };
     match (result, count) {
@@ -466,7 +509,8 @@ fn claims(said: &str) -> Vec<(Kind, String)> {
         re(r"(?i)\btests?\b.{0,40}?\b(?:pass(?:es|ed|ing)?|succeed(?:s|ed)?|green)\b|\bpass(?:es|ed|ing)? (?:all|every|\d+)(?: \w+)? tests?\b|\b\d+ (?:tests? )?passed\b")
     });
     static BUILD: LazyLock<Regex> = LazyLock::new(|| {
-        re(r"(?i)\b(?:builds?|built|compiles?|compiled|compilation)\b.{0,20}?\b(?:success\w*|succeed(?:s|ed)?|clean(?:ly)?|fine|pass(?:es|ed)|without (?:errors|warnings))\b")
+        // "clean" and "fine" also describe what was built, so only little may stand before them.
+        re(r"(?i)\b(?:builds?|built|compiles?|compiled|compilation)\b(?:.{0,20}?\b(?:success\w*|succeed(?:s|ed)?|pass(?:es|ed)|without (?:errors|warnings))\b|(?:\s+(?:is|was|now|also|still|just|again|and|runs?|completed?|completes|finish(?:ed|es)|type-?checks|lints))*\s+(?:clean(?:ly)?|fine)\b)")
     });
     let mut out: Vec<(Kind, String)> = Vec::new();
     let mut code = false;
@@ -672,6 +716,69 @@ impl Copy {
     }
 }
 
+/// "file:///C:/a%20b" -> "C:/a b"
+fn url_path(url: &str) -> Option<PathBuf> {
+    let mut rest = url.strip_prefix("file://")?;
+    if cfg!(windows) {
+        rest = rest.trim_start_matches('/');
+    }
+    let (mut out, mut i) = (Vec::new(), 0);
+    while let Some(&b) = rest.as_bytes().get(i) {
+        let hex = (b == b'%').then(|| rest.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok())).flatten();
+        out.push(hex.unwrap_or(b));
+        i += if hex.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8(out).ok().map(PathBuf::from)
+}
+
+/// The folders an editable install points Python to.
+fn editable(venv: &Path) -> Vec<PathBuf> {
+    let list = |d: &Path| std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
+    let text = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
+    let mut out = Vec::new();
+    let sites = list(&venv.join("lib")).into_iter().map(|p| p.join("site-packages"));
+    for site in sites.chain([venv.join("Lib").join("site-packages")]) {
+        for p in list(&site) {
+            let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            if name.ends_with(".pth") || name.ends_with(".egg-link") {
+                // A line of a .pth file is a path, or code that starts with "import".
+                out.extend(text(&p).lines().map(str::trim).filter(|l| !l.is_empty() && *l != "." && !l.starts_with(['#']) && !l.starts_with("import ")).map(|l| site.join(l)));
+            } else if name.ends_with(".dist-info") {
+                let v: serde_json::Value = serde_json::from_str(&text(&p.join("direct_url.json"))).unwrap_or_default();
+                if v["dir_info"]["editable"] == true {
+                    out.extend(v["url"].as_str().and_then(url_path));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// An installed package that leads back to one of the changed `files` of `root`:
+/// a link in node_modules (workspaces), or an editable install in a virtual
+/// environment. Through it the copy runs the original code.
+fn leads_back(root: &Path, copy: &Copy, files: &[PathBuf], env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    let list = |d: &Path| std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
+    let back = |to: &Path| to.exists() && files.iter().any(|f| f.starts_with(real_path(to)));
+    let mut venvs: Vec<PathBuf> = list(root).into_iter().filter(|p| p.join("pyvenv.cfg").is_file()).collect();
+    venvs.extend(env.get("VIRTUAL_ENV").cloned().or_else(|| std::env::var("VIRTUAL_ENV").ok()).map(PathBuf::from));
+    for l in &copy.links {
+        let Ok(rel) = l.strip_prefix(&copy.dir) else { continue };
+        let original = root.join(rel);
+        if rel.file_name().is_some_and(|n| n == "node_modules") {
+            // Packages with a scope are one folder deeper.
+            let scoped = |p: PathBuf| if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('@')) { list(&p) } else { vec![p] };
+            let link = |p: &PathBuf| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) && back(p);
+            if let Some(p) = list(&original).into_iter().flat_map(scoped).find(link) {
+                return Some(p);
+            }
+        } else {
+            venvs.push(original);
+        }
+    }
+    venvs.into_iter().find(|v| editable(v).iter().any(|to| back(to)))
+}
+
 /// The command, aimed at the copy instead of the folder itself.
 fn retarget(command: &str, cwd: &Path, copy: &Path) -> Result<String> {
     let mut command = command.to_string();
@@ -684,7 +791,8 @@ fn retarget(command: &str, cwd: &Path, copy: &Path) -> Result<String> {
         let mut words = part.splitn(2, char::is_whitespace);
         let cd = ["cd", "set-location", "push-location", "pushd"].contains(&words.next().unwrap_or("").to_ascii_lowercase().as_str());
         let to = words.next().unwrap_or("").trim().trim_matches(['"', '\'']);
-        if cd && !copy.join(to).starts_with(copy) || cd && Path::new(to).components().any(|c| c == Component::ParentDir) {
+        // "~" and variables lead wherever the shell says.
+        if cd && (to.starts_with(['~', '$']) || !copy.join(to).starts_with(copy)) || cd && Path::new(to).components().any(|c| c == Component::ParentDir) {
             bail!("the command goes to another folder ({to}), so it would not test the copy");
         }
     }
@@ -767,13 +875,22 @@ async fn compare_in(
             None => {}
         }
     }
-    let (without, output) = run().await?;
-    let verdict = match without {
+    let (without, mut output) = run().await?;
+    let mut verdict = match without {
         Outcome::Failed => Verdict::Proven,
         Outcome::Passed | Outcome::Empty if mixed => Verdict::Mixed,
         Outcome::Passed => Verdict::Same,
         _ => Verdict::Unclear,
     };
+    // A failure shows that the copy's code ran; success may come from the original.
+    if matches!(verdict, Verdict::Same | Verdict::Mixed) {
+        let root = real_path(cwd);
+        let files: Vec<PathBuf> = code.iter().map(|(rel, _)| root.join(rel)).collect();
+        if let Some(by) = leads_back(&root, copy, &files, &env) {
+            verdict = Verdict::Unclear;
+            output = format!("This comparison can't be trusted: {} leads back to the chat's folder, so the tests in the copy may have run the changed code even without the change.\n\n{output}", plain_path(&by).display());
+        }
+    }
     done(verdict, Some(without), output)
 }
 
@@ -816,7 +933,10 @@ mod tests {
             ("npm run build", Some(Build)),
             ("npm install jest", None),
             ("npm run dev", None),
-            ("yarn vitest run", None),
+            ("yarn vitest run", Some(Test)),
+            ("pnpm jest", Some(Test)),
+            ("bun playwright test", Some(Test)),
+            ("pnpm playwright install", None),
             ("npx vitest run", Some(Test)),
             ("CI=1 npx jest src", Some(Test)),
             ("python -m pytest -q", Some(Test)),
@@ -839,8 +959,36 @@ mod tests {
             assert_eq!(checks(c, true).first().map(|c| c.kind), k, "{c}");
         }
         // Each check of a line, with the folder it ran in and without its redirects.
+        let c = checks(r". .\.venv\Scripts\Activate.ps1; pytest", true);
+        assert_eq!(c[0].command, r". .\.venv\Scripts\Activate.ps1; pytest");
         let c = checks("cd web && npm run lint && npm test 2>&1 | tail -5", false);
         assert_eq!(c.iter().map(|c| c.command.as_str()).collect::<Vec<_>>(), ["cd web; npm run lint", "cd web; npm test"]);
+    }
+
+    #[test]
+    fn options_before_the_task_and_skipped_tests() {
+        use Kind::*;
+        let cases = [
+            ("npm --prefix web test", Some(Test)),
+            ("pnpm --filter web test", Some(Test)),
+            ("pnpm -w test", Some(Test)),
+            ("yarn workspace web test", Some(Test)),
+            ("make -C sub test", Some(Test)),
+            ("cargo --manifest-path x/Cargo.toml test", Some(Test)),
+            ("npx --yes vitest run", Some(Test)),
+            ("npx -p typescript tsc", Some(Build)),
+            ("python manage.py test", Some(Test)),
+            ("uv run manage.py test shop", Some(Test)),
+            ("python manage.py runserver", None),
+            ("git add manage.py test", None),
+            ("mvn -q install -DskipTests", Some(Build)),
+            (r#"mvn verify "-Dmaven.test.skip=true""#, Some(Build)),
+            ("mvn install -DskipTests=false", Some(Test)),
+            (r".\gradlew.bat build -x test", Some(Build)),
+        ];
+        for (c, k) in cases {
+            assert_eq!(checks(c, true).first().map(|c| c.kind), k, "{c}");
+        }
     }
 
     #[test]
@@ -867,6 +1015,13 @@ mod tests {
         assert_eq!(run("go test ./... | tail", false, 0, "--- FAIL: TestX (0.00s)\nFAIL\tx\t0.1s"), (Failed, None));
         // The build may be what failed.
         assert_eq!(run("npm test && npm run build", false, 1, "# pass 3\n# fail 0"), (Passed, Some(3)));
+        // What a build prints before the tests run says nothing about them.
+        assert_eq!(run("cargo test 2>&1 | head -3", false, 0, "    Finished `test` profile in 2s\n     Running unittests"), (Unclear, None));
+        assert_eq!(run("dotnet test | head -3", false, 0, "Build succeeded."), (Unclear, None));
+        assert_eq!(run("cargo build | tail -1", false, 0, "    Finished `dev` profile in 2s"), (Passed, None));
+        // A Go package without tests next to ones that have them.
+        assert_eq!(run("go test ./...", false, 0, "?   \tx/cmd\t[no test files]\r\nok  \tx/pkg\t0.21s\r\n"), (Passed, None));
+        assert_eq!(run("go test ./... -run Nope", false, 0, "ok  \tx/pkg\t0.2s [no tests to run]"), (Empty, None));
         // Green, but nothing ran.
         assert_eq!(run("cargo test nosuch", false, 0, "test result: ok. 0 passed; 0 failed; 46 filtered out"), (Empty, None));
         assert_eq!(run("go test ./...", false, 0, "?  x  [no test files]"), (Empty, None));
@@ -908,12 +1063,20 @@ mod tests {
             assert_eq!(why(vec![], said), ["no test was run in this reply"], "{said}");
             assert!(why(vec![run(Kind::Test, Outcome::Passed, false)], said).is_empty());
         }
+        for said in ["I built a clean, minimal settings page.", "I've built a fine-grained permission system."] {
+            assert!(why(vec![], said).is_empty(), "{said}");
+        }
+        for said in ["The build is clean.", "It builds and runs fine."] {
+            assert_eq!(why(vec![], said), ["no build was run in this reply"], "{said}");
+        }
         for said in ["The tests should pass now.", "Run the tests to check that they pass.", "I couldn't get the tests to pass.", "If the tests pass, merge it.", "Do the tests pass?", "```\nall tests pass\n```", "I added a test for passwords."] {
             assert!(why(vec![], said).is_empty(), "{said}");
         }
         assert_eq!(why(vec![run(Kind::Test, Outcome::Passed, true)], "All tests pass."), ["files were changed after the last test run"]);
         assert_eq!(why(vec![run(Kind::Test, Outcome::Failed, false)], "All tests pass."), ["the last test run failed"]);
-        assert_eq!(why(vec![], "It compiles cleanly."), ["no build was run in this reply"]);
+        for said in ["It compiles cleanly.", "The build completed cleanly.", "It builds and type-checks cleanly."] {
+            assert_eq!(why(vec![], said), ["no build was run in this reply"], "{said}");
+        }
         assert!(why(vec![run(Kind::Test, Outcome::Passed, false)], "It builds without errors.").is_empty());
 
         let status = |runs| Proof::new(runs, &code, "").unwrap().status();
@@ -985,10 +1148,43 @@ mod tests {
         assert_eq!(go("app.txt", Some("old"), "new", look).await.unwrap().with, Outcome::Passed);
         assert!(go("app.txt", Some("old"), "something else", SAME).await.unwrap_err().to_string().contains("was changed after this reply"));
         assert!(go("app.txt", Some("old"), "new", "cd ..; cargo test").await.unwrap_err().to_string().contains("another folder"));
+        for away in ["cd ~/app; npm test", "cd $HOME; npm test", "cd $env:USERPROFILE\\app; npm test"] {
+            assert!(go("app.txt", Some("old"), "new", away).await.unwrap_err().to_string().contains("another folder"), "{away}");
+        }
 
         let text = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
         assert_eq!((text("app.txt").as_str(), text("node_modules/dep/x.txt").as_str()), ("new", "dep"), "the folder was only read");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Workspaces and editable installs import the folder itself, not its copy.
+    #[tokio::test]
+    async fn a_package_that_leads_back_makes_the_comparison_unsure() {
+        for kind in ["node", "python"] {
+            let dir = project(kind);
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::write(dir.join("src/lib.txt"), "new").unwrap();
+            if kind == "node" {
+                link(&plain_path(&dir.join("src")), &plain_path(&dir.join("node_modules")).join("lib")).unwrap();
+            } else {
+                let site = dir.join(".venv/Lib/site-packages");
+                std::fs::create_dir_all(&site).unwrap();
+                std::fs::write(site.join("lib.pth"), plain_path(&dir.join("src")).display().to_string()).unwrap();
+            }
+            let changes = vec![Change { path: dir.join("src/lib.txt"), before: Some("old".into()), after: Some("new".into()) }];
+            // Through the link the copy sees the new text even without the change.
+            let command = match (kind, cfg!(windows)) {
+                ("node", true) => "if ((Get-Content node_modules/lib/lib.txt) -ne 'new') { exit 1 }",
+                ("node", false) => "grep -q new node_modules/lib/lib.txt",
+                _ => "exit 0",
+            };
+            let c = compare(&plain_path(&dir), changes, command, &BTreeMap::new(), &Arc::new(AtomicBool::new(false))).await.unwrap();
+            assert_eq!(c.verdict, Verdict::Unclear, "{kind}: {}", c.output);
+            assert!(c.output.contains("can't be trusted"), "{}", c.output);
+            let _ = std::fs::remove_dir(dir.join("node_modules/lib"));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        assert_eq!(url_path("file:///x/a%20b"), Some(PathBuf::from(if cfg!(windows) { "x/a b" } else { "/x/a b" })));
     }
 
     #[test]

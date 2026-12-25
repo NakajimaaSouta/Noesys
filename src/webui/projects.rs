@@ -96,6 +96,17 @@ fn load_or_404(id: &str) -> Result<Project, Response> {
     load(id).ok_or_else(|| err(StatusCode::NOT_FOUND, "project not found"))
 }
 
+/// Every project, archived ones too.
+fn all() -> Vec<Project> {
+    let Ok(rd) = std::fs::read_dir(projects_dir()) else { return Vec::new() };
+    rd.flatten().filter_map(|e| e.file_name().to_str().and_then(load)).collect()
+}
+
+/// (id, name) of every project.
+pub fn names() -> Vec<(String, String)> {
+    all().into_iter().map(|p| (p.id, p.name)).collect()
+}
+
 /// Text added to the system prompt of every chat in the project.
 pub fn context(id: &str) -> Option<String> {
     let p = load(id)?;
@@ -127,13 +138,11 @@ pub fn context(id: &str) -> Option<String> {
 /// Chats per project (active ones), from the saved chat files.
 fn chat_counts() -> std::collections::HashMap<String, usize> {
     let mut m = std::collections::HashMap::new();
-    each_chat_file(|_, data| {
-        if let Ok(c) = serde_json::from_slice::<ChatMeta>(data) {
-            if let (Some(p), false) = (c.project, c.archived) {
-                *m.entry(p).or_insert(0) += 1;
-            }
+    for c in chat_metas() {
+        if let (Some(p), false) = (c.project, c.archived) {
+            *m.entry(p).or_insert(0) += 1;
         }
-    });
+    }
     m
 }
 
@@ -147,16 +156,7 @@ struct ListQuery {
 
 async fn list(Query(q): Query<ListQuery>) -> Response {
     let counts = chat_counts();
-    let mut out: Vec<Project> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(projects_dir()) {
-        for e in rd.flatten() {
-            if let Some(p) = e.file_name().to_str().and_then(load) {
-                if p.archived == q.archived {
-                    out.push(p);
-                }
-            }
-        }
-    }
+    let mut out: Vec<Project> = all().into_iter().filter(|p| p.archived == q.archived).collect();
     out.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.updated.cmp(&a.updated)));
     let list: Vec<Value> = out
         .into_iter()
@@ -256,14 +256,7 @@ async fn create(State(st): State<Shared>, Json(b): Json<ProjectBody>) -> Respons
 
 async fn view(UrlPath(id): UrlPath<String>) -> Response {
     let p = tri!(load_or_404(&id));
-    let mut chats: Vec<ChatMeta> = Vec::new();
-    each_chat_file(|_, data| {
-        if let Ok(c) = serde_json::from_slice::<ChatMeta>(data) {
-            if c.project.as_deref() == Some(id.as_str()) && !c.archived {
-                chats.push(c);
-            }
-        }
-    });
+    let mut chats: Vec<ChatMeta> = chat_metas().into_iter().filter(|c| c.project.as_deref() == Some(id.as_str()) && !c.archived).collect();
     chats.sort_by_key(|c| std::cmp::Reverse(c.updated));
     Json(json!({"project": p, "chats": chats, "knowledge_chars": p.knowledge_chars(), "capacity": CAPACITY_CHARS})).into_response()
 }
@@ -311,6 +304,8 @@ async fn remove(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -> Respo
     if let Err(e) = std::fs::remove_dir_all(project_dir(&id)) {
         return err(StatusCode::INTERNAL_SERVER_ERROR, format!("could not delete the project: {e}"));
     }
+    // Its tasks stay. If the planner can't be changed now, they show no project all the same.
+    let _ = crate::planner::leave_project(&id);
     Json(json!({"ok": true, "deleted_chats": ids.len()})).into_response()
 }
 
@@ -333,14 +328,16 @@ async fn add_file(UrlPath(id): UrlPath<String>, Json(b): Json<FileBody>) -> Resp
     }
     let _g = LOCK.lock().unwrap();
     let mut p = tri!(load_or_404(&id));
+    // Windows sees one file in README.md and readme.md, so it is one here too.
+    let same = p.files.iter().find(|f| f.name == name).or_else(|| p.files.iter().find(|f| f.name.to_lowercase() == name.to_lowercase()));
+    let name = same.map_or(name, |f| f.name.clone());
     let chars = b.text.chars().count();
     let others: usize = p.files.iter().filter(|f| f.name != name).map(|f| f.chars).sum();
     if others + chars > CAPACITY_CHARS {
         let pct = (others + chars) * 100 / CAPACITY_CHARS;
         return err(StatusCode::BAD_REQUEST, format!("adding {name} would fill {pct}% of the project's capacity; remove some knowledge first"));
     }
-    let dir = project_dir(&id).join("files");
-    if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join(&name), &b.text)) {
+    if let Err(e) = config::write_file(&project_dir(&id).join("files").join(&name), &b.text) {
         return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     p.files.retain(|f| f.name != name);
