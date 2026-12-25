@@ -127,13 +127,11 @@ pub fn context(id: &str) -> Option<String> {
 /// Chats per project (active ones), from the saved chat files.
 fn chat_counts() -> std::collections::HashMap<String, usize> {
     let mut m = std::collections::HashMap::new();
-    each_chat_file(|_, data| {
-        if let Ok(c) = serde_json::from_slice::<ChatMeta>(data) {
-            if let (Some(p), false) = (c.project, c.archived) {
-                *m.entry(p).or_insert(0) += 1;
-            }
+    for c in chat_metas() {
+        if let (Some(p), false) = (c.project, c.archived) {
+            *m.entry(p).or_insert(0) += 1;
         }
-    });
+    }
     m
 }
 
@@ -256,14 +254,7 @@ async fn create(State(st): State<Shared>, Json(b): Json<ProjectBody>) -> Respons
 
 async fn view(UrlPath(id): UrlPath<String>) -> Response {
     let p = tri!(load_or_404(&id));
-    let mut chats: Vec<ChatMeta> = Vec::new();
-    each_chat_file(|_, data| {
-        if let Ok(c) = serde_json::from_slice::<ChatMeta>(data) {
-            if c.project.as_deref() == Some(id.as_str()) && !c.archived {
-                chats.push(c);
-            }
-        }
-    });
+    let mut chats: Vec<ChatMeta> = chat_metas().into_iter().filter(|c| c.project.as_deref() == Some(id.as_str()) && !c.archived).collect();
     chats.sort_by_key(|c| std::cmp::Reverse(c.updated));
     Json(json!({"project": p, "chats": chats, "knowledge_chars": p.knowledge_chars(), "capacity": CAPACITY_CHARS})).into_response()
 }
@@ -333,14 +324,16 @@ async fn add_file(UrlPath(id): UrlPath<String>, Json(b): Json<FileBody>) -> Resp
     }
     let _g = LOCK.lock().unwrap();
     let mut p = tri!(load_or_404(&id));
+    // Windows sees one file in README.md and readme.md, so it is one here too.
+    let same = p.files.iter().find(|f| f.name == name).or_else(|| p.files.iter().find(|f| f.name.to_lowercase() == name.to_lowercase()));
+    let name = same.map_or(name, |f| f.name.clone());
     let chars = b.text.chars().count();
     let others: usize = p.files.iter().filter(|f| f.name != name).map(|f| f.chars).sum();
     if others + chars > CAPACITY_CHARS {
         let pct = (others + chars) * 100 / CAPACITY_CHARS;
         return err(StatusCode::BAD_REQUEST, format!("adding {name} would fill {pct}% of the project's capacity; remove some knowledge first"));
     }
-    let dir = project_dir(&id).join("files");
-    if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join(&name), &b.text)) {
+    if let Err(e) = config::write_file(&project_dir(&id).join("files").join(&name), &b.text) {
         return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     p.files.retain(|f| f.name != name);

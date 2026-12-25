@@ -130,7 +130,7 @@ async function api(path, opts = {}) {
   if (!res.ok) {
     let msg = res.statusText;
     try { msg = (await res.json()).error.message; } catch { /* not json */ }
-    throw new Error(msg);
+    throw Object.assign(new Error(msg), { status: res.status });
   }
   if (res.status === 204) return null;
   const ct = res.headers.get('content-type') || '';
@@ -181,7 +181,9 @@ function modal(title, body, { small = false, wide = false, closable = true, oncl
     h('div', { class: 'modal-body' }, body));
   back.append(box);
   if (closable) {
-    back.addEventListener('mousedown', (e) => { if (e.target === back) close(); });
+    // A click beside the dialog doesn't throw away a longer text being written in it.
+    const edited = () => [...box.querySelectorAll('textarea')].some((t) => t.value !== t.defaultValue);
+    back.addEventListener('mousedown', (e) => { if (e.target === back && !edited()) close(); });
     back.closeModal = close; // Esc closes the top-most dialog (see bind)
   }
   root.append(back);
@@ -280,18 +282,22 @@ function codeBlock(code, lang) {
     `<pre><code>${highlight(code, lang)}</code></pre></div>`;
 }
 
+// A `*` or `_` with a space on its inner side is text: `*.txt and *.md`, `a * b * c`.
 const emphasis = (s) => s
-  .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>').replace(/__([^_\n]+)__/g, '<strong>$1</strong>')
-  .replace(/(^|[^\w*])\*([^*\n]+)\*(?!\w)/g, '$1<em>$2</em>').replace(/(^|[^\w])_([^_\n]+)_(?!\w)/g, '$1<em>$2</em>')
+  // Bold may hold a lone star or a whole *italic* part.
+  .replace(/\*\*(?!\s)((?:[^*\n]|\*(?![\s*])[^*\n]*(?<![\s*])\*(?=\*\*|(?!\*))|\*(?!\*)(?!(?![\s*])[^*\n]*(?<![\s*])\*(?:\*\*|(?!\*))))+?)(?<!\s)\*\*/g, '<strong>$1</strong>').replace(/__([^_\n]+)__/g, '<strong>$1</strong>')
+  .replace(/(^|[^\w*])\*(?!\s)([^*\n]+)(?<!\s)\*(?![\w*])/g, '$1<em>$2</em>').replace(/(^|[^\w])_(?!\s)([^_\n]+)(?<!\s)_(?!\w)/g, '$1<em>$2</em>')
   .replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
 
 /// Punctuation after a bare URL belongs to the sentence, and so does a `)` that the URL didn't open.
 function trimUrl(u) {
+  let extra = u.split(')').length - u.split('(').length, end = u.length;
   for (;;) {
-    let t = u.replace(/(?:&amp;|[.,:!?*~;])$/, '');
-    if (t.endsWith(')') && t.split(')').length > t.split('(').length) t = t.slice(0, -1);
-    if (t === u) return u;
-    u = t;
+    const c = u[end - 1] || '';
+    if (c === ')' && extra > 0) { extra--; end--; }
+    else if (c === ';' && u.endsWith('&amp;', end)) end -= 5;
+    else if (c && '.,:!?*~;'.includes(c)) end--;
+    else return u.slice(0, end);
   }
 }
 
@@ -367,8 +373,19 @@ function parseList(lines, i, depth) {
 }
 
 function splitRow(l) {
-  return l.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+  const cells = [''];
+  // A pipe written \| or inside `code` is text, not the end of a cell.
+  for (const part of l.trim().replace(/^\|/, '').match(/\\\||(`+)(?!`)(?:[^\n]*?[^`\n]\1(?!`))?|\||[^\\|`]+|\\/g) || []) {
+    if (part === '|') cells.push('');
+    else cells[cells.length - 1] += part.replace(/\\\|/g, '|');
+  }
+  if (cells.length > 1 && !cells[cells.length - 1]) cells.pop(); // the closing pipe
+  return cells.map((c) => c.trim());
 }
+
+const TABLE_RULE_RE = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/;
+/// A table right under a line of text, with no blank line between.
+const startsTable = (l, next = '') => l.includes('|') && next.includes('|') && TABLE_RULE_RE.test(next) && splitRow(l).length === splitRow(next).length;
 
 const MAX_NESTING = 50; // quotes and lists inside each other; deeper ones show as text
 
@@ -393,7 +410,7 @@ function md(src, depth = 0) {
       continue;
     }
     if (!l.trim()) { i++; continue; }
-    if ((m = l.match(/^(#{1,6})\s+(.*?)\s*#*$/))) { out.push(`<h${m[1].length}>${inline(m[2])}</h${m[1].length}>`); i++; continue; }
+    if ((m = l.match(/^(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/))) { out.push(`<h${m[1].length}>${inline(m[2])}</h${m[1].length}>`); i++; continue; }
     if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(l)) { out.push('<hr>'); i++; continue; }
     if (/^\s*>/.test(l)) {
       const buf = [];
@@ -401,7 +418,7 @@ function md(src, depth = 0) {
       out.push(`<blockquote>${md(buf.join('\n'), depth + 1)}</blockquote>`);
       continue;
     }
-    if (l.includes('|') && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(lines[i + 1])) {
+    if (l.includes('|') && i + 1 < lines.length && TABLE_RULE_RE.test(lines[i + 1])) {
       const head = splitRow(l);
       const aligns = splitRow(lines[i + 1]).map((c) => (c.startsWith(':') && c.endsWith(':') ? 'center' : c.endsWith(':') ? 'right' : ''));
       i += 2;
@@ -414,7 +431,7 @@ function md(src, depth = 0) {
     }
     if (LIST_RE.test(l)) { const [html, ni] = parseList(lines, i, depth); out.push(html); i = ni; continue; }
     const buf = [];
-    while (i < lines.length && lines[i].trim() && !(buf.length && isBlockStart(lines[i]))) buf.push(lines[i++]);
+    while (i < lines.length && lines[i].trim() && !(buf.length && (isBlockStart(lines[i]) || startsTable(lines[i], lines[i + 1])))) buf.push(lines[i++]);
     out.push(`<p>${inline(buf.join('\n')).replace(/\n/g, '<br>')}</p>`);
   }
   return out.join('');
@@ -425,7 +442,7 @@ function md(src, depth = 0) {
 function groupLabel(ts) {
   const d = new Date(ts), now = new Date();
   const day = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
-  const diff = (day(now) - day(d)) / 86400000;
+  const diff = Math.round((day(now) - day(d)) / 86400000); // a day the clocks change isn't 24 hours
   if (diff < 1) return 'Today';
   if (diff < 2) return 'Yesterday';
   if (diff < 7) return 'Previous 7 days';
@@ -507,7 +524,11 @@ async function patchChat(id, body, isLast = () => true) {
     if (S.chat && S.chat.id === id && isLast()) { S.chat = meta; renderHeader(); }
     await loadChats();
     return meta;
-  } catch (e) { toast(e.message, true); return null; }
+  } catch (e) {
+    toast(e.message, true);
+    if (e.status === 404) loadChats(); // deleted in another tab: don't keep listing it
+    return null;
+  }
 }
 
 /// Copy a chat into a new one and open that: up to and including the message at
@@ -536,7 +557,7 @@ const branchButton = (item) => (item.index != null && !S.busy && S.chat
 async function deleteChat(c) {
   if (!(await confirm2('Delete chat?', `"${c.title}" will be deleted permanently.`))) return;
   try {
-    await api('/api/chats/' + c.id, { method: 'DELETE' });
+    await api('/api/chats/' + c.id, { method: 'DELETE' }).catch((e) => { if (e.status !== 404) throw e; }); // 404: another tab did it
     if (S.chat && S.chat.id === c.id) location.hash = '#/';
     await loadChats();
   } catch (e) { toast(e.message, true); }
@@ -1616,22 +1637,30 @@ function unsavedParts(item) {
   return item.parts.slice(k);
 }
 
+/// The chat that the address names. Until it is loaded the page shows the one before it.
+const addressed = () => (/^#\/c\/([\w-]+)/.exec(location.hash) || [])[1];
+
 /// `after`: the reply this page just showed, when the chat is loaded again to
 /// get its saved state.
 async function openChat(id, { follow = true, after = null } = {}) {
   const nav = ++S.nav;
+  const left = () => nav !== S.nav || (addressed() || id) !== id; // another view was opened meanwhile
   if (S.stream && S.stream.id !== id) stopStream();
   let v;
   try {
     v = await api('/api/chats/' + id);
   } catch (e) {
-    if (nav !== S.nav) return; // another view was opened meanwhile
+    if (left()) return;
     toast(e.message, true);
     if (after) renderThread(); // keep what is on the screen
     else location.hash = '#/';
     return;
   }
-  if (nav !== S.nav) return;
+  if (left()) return;
+  if (S.stream) {
+    if (S.stream.id === id) return; // the next message is on its way: its end loads the chat again
+    stopStream(); // begun meanwhile in the chat before this one
+  }
   S.chat = v.meta;
   S.items = v.items;
   S.usage = v.usage;
@@ -1639,7 +1668,12 @@ async function openChat(id, { follow = true, after = null } = {}) {
   // The saved speed belongs to the last reply.
   const lastReply = [...S.items].reverse().find((x) => x.role === 'assistant');
   if (lastReply && v.tps > 0) lastReply.tps = v.tps;
-  const extra = after ? unsavedParts(after) : [];
+  // A reply that still runs is replayed, with its errors.
+  const extra = after && !(v.busy && v.live) ? unsavedParts(after) : [];
+  for (const p of (after && lastReply && lastReply.parts) || []) { // cards that were opened stay open
+    const was = after.parts.find((q) => q.type === 'tool' && q.id === p.id);
+    if (was) p.open = was.open;
+  }
   if (extra.length) {
     const last = S.items[S.items.length - 1];
     if (last && last.role === 'assistant') last.parts.push(...extra);
@@ -1653,10 +1687,13 @@ async function openChat(id, { follow = true, after = null } = {}) {
   // Work left behind in another chat must not keep this chat's composer locked.
   const running = v.busy && !S.stream;
   if (!S.stream) { S.streamItem = null; setBusy(running, running && !v.live); }
+  // At the end of a reply, someone who scrolled up to read stays there.
+  const sc = $('#messages'), top = sc.scrollTop;
+  const stay = after && (S.ui.autoscroll === false || sc.scrollHeight - top - sc.clientHeight >= 120);
   renderHeader();
   renderSidebar();
   renderThread();
-  scrollBottom();
+  if (stay) sc.scrollTop = top; else scrollBottom();
   loadDiff();
   if (!running) return;
   // A reply still running (page reloaded, or opened in another tab): follow it here.
@@ -1691,13 +1728,14 @@ async function followChat(id) {
   const ctl = new AbortController();
   S.stream = { id, ctl };
   let item = null;
-  let idle = false;
+  let idle = false, reached = false;
   setBusy(true);
   S.tps = null;
   try {
     const headers = S.token ? { Authorization: 'Bearer ' + S.token } : {};
     const res = await fetch(`/api/chats/${id}/live`, { headers, signal: ctl.signal });
     if (!res.ok) throw new Error(res.statusText);
+    reached = true;
     if (S.stream && S.stream.ctl === ctl) openQueue();
     await readSSE(res, (ev) => {
       if (ctl.signal.aborted) return;
@@ -1714,8 +1752,10 @@ async function followChat(id) {
       if (item) { applyEvent(item, ev); scheduleRender(); }
     });
   } catch (e) {
-    idle = true;
-    if (e.name !== 'AbortError') toast('Lost the running reply: ' + e.message, true);
+    // When the connection broke, follow again after a moment: the reply may wait for an approval.
+    if (reached && !ctl.signal.aborted) await new Promise((r) => setTimeout(r, 1000));
+    else idle = true;
+    if (!reached && e.name !== 'AbortError') toast('Lost the running reply: ' + e.message, true);
   }
   if (!S.stream || S.stream.ctl !== ctl) return; // left the chat: stopStream() cleaned up
   S.stream = null;
@@ -1780,8 +1820,11 @@ const dataUrlParts = (u) => {
   return { media_type: meta.slice(5, meta.indexOf(';')), data };
 };
 
-async function readSSE(res, onEvent) {
+/// `signal` ends the reading, for a request that must not be cancelled itself.
+async function readSSE(res, onEvent, signal) {
   const reader = res.body.getReader();
+  const stop = () => reader.cancel().catch(() => {});
+  if (signal && signal.aborted) stop(); else if (signal) signal.addEventListener('abort', stop);
   const dec = new TextDecoder();
   let buf = '';
   for (;;) {
@@ -1864,12 +1907,12 @@ function applyEvent(item, ev) {
 }
 
 /// Put text back in the composer when a send never got through, so a chat that
-/// is busy in another tab (409) or a failed request doesn't swallow it.
+/// is busy in another tab (409) or a failed request doesn't swallow it. It goes
+/// before what the user typed since.
 function restoreComposer(text) {
   if (text == null) return;
   const input = $('#input');
-  if (input.value.trim()) return; // the user already typed something new
-  input.value = text;
+  input.value = [text, input.value].filter((t) => t.trim()).join('\n\n');
   autoGrow();
   updateSend();
 }
@@ -1883,7 +1926,7 @@ function withAttachments(text, attachments) {
 /// Nothing was sent: give the message back.
 function giveBack(typed, attachments) {
   restoreComposer(typed);
-  if (attachments.length && !S.attachments.length) { S.attachments = attachments; renderAttachments(); updateSend(); }
+  if (attachments.length) { S.attachments = [...attachments, ...S.attachments]; renderAttachments(); updateSend(); }
 }
 
 const imageAttachments = (urls) => urls.map((url) => ({ name: 'image', url, image: true }));
@@ -1953,10 +1996,10 @@ async function send(text, rewindTo, keepImages, typed) {
   const body = JSON.stringify({ text: full, rewind_to: rewindTo ?? null, images: imageUrls.map(dataUrlParts) });
   if (attachments === S.attachments && attachments.length) { S.attachments = []; renderAttachments(); }
   const restore = () => giveBack(typed, rewindTo == null ? attachments : []);
-  const post = async (chat, signal) => {
+  const post = async (chat) => {
     const headers = { 'Content-Type': 'application/json' };
     if (S.token) headers.Authorization = 'Bearer ' + S.token;
-    const res = await fetch(`/api/chats/${chat.id}/send`, { method: 'POST', headers, signal, body });
+    const res = await fetch(`/api/chats/${chat.id}/send`, { method: 'POST', headers, body });
     if (res.ok) return res;
     let msg = res.statusText;
     try { msg = (await res.json()).error.message; } catch { /* */ }
@@ -1989,7 +2032,7 @@ async function send(text, rewindTo, keepImages, typed) {
   loadChats();
   let reached = false;
   try {
-    const res = await post(chat, ctl.signal);
+    const res = await post(chat); // also when the user leaves the chat meanwhile: the message must arrive
     reached = true;
     if (S.stream && S.stream.ctl === ctl) openQueue();
     await readSSE(res, (ev) => {
@@ -2001,7 +2044,7 @@ async function send(text, rewindTo, keepImages, typed) {
       if (ev.type === 'climb') { item = beginClimb(item, ev); return; }
       applyEvent(item, ev);
       scheduleRender();
-    });
+    }, ctl.signal);
   } catch (e) {
     if (e.name !== 'AbortError') {
       item.parts.push({ type: 'error', text: e.message });
@@ -2026,6 +2069,11 @@ async function send(text, rewindTo, keepImages, typed) {
 /// Enter can't start another chat while the first is being made. Null when it failed.
 async function startTurn(restore) {
   const nav = S.nav;
+  if (addressed() && addressed() !== (S.chat && S.chat.id)) { // it would go to the chat before it
+    toast('The chat is still opening. Send it again in a moment.', true);
+    restore();
+    return null;
+  }
   setBusy(true, true);
   try { return await ensureChat(); } catch (e) {
     toast(e.message, true);
@@ -2098,8 +2146,10 @@ async function generateImage(prompt, rewindTo, typed) {
     S.stream = null;
     S.streamItem = null;
     setBusy(false);
-    if (item.parts.length) renderThread(); // keep the error visible
-    else await openChat(chat.id);
+    // A failed request isn't saved: keep it and its error on the screen. One that
+    // was to replace a picture left that picture alone: show it again.
+    if (item.parts.length && rewindTo == null) renderThread();
+    else await openChat(chat.id, { after: item });
   }
   loadChats();
 }
@@ -2142,10 +2192,10 @@ function renderAttachments() {
   box.innerHTML = '';
   S.attachments.forEach((a, i) => {
     const remove = h('button', { type: 'button', html: ICON.x, 'aria-label': 'Remove ' + a.name, onclick: () => { a.reading?.abort(); S.attachments.splice(i, 1); renderAttachments(); updateSend(); } });
-    if (a.image) {
+    if (a.image && !a.reading) {
       box.append(h('span', { class: 'att att-img', title: a.name }, h('img', { src: a.url, alt: a.name, onclick: () => lightbox(a.url, a.name) }), remove));
     } else {
-      box.append(h('span', { class: 'att' + (a.reading ? ' reading' : ''), title: a.reading ? 'Reading the text…' : `${a.text.length} characters` }, h('span', { html: a.reading ? ICON.spin : ICON.file }), a.name, remove));
+      box.append(h('span', { class: 'att' + (a.reading ? ' reading' : ''), title: a.reading ? 'Reading the file…' : `${a.text.length} characters` }, h('span', { html: a.reading ? ICON.spin : ICON.file }), a.name, remove));
     }
   });
 }
@@ -2184,37 +2234,53 @@ async function documentText(f, signal) {
   return api('/api/extract-text', { method: 'POST', body: f, signal });
 }
 
-/// It shows up at once and can be removed while the server still reads it.
-async function attachDocument(f) {
-  const a = { name: f.name, text: '', reading: new AbortController() };
+/// It shows up at once and can be removed while it is read; Send waits for it.
+/// `read` returns what the attachment `a` holds.
+async function attach(a, read) {
+  a.reading = new AbortController();
   const { signal } = a.reading;
   const show = () => { renderAttachments(); updateSend(); };
   S.attachments.push(a);
   show();
   try {
-    const doc = await documentText(f, signal);
-    a.text = doc.text;
-    if (doc.note && !signal.aborted) toast(`${f.name}: ${doc.note}`);
+    Object.assign(a, await read(signal));
   } catch (e) {
-    if (!signal.aborted) toast(`${f.name}: ${e.message}`, true);
+    if (!signal.aborted) toast(`${a.name}: ${e.message}`, true);
     S.attachments = S.attachments.filter((x) => x !== a);
   }
   a.reading = null;
   show();
 }
 
+const attachDocument = (f) => attach({ name: f.name, text: '' }, async (signal) => {
+  const doc = await documentText(f, signal);
+  if (doc.note && !signal.aborted) toast(`${f.name}: ${doc.note}`);
+  return { text: doc.text };
+});
+
+/// The text of a file. One that isn't Unicode is most likely in Windows' older
+/// encoding, such as a CSV from Excel: as UTF-8 it would lose every ä, é and €.
+async function fileText(f) {
+  const text = await f.text();
+  const old = text.includes('\uFFFD') && !/[\u0080-\uFFFC]/.test(text);
+  return old ? new TextDecoder('windows-1252').decode(await f.arrayBuffer()) : text;
+}
+
 async function addFiles(files) {
   const reading = [];
+  let image = Promise.resolve(); // one after the other: scaling a photo takes much memory
   for (const f of files) {
     if (isDocument(f)) { reading.push(attachDocument(f)); continue; }
     if (f.type.startsWith('image/') && f.type !== 'image/svg+xml') {
       if (S.attachments.filter((a) => a.image).length >= 10) { toast('Attach at most 10 images per message', true); break; }
-      try { S.attachments.push(await imageAttachment(f)); } catch (e) { toast(`${f.name || 'Image'}: ${e.message}`, true); }
+      const before = image;
+      image = attach({ name: f.name || 'pasted image', image: true, url: '' }, async (signal) => { await before; return signal.aborted ? {} : imageAttachment(f); });
+      reading.push(image);
       continue;
     }
     if (f.size > 2_000_000) { toast(`${f.name} is too large (2 MB max)`, true); continue; }
     let text;
-    try { text = await f.text(); } catch { toast(`${f.name} can't be read (folders can't be attached)`, true); continue; }
+    try { text = await fileText(f); } catch { toast(`${f.name} can't be read (folders can't be attached)`, true); continue; }
     if (text.includes('\u0000')) { toast(`${f.name} looks like a binary file`, true); continue; }
     S.attachments.push({ name: f.name, text });
   }
@@ -2240,7 +2306,8 @@ let uiSaving = Promise.resolve();
 async function saveUi(patch) {
   S.ui = { ...S.ui, ...patch };
   applyUi();
-  const mine = uiSaving.then(() => api('/api/ui-settings', { method: 'PUT', body: S.ui }));
+  // Only the change: another window may have saved other settings since this one read them.
+  const mine = uiSaving.then(() => api('/api/ui-settings', { method: 'PUT', body: patch }));
   const settled = (uiSaving = mine.catch(() => {}));
   try {
     const saved = await mine;
@@ -2423,6 +2490,7 @@ function toggle(on, onchange) {
   const b = h('button', { type: 'button', class: 'switch', role: 'switch' });
   const set = (v) => { on = v; b.classList.toggle('on', on); b.setAttribute('aria-checked', String(on)); };
   set(!!on);
+  b.set = set; // for a value that arrives after the switch is made
   b.onclick = async () => {
     set(!on);
     const now = on;
@@ -2548,8 +2616,7 @@ function cleanParams(params) {
 
 function generalTab(el, m) {
   const params = JSON.parse(JSON.stringify(S.ui.params || {}));
-  const sys = h('textarea', { class: 'st-textarea', rows: 4, placeholder: 'Enter system prompt here' });
-  sys.value = S.ui.system || '';
+  const sys = h('textarea', { class: 'st-textarea', rows: 4, placeholder: 'Enter system prompt here' }, S.ui.system || '');
   const adv = h('div');
   let showAdv = Object.keys(params).length > 0;
   const advBtn = h('button', { type: 'button', class: 'pill-btn' });
@@ -2640,12 +2707,13 @@ async function connectionsTab(el) {
       h('span', { class: 'badge ' + (c.key_set ? 'ok' : 'no'), title: c.key_env && !c.key_set ? `Set ${c.key_env} or add a key` : '' }, c.key_set ? 'key set' : 'no key'),
       toggle(c.enabled, async (on) => { await setEnabled(c.name, on); reload(); }),
       h('button', { class: 'icon-btn sm', title: 'Configure', 'aria-label': `Configure ${c.name}`, html: ICON.gear, onclick: () => editConnection(c, kind, reload) })));
+    const add = () => editConnection(null, kind, reload, conns.map((c) => c.name));
     return section(null,
       h('div', { class: 'st-row' }, h('div', { class: 'st-title', style: 'margin:0' }, title),
         list.length ? toggle(list.some((c) => c.enabled), async (on) => { for (const c of list) if (c.enabled !== on) await setEnabled(c.name, on); reload(); }) : null),
       h('div', { class: 'st-help', style: 'margin-bottom:6px' }, blurb),
       h('div', { class: 'st-row' }, h('div', { class: 'st-label' }, `Manage ${title} Connections`),
-        h('button', { class: 'icon-btn sm', title: 'Add Connection', 'aria-label': 'Add Connection', html: ICON.plus, onclick: () => editConnection(null, kind, reload) })),
+        h('button', { class: 'icon-btn sm', title: 'Add Connection', 'aria-label': 'Add Connection', html: ICON.plus, onclick: add })),
       h('div', { class: 'conn-list' }, rows.length ? rows : h('div', { class: 'st-help' }, 'No connections.')));
   };
   el.append(
@@ -2663,7 +2731,8 @@ const PRESETS = {
   anthropic: { Anthropic: 'https://api.anthropic.com' },
 };
 
-function editConnection(c, kind, done) {
+/// `taken`: names a new connection can't have, since saving replaces that one.
+function editConnection(c, kind, done, taken = []) {
   const models = c ? [...(c.models || [])] : [];
   const url = h('input', { class: 'st-input', value: c ? c.base_url : '', placeholder: 'API Base URL' });
   const key = h('input', { class: 'st-input', type: 'password', autocomplete: 'off',
@@ -2692,15 +2761,18 @@ function editConnection(c, kind, done) {
       status.style.color = r.ok ? 'var(--ok)' : 'var(--danger)';
     } catch (e) { status.textContent = e.message; status.style.color = 'var(--danger)'; }
   };
+  let suggested = ''; // the name a preset filled in: the next preset replaces it
   const preset = selectEl('', [['', 'Choose a preset…'], ...Object.keys(PRESETS.openai).concat(Object.keys(PRESETS.anthropic)).map((k) => [k, k])], (v) => {
     const isAnt = v in PRESETS.anthropic;
     url.value = isAnt ? PRESETS.anthropic[v] : PRESETS.openai[v] || url.value;
     type.value = isAnt ? 'anthropic' : 'openai';
-    if (!name.value) name.value = v.toLowerCase().replace(/[^a-z0-9]+/g, '');
+    if (name.value === suggested) name.value = suggested = v.toLowerCase().replace(/[^a-z0-9]+/g, '');
   });
   const save = async () => {
     const n = name.value.trim();
     if (!n) { toast('Give the connection a name', true); return; }
+    if (taken.includes(n)) { toast(`There is already a connection named ${n}: choose another name, or change that one with its gear button`, true); return; }
+    add(); // a model ID that was typed but not added with +
     try {
       await api('/api/connections/' + encodeURIComponent(n), { method: 'PUT', body: { kind: type.value, base_url: url.value.trim(), api_key: key.value || null, models } });
       sub.close();
@@ -2729,6 +2801,7 @@ function editConnection(c, kind, done) {
 async function modelsTab(el, m) {
   let s;
   try { s = await api('/api/settings'); } catch (e) { el.append(h('div', { class: 'error-box' }, e.message)); return; }
+  const was = { model: s.model, fast_model: s.fast_model };
   const def = h('input', { class: 'st-input', value: s.model, list: 'model-options' });
   const fast = h('input', { class: 'st-input', value: s.fast_model, list: 'model-options' });
   const hidden = new Set(S.ui.hidden_models || []);
@@ -2785,6 +2858,7 @@ async function modelsTab(el, m) {
     const own = r.price, known = r.known;
     const input = h('input', { class: 'st-input price', value: own ? own[key] : '', placeholder: known ? String(known[key]) : label, title: `Dollars per million ${label} tokens`,
       'aria-label': `${label} price of ${r.model}`, spellcheck: 'false', autocomplete: 'off', inputmode: 'decimal' });
+    input.defaultValue = input.value;
     input.onchange = () => {
       const text = input.value.trim().replace(/^\$/, '').replace(',', '.');
       if (!text) { saveLadder({ prices: { [r.model]: null } }); return; }
@@ -2797,6 +2871,11 @@ async function modelsTab(el, m) {
   };
   const add = h('input', { class: 'st-input', list: 'model-options', placeholder: 'Add a model, such as ' + (s.fast_model || 'provider/model'), spellcheck: 'false', autocomplete: 'off', 'aria-label': 'Add a model to Climb' });
   const drawLadder = () => {
+    // Saving one price redraws the list, maybe while the next one is being typed.
+    const at = ladder.contains(document.activeElement) ? document.activeElement : null;
+    const label = at && at.getAttribute('aria-label');
+    const typed = at && at.matches('input') && at.value !== at.defaultValue ? at.value : null;
+    if (at) at.onchange = null;
     ladder.innerHTML = '';
     const names = s.climb.map((r) => r.model);
     const move = (i, to) => { const l = [...names]; l.splice(to, 0, l.splice(i, 1)[0]); saveLadder({ climb: l }); };
@@ -2807,6 +2886,10 @@ async function modelsTab(el, m) {
       h('button', { class: 'icon-btn sm', type: 'button', title: 'Move up', disabled: i === 0, html: ICON.up, onclick: () => move(i, i - 1) }),
       h('button', { class: 'icon-btn sm', type: 'button', title: 'Remove', html: ICON.x, onclick: () => saveLadder({ climb: names.filter((_, k) => k !== i) }) }))));
     if (s.climb.length === 1) ladder.append(h('div', { class: 'st-help' }, 'Add a stronger model to turn Climb on.'));
+    const next = label && [...ladder.querySelectorAll('[aria-label]')].find((e) => e.getAttribute('aria-label') === label);
+    if (next) next.focus();
+    // Typed again as the user would, so that leaving the field saves it.
+    if (next && typed != null) { next.select(); document.execCommand('insertText', false, typed); }
   };
   drawLadder();
   const addModel = () => { const m = add.value.trim(); if (m) { add.value = ''; saveLadder({ climb: [...s.climb.map((r) => r.model), m] }); } };
@@ -2824,8 +2907,13 @@ async function modelsTab(el, m) {
     hr(),
     section('Models', h('div', { class: 'st-help', style: 'margin-bottom:6px' }, 'Turn a model off to hide it from the model selector. The number is its context size in tokens: Lumen summarises a long conversation before it gets there. Set it for models with a small context, such as local ones (8192, 32k).'), q, list),
     saveBar(async () => {
+      // Only what was edited: the rest may have been changed elsewhere since, and writing an
+      // unchanged task model would pin it, so that it no longer follows the default one.
+      const body = {};
+      if (def.value.trim() !== was.model) body.model = def.value.trim();
+      if (fast.value.trim() !== was.fast_model) body.fast_model = fast.value.trim();
       try {
-        await api('/api/settings', { method: 'PUT', body: { model: def.value.trim(), fast_model: fast.value.trim() } });
+        if (Object.keys(body).length) await api('/api/settings', { method: 'PUT', body });
         const before = S.info.default_model;
         S.info = await api('/api/info');
         if (S.info.default_model !== before) useDefaultModel();
@@ -2838,7 +2926,9 @@ async function modelsTab(el, m) {
 
 /// "8192", "32k", "1M" -> tokens; null when empty, NaN when it isn't a size.
 function parseTokens(text) {
-  const m = /^([\d.]+)([km]?)$/i.exec(text.replace(/[\s,_]/g, ''));
+  // "1,5m" is one and a half million, "32,000" thirty-two thousand.
+  const plain = text.trim().replace(/^(\d+),(\d{1,2})(\s*[km])$/i, '$1.$2$3');
+  const m = /^([\d.]+)([km]?)$/i.exec(plain.replace(/[\s,_]/g, ''));
   if (!text.trim()) return null;
   return m ? Math.round(Number(m[1]) * { '': 1, k: 1e3, m: 1e6 }[m[2].toLowerCase()]) : NaN;
 }
@@ -2992,13 +3082,14 @@ function chatsTab(el, m) {
       action('down', 'Export Chats', exportAllChats)),
     hr(),
     section(null,
-      action('archive', 'Archived Chats', () => openArchived()),
+      action('archive', 'Archived Chats', () => openArchived(m)),
       confirmed('archive', 'Archive All Chats', 'Are you sure?', async () => { const n = await bulkChats('archive_all'); if (n != null) toast(`Archived ${plural(n, 'chat')}`); }),
       confirmed('trash', 'Delete All Chats', 'Are you sure? This cannot be undone.', async () => { const n = await bulkChats('delete_all'); if (n != null) toast(`Deleted ${plural(n, 'chat')}`); })),
     h('div', { class: 'st-help', style: 'margin-top:10px' }, 'Exports are a single JSON file that Import Chats reads back, including tool calls and attached images. Generated images are not part of this export; for everything, use Settings → Account → Backup. Chats are stored in ~/.lumen/webui/chats.'));
 }
 
-async function openArchived() {
+/// `under`: the dialog it was opened from, which a picked chat closes too.
+async function openArchived(under) {
   const q = h('input', { class: 'st-input', type: 'search', placeholder: 'Search Chats' });
   const list = h('div', { class: 'arch-list' });
   let req = 0;
@@ -3011,7 +3102,7 @@ async function openArchived() {
     if (!chats.length) { list.append(h('div', { class: 'st-help', style: 'padding:18px 0;text-align:center' }, needle ? 'No archived chats match.' : 'You have no archived conversations.')); return; }
     list.append(h('div', { class: 'arch-row head' }, h('span', { class: 'grow' }, 'Name'), h('span', { class: 'date' }, 'Created At'), h('span', { style: 'width:68px' })));
     for (const c of chats) list.append(h('div', { class: 'arch-row' },
-      h('a', { class: 'grow', href: '#/c/' + c.id, onclick: () => m.close() }, c.title),
+      h('a', { class: 'grow', href: '#/c/' + c.id, onclick: () => { m.close(); if (under) under.close(); } }, c.title),
       h('span', { class: 'date' }, new Date(c.created).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })),
       h('span', { class: 'arch-btns' },
         h('button', { class: 'icon-btn sm', title: 'Unarchive Chat', 'aria-label': 'Unarchive Chat', html: ICON.unarchive, onclick: async () => { await patchChat(c.id, { archived: false }); draw(); } }),
@@ -3637,7 +3728,7 @@ function skillsTab(el) {
   el.innerHTML = '';
   const listBox = h('div', { class: 'skill-list' }, h('div', { class: 'st-help' }, 'Loading…'));
   const claudeToggle = toggle(skillCache.include_claude, async (on) => {
-    try { await api('/api/skills/settings', { method: 'PUT', body: { include_claude: on } }); await draw(); } catch (e) { toast(e.message, true); }
+    try { await api('/api/skills/settings', { method: 'PUT', body: { include_claude: on } }); await draw(); } catch (e) { toast(e.message, true); return false; }
   });
   const q = h('input', { class: 'st-input', type: 'search', placeholder: 'Search skills', 'aria-label': 'Search skills' });
   const warnBox = h('div');
@@ -3647,7 +3738,7 @@ function skillsTab(el) {
     listBox.innerHTML = '';
     listBox.append(h('div', { class: 'st-help' }, 'Loading…'));
     all = await loadSkills(true);
-    claudeToggle.classList.toggle('on', skillCache.include_claude);
+    claudeToggle.set(skillCache.include_claude);
     q.hidden = all.length < 8;
     paint();
   };
@@ -3691,7 +3782,7 @@ function skillsTab(el) {
           try { await api('/api/skills/' + encodeURIComponent(s.name), { method: 'DELETE' }); toast('Skill deleted'); await draw(); } catch (e) { toast(e.message, true); }
         } }) : null,
         toggle(s.enabled, async (on) => {
-          try { await api('/api/skills/settings', { method: 'PUT', body: { name: s.name, enabled: on } }); s.enabled = on; skillCache.at = 0; paint(); } catch (e) { toast(e.message, true); }
+          try { await api('/api/skills/settings', { method: 'PUT', body: { name: s.name, enabled: on } }); s.enabled = on; skillCache.at = 0; paint(); } catch (e) { toast(e.message, true); return false; }
         })));
     }
   };
@@ -3798,7 +3889,11 @@ function mcpTab(el) {
         h('button', { class: 'icon-btn sm', html: ICON.trash, title: 'Delete', 'aria-label': 'Delete ' + s.name, onclick: async () => {
           if (await confirm2('Remove MCP server?', `Lumen stops “${s.name}” and removes it from ${v.path}.`, 'Remove')) call(`/api/mcp/servers/${enc(s.name)}`, { method: 'DELETE' });
         } }),
-        toggle(on, (x) => call(`/api/mcp/servers/${enc(s.name)}`, { method: 'PUT', body: { config: { ...c, disabled: !x } } }).then(schedule)));
+        toggle(on, async (x) => {
+          const ok = await call(`/api/mcp/servers/${enc(s.name)}`, { method: 'PUT', body: { config: { ...c, disabled: !x } } });
+          schedule();
+          return ok;
+        }));
       card.append(head);
       if (s.error) card.append(h('pre', { class: 'mcp-error' }, s.error));
       if (open.has(s.name)) {
@@ -3881,15 +3976,19 @@ function editMcp(s, after) {
     h('button', { type: 'button', 'data-k': 'stdio', onclick: () => setKind('stdio') }, 'Local (stdio)'),
     h('button', { type: 'button', 'data-k': 'http', onclick: () => setKind('http') }, 'Remote (HTTP)'));
   setKind(kind);
+  // A field nobody touched keeps its value as it is: writing it out and reading it
+  // back would cut a value with line breaks (a private key in env) at the first one.
+  const before = [command.value, env.value, headers.value];
   const m = modal(s ? 'Edit MCP server' : 'Add MCP server', h('form', { onsubmit: async (e) => {
     e.preventDefault();
     const n = name.value.trim();
+    if (!s && (S.mcp || []).some((x) => x.name === n)) { toast(`A server named ${n} already exists`, true); return; }
     const cfg = { disabled: !!c.disabled, disabledTools: c.disabledTools || [] };
     if (kind === 'stdio') {
-      const words = splitArgs(command.value.trim());
-      Object.assign(cfg, { command: words[0] || '', args: words.slice(1), env: kvParse(env.value, '='), cwd: cwd.value.trim() || undefined });
+      const words = c.command && command.value === before[0] ? [c.command, ...(c.args || [])] : splitArgs(command.value.trim());
+      Object.assign(cfg, { command: words[0] || '', args: words.slice(1), env: env.value === before[1] ? c.env || {} : kvParse(env.value, '='), cwd: cwd.value.trim() || undefined });
     } else {
-      Object.assign(cfg, { type: 'http', url: url.value.trim(), headers: kvParse(headers.value, ':') });
+      Object.assign(cfg, { type: 'http', url: url.value.trim(), headers: headers.value === before[2] ? c.headers || {} : kvParse(headers.value, ':') });
     }
     try {
       const nv = await api('/api/mcp/servers/' + encodeURIComponent(n), { method: 'PUT', body: { config: cfg, previous: s ? s.name : null } });
@@ -4107,11 +4206,13 @@ function bind() {
     if (mod && e.shiftKey && !e.altKey && k === 'o') { e.preventDefault(); newChat(); }
     if (mod && e.shiftKey && !e.altKey && k === 's') { e.preventDefault(); document.body.classList.toggle('sb-closed'); }
     if (mod && e.shiftKey && !e.altKey && k === 'e' && S.view === 'chat') { e.preventDefault(); showPanel(!panelOpen()); }
-    if (e.key === 'Escape') {
+    // While an input method is composing, Esc only takes back what it is composing.
+    if (e.key === 'Escape' && !e.isComposing) {
       const menuOpen = $('#menu-root').children.length;
       const top = $('#modal-root').lastElementChild;
       if (menuOpen) $('#menu-root').innerHTML = '';
       else if (top) { if (top.closeModal) top.closeModal(); }
+      else if (e.target.id === 'search' && e.target.value) return; // Esc empties the search box
       else if (!$('#stop').hidden) $('#stop').click();
     }
   });
@@ -4170,7 +4271,9 @@ async function spendingTab(el, m, month = '') {
   const what = selectEl(limit && limit.stop ? 'stop' : 'warn', [['warn', 'Warn'], ['stop', 'Stop']], () => { if (limit) save(limit.dollars, what.value === 'stop'); });
   what.setAttribute('aria-label', 'When the limit is reached');
   amount.onchange = () => {
-    const text = amount.value.trim().replace(/^\$/, '').replace(',', '.');
+    // "1,000" is a thousand, "2,50" two and a half.
+    const written = amount.value.trim().replace(/^\$/, '');
+    const text = /^[1-9]\d{0,2}(,\d{3})+(\.\d*)?$/.test(written) ? written.replace(/,/g, '') : written.replace(',', '.');
     const n = Number(text);
     if (text && !(n > 0)) { toast('Write the limit as a number of dollars, such as 20', true); amount.value = limit ? limit.dollars : ''; return; }
     save(text ? n : null, what.value === 'stop');

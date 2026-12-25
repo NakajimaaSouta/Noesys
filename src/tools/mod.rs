@@ -17,10 +17,11 @@ use crate::types::{Image, ToolSpec};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::SystemTime;
 use crate::agent::Sink;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -32,13 +33,21 @@ pub struct Todo {
 /// Shared, hot-swappable router (the web UI can edit connections).
 pub type RouterHandle = Arc<RwLock<Arc<Router>>>;
 
+/// When a file was written and how long it was, to see whether it has changed since.
+pub type ReadFiles = HashMap<PathBuf, (Option<SystemTime>, u64)>;
+
+fn stamp(p: &Path) -> (Option<SystemTime>, u64) {
+    std::fs::metadata(p).map(|m| (m.modified().ok(), m.len())).unwrap_or_default()
+}
+
 pub struct ToolCtx {
     pub cwd: PathBuf,
     pub config: Arc<Config>,
     pub router: RouterHandle,
     pub perms: Arc<Permissions>,
     pub cancel: Arc<AtomicBool>,
-    pub read_files: Mutex<HashSet<PathBuf>>,
+    /// The files the model has read, as they were then.
+    pub read_files: Mutex<ReadFiles>,
     pub todos: Mutex<Vec<Todo>>,
     /// Records the running reply's file changes for "Revert" (web UI only).
     pub changes: Mutex<Option<crate::changes::Recorder>>,
@@ -94,10 +103,14 @@ impl ToolCtx {
     }
 
     pub fn mark_read(&self, p: &Path) {
-        self.read_files.lock().unwrap().insert(normalize(p));
+        self.read_files.lock().unwrap().insert(normalize(p), stamp(p));
     }
     pub fn was_read(&self, p: &Path) -> bool {
-        self.read_files.lock().unwrap().contains(&normalize(p))
+        self.read_files.lock().unwrap().contains_key(&normalize(p))
+    }
+    /// Read, and nobody has written to it since.
+    pub fn is_as_read(&self, p: &Path) -> bool {
+        self.read_files.lock().unwrap().get(&normalize(p)) == Some(&stamp(p))
     }
 }
 

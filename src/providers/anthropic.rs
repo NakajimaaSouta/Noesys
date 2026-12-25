@@ -5,7 +5,7 @@
 //! - Handles `stop_reason: "refusal"` and opts into server-side fallbacks on
 //!   models that support them.
 
-use super::{check, classify_status, merge_extra, parse_tool_input, sse, Provider, ProviderError};
+use super::{check, classify_status, cut_off, merge_extra, parse_tool_input, sse, Provider, ProviderError};
 use crate::types::{Block, Completion, Event, Message, OnEvent, Request, Role, StopReason, Usage};
 use serde_json::{json, Value};
 use std::sync::atomic::AtomicBool;
@@ -171,6 +171,7 @@ pub async fn complete(
     let mut stop_reason: Option<String> = None;
     let mut refusal_category = String::new();
     let mut served_model = model.to_string();
+    let mut ended = false;
 
     sse::for_each_event(resp, cancel, |ev| {
         let v: Value = match serde_json::from_str(&ev.data) {
@@ -255,7 +256,10 @@ pub async fn complete(
                     usage.output_tokens = o;
                 }
             }
-            "message_stop" => return Ok(false),
+            "message_stop" => {
+                ended = true;
+                return Ok(false);
+            }
             "error" => {
                 let et = v["error"]["type"].as_str().unwrap_or("");
                 let msg = format!("{et}: {}", v["error"]["message"].as_str().unwrap_or(""));
@@ -269,6 +273,9 @@ pub async fn complete(
         Ok(true)
     })
     .await?;
+    if stop_reason.is_none() && !ended {
+        return Err(cut_off());
+    }
 
     let mut blocks = Vec::new();
     for part in parts {

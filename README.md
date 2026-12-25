@@ -127,7 +127,8 @@ trusted_folders = ["C:/work/my-project"]
 
 Provider options: `kind` (`openai` | `anthropic`), `enabled` (default true), `base_url`, `api_key_env` /
 `api_key`, `headers`, `extra_body` (merged into each request), `models` (advertised
-by the gateway), `max_tokens_field`, `timeout_secs`; Anthropic only: `thinking`,
+by the gateway), `max_tokens_field`, `timeout_secs` (the longest silence before
+giving up, default 600; a reply may take longer); Anthropic only: `thinking`,
 `effort`, `api_version`, `server_fallbacks`.
 
 **Context size.** Before a conversation fills 85% of the model's context, Lumen
@@ -245,7 +246,9 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
   fail only without the change prove that it works; tests that pass either way say
   nothing about it. Your files are only read, but the tests run for real, so a database
   they use is the usual one. The copy links `node_modules` and `.venv`, leaves out `.git`
-  and build caches, and can be up to 500 MB. Tests belong in
+  and build caches, and can be up to 500 MB. If a linked workspace package or an editable
+  install leads back to your folder, tests that pass without the change count as unclear:
+  they may have run the changed code. Tests belong in
   their own files, or for Rust in a `#[cfg(test)]` module at the end of the file. Proof
   sees the same changes as *Revert*, those of commands and MCP tools included.
 - **Climb**: use a cheap model, and pay for a strong one only when the work needs it.
@@ -380,7 +383,9 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
     and **Test**, which makes one real search. Each service keeps its own key.
   - *Chats*: import and export all chats (one JSON file, including attached
     images; generated images stay in `~/.lumen/webui/images/`), archived chats,
-    archive all, delete all.
+    archive all, delete all. An imported chat asks at least as often as your default
+    approval mode does; if its folder is missing or on a network share, it starts in
+    the default folder.
   - *Spending*: what the model calls cost, and a monthly limit (see above).
   - *Account*: your name and avatar, the gateway endpoint, sign out (when a key is set).
   - *About*: version, file locations, keyboard shortcuts.
@@ -394,7 +399,9 @@ which sits above `~/.lumen/config.toml` and below a project's `.lumen/config.tom
 (turning off a connection from `config.toml` writes only `enabled = false` there).
 Everything else from the Settings dialog is in `~/.lumen/webui/settings.json`. API
 keys entered in the UI are stored in plain text on this computer; `api_key_env` in
-`config.toml` keeps them out of files. Chats are saved in `~/.lumen/webui/chats/`.
+`config.toml` keeps them out of files. A saved key is only used for the server it was
+saved for: after changing a connection's address to another server you type it again.
+Chats are saved in `~/.lumen/webui/chats/`.
 
 The server listens on 127.0.0.1 by default and rejects requests whose `Host` is not
 local (blocks DNS rebinding) and requests sent by pages of other sites. `LUMEN_HOME`
@@ -414,7 +421,9 @@ multi-line input; Ctrl+C interrupts a running turn.
 | Write / Edit | create, overwrite (after Read), exact-string replace (CRLF-aware) | yes (or `accept-edits`) |
 | Glob / Grep / LS | `.gitignore`-aware search | only outside the workspace |
 | Bash | PowerShell on Windows, bash elsewhere; timeout, output capped | yes |
-| WebFetch | GET + HTML to text | yes |
+| WebFetch | GET + HTML to text; at most 5 MB, follows redirects only within the site | yes |
+| PortScan | open TCP ports of a host, with banners | yes |
+| WebAudit | headers, common files and simple injection checks of your own site | yes |
 | WebSearch | title, URL and snippet of the best results (only when *Settings → Web Search* is on) | yes |
 | TodoWrite | task list | no |
 | Agent | sub-agent with its own context, returns a report | no (its tools still ask) |
@@ -454,7 +463,7 @@ src/
   router.rs          aliases, retries with backoff, fallback chains
   providers/         openai.rs, anthropic.rs (streaming SSE adapters)
   agent.rs           agent loop, system prompt, compaction, sub-agents
-  tools/             fs.rs, shell.rs, web.rs, search.rs, mod.rs (specs + dispatch)
+  tools/             fs.rs, shell.rs, web.rs, search.rs, net.rs, webaudit.rs, mod.rs (specs + dispatch)
   permissions.rs     ask / accept-edits / bypass + allow/deny rules
   changes.rs         copies of changed files, for Revert
   checkpoint.rs      finds what commands and MCP tools changed in a folder

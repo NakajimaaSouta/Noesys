@@ -220,18 +220,26 @@ fn readable(err: &str) -> String {
 }
 
 async fn download(http: &reqwest::Client, url: &str) -> Result<Vec<u8>> {
-    if let Some((_, data)) = parse_data_url(url) {
-        return Ok(B64.decode(data.as_bytes())?);
+    const MAX: usize = 50 * 1024 * 1024;
+    // Not parse_data_url: its limit is for images sent to a model.
+    if let Some((_, data)) = url.strip_prefix("data:").and_then(|u| u.split_once(";base64,")) {
+        if data.len() / 4 * 3 > MAX {
+            bail!("image is too large");
+        }
+        return Ok(B64.decode(data.trim().as_bytes())?);
     }
     if !url.starts_with("https://") && !url.starts_with("http://") {
         bail!("unexpected image URL");
     }
-    let resp = http.get(url).send().await?.error_for_status()?;
-    let bytes = resp.bytes().await?;
-    if bytes.len() > 50 * 1024 * 1024 {
-        bail!("image is too large");
+    let mut resp = http.get(url).send().await?.error_for_status()?;
+    let mut bytes = Vec::new();
+    while let Some(part) = resp.chunk().await? {
+        bytes.extend_from_slice(&part);
+        if bytes.len() > MAX {
+            bail!("image is too large");
+        }
     }
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
 
 // ---------------------------------------------------------------- storage for generated images

@@ -73,6 +73,36 @@ export const pageChecks = {
     deepEqual(blocks, [1, 1]);
   },
 
+  async 'Markdown: asterisks that are not emphasis stay'({ page }) {
+    const r = await page.run(() => ['*.txt and *.md', 'a * b + c * d', '**Use *.txt files**', '**a * b**', '***x***', 'x *y* **z**', '**a *b***', '*see **this***', '*.md and src/**/*.rs', '# C#', '## F# ##']
+      .map((s) => md(s)));
+    deepEqual(r, ['<p>*.txt and *.md</p>', '<p>a * b + c * d</p>', '<p><strong>Use *.txt files</strong></p>', '<p><strong>a * b</strong></p>',
+      '<p><strong><em>x</em></strong></p>', '<p>x <em>y</em> <strong>z</strong></p>',
+      '<p><strong>a <em>b</em></strong></p>', '<p><em>see <strong>this</strong></em></p>', '<p>*.md and src/**/*.rs</p>', '<h1>C#</h1>', '<h2>F#</h2>']);
+  },
+
+  async 'Markdown: tables with pipes in cells, and under a line of text'({ page }) {
+    const r = await page.run(() => ['| a | b |\n|---|---|\n| `x|y` | u\\|v |', 'Results:\n| a | b |\n|---|---|\n| 1 |  |']
+      .map((s) => [...T.html(s).querySelectorAll('p, td')].map((e) => e.textContent)));
+    deepEqual(r, [['x|y', 'u|v'], ['Results:', '1', '']]);
+  },
+
+  async 'Dialogs: Esc and a click beside them keep what is being written'({ page }) {
+    const r = await page.run(() => {
+      const open = () => $('#modal-root').children.length;
+      const outside = () => $('#modal-root').lastElementChild.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+      const esc = (isComposing) => document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', isComposing, bubbles: true }));
+      const ta = h('textarea', {}, 'as saved');
+      modal('t', ta);
+      const seen = [];
+      esc(true); seen.push(open());
+      ta.value = 'changed'; outside(); seen.push(open());
+      ta.value = 'as saved'; outside(); seen.push(open());
+      return seen;
+    });
+    deepEqual(r, [1, 1, 0]);
+  },
+
   async 'Markdown: very deep nesting does not crash'({ page }) {
     const ms = await page.run(() => {
       const t0 = performance.now();
@@ -131,6 +161,25 @@ export const pageChecks = {
     equal(repeated, false);
   },
 
+  async 'The end of a reply keeps the place and the open cards of someone reading'({ page }) {
+    const r = await page.run(async () => {
+      await T.open(await T.chat('#md ' + 'A paragraph\n\n'.repeat(80), { permission_mode: 'bypass' }));
+      const turn = send('#tool LS {} #thenhang');
+      await T.until(() => $('details.tool') && !$('details.tool .run'), 'the result');
+      $('details.tool summary').click();
+      await T.sleep(100);
+      const sc = $('#messages');
+      sc.scrollTop = 50;
+      $('#stop').click();
+      await turn;
+      const r = { top: sc.scrollTop, open: $('details.tool').open };
+      sc.scrollTop = sc.scrollHeight;
+      await send('and now');
+      return { ...r, follows: sc.scrollHeight - sc.scrollTop - sc.clientHeight < 2 };
+    });
+    deepEqual(r, { top: 50, open: true, follows: true });
+  },
+
   async 'Switching away and back follows the running reply'({ page }) {
     const r = await page.run(async () => {
       const other = await T.chat('BBB');
@@ -146,6 +195,31 @@ export const pageChecks = {
       return { clean, complete: /w34/.test(T.thread()), copies: T.thread().split('w10 ').length - 1 };
     });
     deepEqual(r, { clean: true, complete: true, copies: 1 });
+  },
+
+  async 'A running reply and its approval come back when the connection breaks twice'({ page }) {
+    const r = await page.run(async () => {
+      const real = window.fetch;
+      let breaks = 2;
+      window.fetch = async (url, o) => {
+        const res = await real(url, o);
+        if (!breaks || !/\/(send|live)$/.test(url)) return res;
+        breaks--;
+        const reader = res.body.getReader();
+        const lost = T.sleep(400).then(() => { throw new TypeError('network error'); });
+        lost.catch(() => {});
+        return new Response(new ReadableStream({ pull: (c) => Promise.race([reader.read(), lost]).then((x) => (x.done ? c.close() : c.enqueue(x.value))) }), { headers: res.headers });
+      };
+      await T.open(await T.chat('earlier'));
+      send('#tool Bash ' + JSON.stringify({ command: 'echo 1' }));
+      await T.until(() => !breaks, 'the second connection');
+      await T.sleep(2200);
+      const r = { card: !!$('.perm'), errors: document.querySelectorAll('.error-box').length, sent: S.items.filter((x) => x.role === 'user').length };
+      $('#stop').click();
+      await T.until(() => !S.busy, 'the end');
+      return r;
+    });
+    deepEqual(r, { card: true, errors: 0, sent: 2 });
   },
 
   async 'The last chat opened wins over a slower one'({ page }) {
@@ -164,6 +238,45 @@ export const pageChecks = {
       return { lastWins, newChatStays: !S.chat };
     });
     deepEqual(r, { lastWins: true, newChatStays: true });
+  },
+
+  async 'A message sent right after a reply stays on the screen'({ page }) {
+    const r = await page.run(async () => {
+      const id = await T.chat('one');
+      await T.open(id);
+      T.rules.push([new RegExp(`GET /api/chats/${id}$`), { delay: 500 }]);
+      T.submit('two');
+      await T.until(() => /echo: two/.test(T.thread()) && !S.busy, 'the reply to end');
+      T.submit('#tool Bash ' + JSON.stringify({ command: 'echo 1' }));
+      await T.sleep(900); // the chat as it was after the reply has loaded by now
+      const r = { card: !!$('.perm'), sent: S.items.filter((x) => x.role === 'user').length };
+      $('#stop').click();
+      await T.until(() => !S.busy, 'the end');
+      return r;
+    });
+    deepEqual(r, { card: true, sent: 3 });
+  },
+
+  async 'A message written while another chat opens does not go to the one before'({ page }) {
+    const r = await page.run(async () => {
+      const a = await T.chat('AAA'), b = await T.chat('BBB');
+      await T.open(a);
+      T.rules.push([new RegExp(`GET /api/chats/${b}$`), { delay: 500 }]);
+      location.hash = '#/c/' + b;
+      await T.sleep(100);
+      T.submit('for B');
+      const typed = $('#input').value;
+      await T.until(() => S.chat.id === b, 'the other chat');
+      const r = { typed, busy: S.busy, inA: (await api('/api/chats/' + a)).items.length };
+      // Back before the other one has loaded: the first stays.
+      await T.open(a);
+      location.hash = '#/c/' + b;
+      await T.sleep(100);
+      location.hash = '#/c/' + a;
+      await T.sleep(700);
+      return { ...r, stays: S.chat.id === a };
+    });
+    deepEqual(r, { typed: 'for B', busy: false, inA: 2, stays: true });
   },
 
   async 'A slow project page does not replace the chat'({ page }) {
@@ -302,6 +415,26 @@ export const pageChecks = {
     deepEqual(r, { stayed: true, busy: false, sent: true });
   },
 
+  async 'Leaving the chat does not stop a message on its way'({ page }) {
+    const r = await page.run(async () => {
+      const a = await T.chat('AAA'), b = await T.chat('BBB');
+      await T.open(a);
+      T.rules.push([/send$/, { delay: 400 }]);
+      T.submit('from A');
+      await T.sleep(100);
+      await T.open(b);
+      await T.sleep(900);
+      const arrived = (await api('/api/chats/' + a)).items.some((x) => x.text === 'from A');
+      T.rules = [[/send$/, { delay: 400, status: 500 }]];
+      T.submit('refused');
+      await T.sleep(100);
+      await T.open(a);
+      await T.sleep(600);
+      return { arrived, busy: S.busy, typed: $('#input').value };
+    });
+    deepEqual(r, { arrived: true, busy: false, typed: 'refused' });
+  },
+
   async 'A failed send keeps the text and attachments'({ page }) {
     const r = await page.run(async () => {
       await T.open(await T.chat('x'));
@@ -313,6 +446,19 @@ export const pageChecks = {
       return { attachments: S.attachments.length, typed: $('#input').value };
     });
     deepEqual(r, { attachments: 1, typed: 'look' });
+  },
+
+  async 'A failed send keeps what was typed since, too'({ page }) {
+    const typed = await page.run(async () => {
+      await T.open(await T.chat('x'));
+      T.rules.push([/send$/, { delay: 300, status: 500 }]);
+      T.submit('first');
+      await T.sleep(100);
+      $('#input').value = 'second';
+      await T.sleep(700);
+      return $('#input').value;
+    });
+    equal(typed, 'first\n\nsecond');
   },
 
   async 'PDF and Word files are attached as text'({ page }) {
@@ -348,6 +494,34 @@ export const pageChecks = {
       return { left: S.attachments.length, toast: $('#toast').textContent };
     });
     deepEqual(r, { left: 0, toast: '' });
+  },
+
+  async 'Send waits for pictures that are still scaled'({ page }) {
+    const r = await page.run(async () => {
+      const c = document.createElement('canvas');
+      c.width = 3000;
+      c.height = 2000;
+      c.getContext('2d').fillRect(0, 0, 9, 9);
+      const png = await new Promise((done) => c.toBlob(done));
+      const adding = addFiles([1, 2, 3].map((n) => new File([png], n + '.png', { type: 'image/png' })));
+      const early = [...document.querySelectorAll('#attachments .att')].map((e) => e.className);
+      T.submit('what is this?');
+      const held = { busy: S.busy, typed: $('#input').value };
+      await adding;
+      $('#composer').requestSubmit();
+      await T.until(() => S.chat && !S.busy && S.items.length === 2, 'the reply');
+      return { early, held, sent: S.items[0].images.length, left: S.attachments.length };
+    });
+    deepEqual(r, { early: Array(3).fill('att reading'), held: { busy: false, typed: 'what is this?' }, sent: 3, left: 0 });
+  },
+
+  async 'A text file in the old Windows encoding keeps its letters'({ page }) {
+    const texts = await page.run(async () => {
+      const file = (bytes, name) => new File([Uint8Array.from(bytes)], name);
+      await addFiles([file([...'Größe;Köln'].map((c) => c.charCodeAt(0)), 'excel.csv'), file(new TextEncoder().encode('Größe \uFFFD'), 'utf8.txt')]);
+      return S.attachments.map((a) => a.text);
+    });
+    deepEqual(texts, ['Größe;Köln', 'Größe \uFFFD']);
   },
 
   async 'PDF and Word files as project knowledge'({ page, mock }) {
@@ -684,6 +858,19 @@ export const pageChecks = {
     deepEqual(r, { offered: false, error: true });
   },
 
+  async 'A picture stays when making it again fails'({ page }) {
+    const r = await page.run(async () => {
+      await T.open(await T.chat('x'));
+      await generateImage('#imgslow a cat');
+      T.rules.push([/image$/, { status: 502 }]);
+      $('[title=Regenerate]').click();
+      await T.until(() => $('.error-box') && !S.busy, 'the error');
+      await T.sleep(200);
+      return { picture: !!$('.gen-img'), offered: !!$('[title=Regenerate]') };
+    });
+    deepEqual(r, { picture: true, offered: true });
+  },
+
   async 'A running image does not block other chats'({ page }) {
     const r = await page.run(async () => {
       const b = await T.chat('BBB');
@@ -855,6 +1042,143 @@ export const pageChecks = {
     });
     match(text, /Keyboard/);
     ok(!/OpenAI API/.test(text), 'the Connections tab is shown too');
+  },
+
+  async 'Forms: adding a connection does not replace another'({ page, api }) {
+    await api.call('/api/connections/openai', 'PUT', { kind: 'openai', base_url: 'https://example.invalid/v1', api_key: 'sk-page-old', models: [] });
+    try {
+      const r = await page.run(async () => {
+        openSettings('connections');
+        await T.until(() => $('.conn-list'), 'the tab');
+        $('.st-pane [aria-label="Add Connection"]').click();
+        const box = () => $('#modal-root').lastElementChild;
+        const preset = box().querySelector('select');
+        const inputs = () => [...box().querySelectorAll('input.st-input')];
+        const pick = (v) => { preset.value = v; preset.dispatchEvent(new Event('change')); };
+        const name = () => inputs().find((i) => i.placeholder === 'e.g. groq').value;
+        pick('OpenAI'); pick('Groq');
+        const followed = name();
+        pick('OpenAI');
+        T.button('#modal-root .modal-back:last-child', 'Save').click();
+        await T.sleep(500);
+        const openai = (await api('/api/connections')).find((c) => c.name === 'openai');
+        // A model ID typed but not added with + is saved too.
+        pick('Groq');
+        inputs().find((i) => i.placeholder === 'Add a model ID').value = 'typed-model';
+        T.button('#modal-root .modal-back:last-child', 'Save').click();
+        await T.sleep(600);
+        const groq = (await api('/api/connections')).find((c) => c.name === 'groq');
+        return { followed, url: openai.base_url, models: groq && groq.models };
+      });
+      deepEqual(r, { followed: 'groq', url: 'https://example.invalid/v1', models: ['typed-model'] });
+    } finally {
+      await api.call('/api/connections/openai', 'DELETE');
+      await api.call('/api/connections/groq', 'DELETE').catch(() => {});
+    }
+  },
+
+  async 'Forms: the Claude skills switch works on the first click'({ page, api }) {
+    await api.call('/api/skills/settings', 'PUT', { include_claude: true });
+    const r = await page.run(async () => {
+      openSettings('skills');
+      await T.until(() => !/Loading/.test($('.skill-list').innerText), 'the skills');
+      const sw = $('.st-pane .switch');
+      const was = sw.getAttribute('aria-checked');
+      sw.click();
+      await T.sleep(500);
+      return [was, sw.getAttribute('aria-checked'), (await api('/api/skills')).include_claude];
+    });
+    await api.call('/api/skills/settings', 'PUT', { include_claude: true });
+    deepEqual(r, ['true', 'false', false]);
+  },
+
+  async 'Forms: Models Save sends only what was changed'({ page }) {
+    const sent = await page.run(async () => {
+      const bodies = [];
+      const f = window.fetch;
+      window.fetch = (url, o = {}) => { if (o.method === 'PUT' && url === '/api/settings') bodies.push(JSON.parse(o.body)); return f(url, o); };
+      openSettings('models');
+      await T.until(() => T.button('.st-pane', 'Save'), 'the tab');
+      T.button('.st-pane', 'Save').click();
+      await T.until(() => !$('.settings'), 'it to close');
+      openSettings('models');
+      await T.until(() => T.button('.st-pane', 'Save'), 'the tab again');
+      [...document.querySelectorAll('.st-pane .field input')][1].value = 'mock/m2';
+      T.button('.st-pane', 'Save').click();
+      await T.until(() => !$('.settings'), 'it to close');
+      return bodies;
+    });
+    deepEqual(sent, [{ fast_model: 'mock/m2' }]);
+  },
+
+  async 'Forms: typing goes on while a Climb price is saved'({ page, api }) {
+    const r = await page.run(async () => {
+      openSettings('models');
+      await T.until(() => $('.climb-row'), 'the tab');
+      const [input, output] = $('.climb-row').querySelectorAll('input.price');
+      input.focus();
+      input.value = '3';
+      input.dispatchEvent(new Event('change'));
+      output.focus();
+      await T.until(() => !output.isConnected, 'the redraw');
+      return document.activeElement.getAttribute('aria-label');
+    });
+    await api.call('/api/settings', 'PUT', { prices: { 'mock/m1': { input: 1, output: 2 } } });
+    equal(r, 'output price of mock/m1');
+  },
+
+  async 'Forms: numbers with a comma'({ page, api }) {
+    const r = await page.run(async () => {
+      const sizes = ['1,5m', '32,000', '1,5k', '128k'].map(parseTokens);
+      openSettings('spending');
+      await T.until(() => $('.st-input.usd'), 'the tab');
+      const el = $('.st-input.usd');
+      el.value = '1,000';
+      el.dispatchEvent(new Event('change'));
+      await T.until(() => $('.st-input.usd') !== el, 'the limit');
+      return { sizes, limit: (await api('/api/spending/limit')).dollars };
+    });
+    await api.call('/api/spending/limit', 'PUT', { dollars: null });
+    deepEqual(r, { sizes: [1500000, 32000, 1500, 128000], limit: 1000 });
+  },
+
+  async 'Forms: MCP edit keeps multi-line values, Add keeps the other server'({ page, api }) {
+    const env = { KEY: 'line one\nline two' };
+    await api.call('/api/mcp/servers/pagec', 'PUT', { config: { command: 'x', args: ['a b'], env, disabled: true } });
+    try {
+      await page.run(async () => {
+        openSettings('mcp');
+        await T.until(() => $('.mcp-card'), 'the server');
+        $('[aria-label="Edit pagec"]').click();
+        $('#modal-root .modal-back:last-child form').requestSubmit();
+        await T.until(() => $('#modal-root').children.length === 1, 'the save');
+        T.button('.st-pane', 'Add server').click();
+        const form = $('#modal-root .modal-back:last-child form');
+        form.querySelector('input').value = 'pagec';
+        form.querySelectorAll('input')[1].value = 'other';
+        form.requestSubmit();
+        await T.sleep(500);
+      });
+      const s = (await api.call('/api/mcp', 'GET')).value.servers.find((x) => x.name === 'pagec');
+      deepEqual([s.config.command, s.config.env], ['x', env]);
+    } finally {
+      await api.call('/api/mcp/servers/pagec', 'DELETE');
+    }
+  },
+
+  async 'A long project description wraps'({ page, api }) {
+    const description = 'https://example.invalid/' + 'a'.repeat(300);
+    const p = (await api.call('/api/projects', 'POST', { name: 'Wrap', description })).value;
+    try {
+      const over = await page.run(async (id) => {
+        location.hash = '#/p/' + id;
+        await T.until(() => $('.ph-desc'), 'the project');
+        return $('.ph-desc').scrollWidth - $('.ph-desc').clientWidth;
+      }, p.id);
+      ok(over <= 1, over + ' px too wide');
+    } finally {
+      await api.call('/api/projects/' + p.id, 'DELETE');
+    }
   },
 
   async 'MCP arguments survive the edit form'({ page }) {

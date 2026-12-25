@@ -351,7 +351,8 @@ pub fn routes() -> axum::Router<Shared> {
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/ui-settings", get(get_ui_settings).put(put_ui_settings))
         .route("/api/chats-export", get(export_all))
-        .route("/api/chats-import", post(import_chats).layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)))
+        // As large as an export of all chats gets with the images in them.
+        .route("/api/chats-import", post(import_chats).layer(axum::extract::DefaultBodyLimit::max(1024 * 1024 * 1024)))
         .route("/api/chats-bulk", post(bulk_chats))
         .merge(projects::routes())
         .merge(skills::routes())
@@ -389,25 +390,56 @@ async fn get_ui_settings() -> Response {
     Json(read_ui_settings()).into_response()
 }
 
+/// Changes what it is given and keeps the other settings.
 async fn put_ui_settings(Json(v): Json<Value>) -> Response {
-    if !v.is_object() {
+    let Value::Object(changes) = v else {
         return err(StatusCode::BAD_REQUEST, "settings must be a JSON object");
-    }
-    if let Some(p) = v.get("params").filter(|p| !p.is_null()) {
+    };
+    if let Some(p) = changes.get("params").filter(|p| !p.is_null()) {
         if let Err(e) = serde_json::from_value::<crate::types::Params>(p.clone()) {
             return err(StatusCode::BAD_REQUEST, format!("advanced parameters: {e}"));
         }
     }
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(e) = keep_damaged(&ui_settings_path()) {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("settings.json is damaged and could not be copied, so it was left as it is: {e}"));
+    }
+    let mut all = read_ui_settings().as_object().cloned().unwrap_or_default();
+    all.extend(changes);
+    let v = Value::Object(all);
     let data = v.to_string();
     if data.len() > 512 * 1024 {
         return err(StatusCode::PAYLOAD_TOO_LARGE, "settings are too large");
     }
-    static LOCK: Mutex<()> = Mutex::new(());
-    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Err(e) = config::write_file(&ui_settings_path(), &data) {
         return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     Json(v).into_response()
+}
+
+/// A settings file that can't be read counts as empty, and writing it would lose
+/// what is in it: copy it first, without overwriting an earlier copy.
+fn keep_damaged(path: &std::path::Path) -> std::io::Result<()> {
+    let data = match std::fs::read(path) {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if data.trim_ascii().is_empty() || serde_json::from_slice::<Value>(&data).is_ok_and(|v| v.is_object()) {
+        return Ok(());
+    }
+    for n in 1.. {
+        let mut copy = path.as_os_str().to_owned();
+        copy.push(if n == 1 { ".damaged".to_string() } else { format!(".damaged{n}") });
+        match std::fs::read(&copy) {
+            Ok(old) if old == data => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return std::fs::write(&copy, &data),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- storage
@@ -433,7 +465,36 @@ fn save_chat(meta: &ChatMeta, agent: &Agent) -> anyhow::Result<()> {
 }
 
 fn write_chat(file: &ChatFile) -> anyhow::Result<()> {
-    config::write_file(&chat_path(&file.meta.id), serde_json::to_vec(file)?)
+    let path = chat_path(&file.meta.id);
+    config::write_file(&path, serde_json::to_vec(file)?)?;
+    // The file's time and size may look as before.
+    METAS.lock().unwrap_or_else(|e| e.into_inner()).remove(&path);
+    saw_file(&file.meta.id, file_stamp(&file.meta.id));
+    Ok(())
+}
+
+/// The time and size of a chat's file.
+type Stamp = (std::time::SystemTime, u64);
+
+/// The files of chats as this program last read or wrote them. The desktop app and
+/// `lumen serve` can run on the same chats: a file that looks different now was
+/// saved by the other one.
+static SEEN: Mutex<std::collections::BTreeMap<String, Stamp>> = Mutex::new(std::collections::BTreeMap::new());
+
+fn file_stamp(id: &str) -> Option<Stamp> {
+    let m = std::fs::metadata(chat_path(id)).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+fn saw_file(id: &str, stamp: Option<Stamp>) {
+    if let Some(s) = stamp {
+        SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert(id.into(), s);
+    }
+}
+
+fn saved_elsewhere(id: &str) -> bool {
+    let now = file_stamp(id);
+    now.is_some() && now != SEEN.lock().unwrap_or_else(|e| e.into_inner()).get(id).copied()
 }
 
 /// Replace the meta in a chat's file and keep its messages.
@@ -501,18 +562,42 @@ async fn get_chat(st: &Shared, id: &str) -> Result<Arc<ChatHandle>, Response> {
         return Err(err(StatusCode::BAD_REQUEST, "bad chat id"));
     }
     let mut chats = st.chats.lock().await;
-    if let Some(h) = chats.get(id) {
+    let loaded = chats.get(id).cloned();
+    if let Some(h) = loaded.as_ref().filter(|h| h.busy.load(Ordering::SeqCst) || !saved_elsewhere(id)) {
         return Ok(h.clone());
     }
-    let data = std::fs::read(chat_path(id)).map_err(|_| err(StatusCode::NOT_FOUND, "chat not found"))?;
-    let f: ChatFile = serde_json::from_slice(&data).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("corrupt chat: {e}")))?;
-    let cancel = Arc::new(AtomicBool::new(false));
+    let stamp = file_stamp(id); // before reading: a save in between is noticed next time
+    let read = std::fs::read(chat_path(id)).map_err(|_| err(StatusCode::NOT_FOUND, "chat not found"));
+    let parsed = read.and_then(|d| serde_json::from_slice::<ChatFile>(&d).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("corrupt chat: {e}"))));
+    let f = match (parsed, &loaded) {
+        (Ok(f), _) => f,
+        (Err(_), Some(h)) => return Ok(h.clone()),
+        (Err(e), None) => return Err(e),
+    };
+    let cancel = loaded.as_ref().map(|h| h.cancel.clone()).unwrap_or_default();
     let mut agent = build_agent(st, &f.meta, cancel.clone(), f.messages, f.usage);
     agent.last_tps = f.tps;
     agent.turns = f.turns;
     agent.climbs = f.climbs;
-    let h = ChatHandle::new(agent, f.meta, cancel);
-    chats.insert(id.to_string(), h.clone());
+    let h = match loaded {
+        // Go on from what the other program saved, or the next save here would undo it.
+        Some(h) => {
+            match h.agent.try_lock() {
+                Ok(mut a) => {
+                    *a = agent;
+                    *h.meta.lock().unwrap() = f.meta;
+                }
+                Err(_) => return Ok(h.clone()),
+            }
+            h
+        }
+        None => {
+            let h = ChatHandle::new(agent, f.meta, cancel);
+            chats.insert(id.to_string(), h.clone());
+            h
+        }
+    };
+    saw_file(id, stamp);
     Ok(h)
 }
 
@@ -721,7 +806,9 @@ async fn models(State(st): State<Shared>) -> Response {
         let p = p.clone();
         let name = name.clone();
         async move {
-            let live = if p.cfg.resolve_key().is_some() || p.cfg.base_url.contains("127.0.0.1") || p.cfg.base_url.contains("localhost") {
+            // One that names a key it doesn't have would only be refused. Without a
+            // key, as for a server on the network, it can answer.
+            let live = if p.cfg.resolve_key().is_some() || p.cfg.api_key_env.is_none() || p.cfg.base_url.contains("127.0.0.1") || p.cfg.base_url.contains("localhost") {
                 tokio::time::timeout(Duration::from_secs(4), p.list_models()).await.ok().and_then(|r| r.ok()).unwrap_or_default()
             } else {
                 Vec::new()
@@ -866,8 +953,13 @@ async fn put_instructions(Json(b): Json<InstructionsBody>) -> Response {
     if now != b.was {
         return err(StatusCode::CONFLICT, format!("{} was changed meanwhile; open it again", path.display()));
     }
-    if now.is_some() || !b.text.trim().is_empty() {
-        if let Err(e) = std::fs::write(&path, &b.text) {
+    // The page's text box knows only "\n": a file with Windows' line ends keeps them.
+    let text = match &now {
+        Some(t) if t.contains("\r\n") => b.text.replace("\r\n", "\n").replace('\n', "\r\n"),
+        _ => b.text,
+    };
+    if now.is_some() || !text.trim().is_empty() {
+        if let Err(e) = std::fs::write(&path, &text) {
             return err(StatusCode::INTERNAL_SERVER_ERROR, format!("could not save {}: {e}", path.display()));
         }
     }
@@ -944,6 +1036,35 @@ fn each_chat_file(mut f: impl FnMut(&std::path::Path, &[u8])) {
     }
 }
 
+/// What the lists show of each chat file, so that a refresh doesn't read every
+/// file again. None for one that is not a chat.
+static METAS: Mutex<std::collections::BTreeMap<PathBuf, (Stamp, Option<ChatMeta>)>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// Every saved chat, without its messages. A file is read only when its time or
+/// size changed.
+fn chat_metas() -> Vec<ChatMeta> {
+    let mut cache = METAS.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = chats_dir();
+    let mut now = std::collections::BTreeMap::new();
+    for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(stamp) = std::fs::metadata(&p).and_then(|m| Ok((m.modified()?, m.len()))) else { continue };
+        let meta = match cache.remove(&p).filter(|(then, _)| *then == stamp) {
+            Some((_, meta)) => meta,
+            None => {
+                let Ok(data) = std::fs::read(&p) else { continue };
+                serde_json::from_slice(&data).ok()
+            }
+        };
+        now.insert(p, (stamp, meta));
+    }
+    *cache = now; // files that are gone go with the old one
+    cache.values().filter_map(|(_, m)| m.clone()).collect()
+}
+
 /// Is `needle` (lower case) in the chat's title or in what was said? The raw
 /// file would also match field names, image data and escaped characters.
 fn mentions(f: &ChatFile, needle: &str) -> bool {
@@ -956,17 +1077,19 @@ fn mentions(f: &ChatFile, needle: &str) -> bool {
 
 async fn list_chats(Query(q): Query<ListQuery>) -> Response {
     let needle = q.q.trim().to_lowercase();
+    let wanted = |m: &ChatMeta| m.archived == q.archived && (q.project.is_none() || m.project == q.project);
     let mut metas: Vec<ChatMeta> = Vec::new();
-    each_chat_file(|_, data| {
-        if !needle.is_empty() && !serde_json::from_slice::<ChatFile>(data).is_ok_and(|f| mentions(&f, &needle)) {
-            return;
-        }
-        if let Ok(m) = serde_json::from_slice::<ChatMeta>(data) {
-            if m.archived == q.archived && (q.project.is_none() || m.project == q.project) {
-                metas.push(m);
+    if needle.is_empty() {
+        metas = chat_metas().into_iter().filter(wanted).collect();
+    } else {
+        each_chat_file(|_, data| {
+            if let Ok(f) = serde_json::from_slice::<ChatFile>(data) {
+                if wanted(&f.meta) && mentions(&f, &needle) {
+                    metas.push(f.meta);
+                }
             }
-        }
-    });
+        });
+    }
     metas.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.updated.cmp(&a.updated)));
     Json(metas).into_response()
 }
@@ -1559,6 +1682,7 @@ fn rewind(agent: &mut Agent, idx: usize) -> Vec<String> {
 fn start_recording(h: &ChatHandle, agent: &Agent, id: &str, replaces: &[String]) {
     let dir = changes::chat_dir(id);
     let mut r = changes::Recorder::new(&dir);
+    r.root = crate::permissions::real_path(&agent.ctx.cwd);
     if let Err(e) = r.take_over(&dir, replaces) {
         h.emit(json!({"type": "notice", "text": format!("the file changes of the replaced reply can't be reverted any more: {e:#}")}));
     }
@@ -1615,7 +1739,7 @@ async fn run_revert(st: &Shared, id: &str, turn: &str, undo: bool, dry: bool) ->
     if !dry {
         // The model must look at these files again before it edits them.
         let paths = changes::paths(&dir, turn);
-        agent.ctx.read_files.lock().unwrap().retain(|p| !paths.contains(&permissions::real_path(p)));
+        agent.ctx.read_files.lock().unwrap().retain(|p, _| !paths.contains(&permissions::real_path(p)));
     }
     Json(json!({"steps": steps, "changes": changes::view(&dir, turn, &cwd)})).into_response()
 }
@@ -1926,6 +2050,30 @@ fn fence_for(text: &str) -> String {
     "`".repeat(longest.max(2) + 1)
 }
 
+/// `text` with the code block it ends in closed, so that what follows it in a
+/// Markdown file is not code too.
+fn close_fence(text: &str) -> String {
+    let mut open: Option<(usize, char, usize)> = None; // indent, mark, length
+    for line in text.lines() {
+        let body = line.trim_start_matches(' ');
+        let Some(mark @ ('`' | '~')) = body.chars().next() else { continue };
+        let n = body.chars().take_while(|&c| c == mark).count();
+        let (indent, rest) = (line.len() - body.len(), &body[n..]);
+        if n < 3 || indent > 3 {
+            continue;
+        }
+        match open {
+            None if mark == '~' || !rest.contains('`') => open = Some((indent, mark, n)),
+            Some((_, m, len)) if m == mark && n >= len && rest.trim().is_empty() => open = None,
+            _ => {}
+        }
+    }
+    match open {
+        Some((indent, mark, n)) => format!("{}\n{}{}", text.trim_end(), " ".repeat(indent), mark.to_string().repeat(n)),
+        None => text.to_string(),
+    }
+}
+
 async fn export(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -> Response {
     let h = tri!(get_chat(&st, &id).await);
     let meta = h.meta.lock().unwrap().clone();
@@ -1937,7 +2085,7 @@ async fn export(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -> Respo
     for item in transcript(&messages, Vec::new(), &[]) {
         match item {
             Item::User { text, images, .. } => {
-                md.push_str(&format!("## User\n\n{text}\n\n"));
+                md.push_str(&format!("## User\n\n{}\n\n", close_fence(&text)));
                 if !images.is_empty() {
                     md.push_str(&format!("_({} image{} attached)_\n\n", images.len(), if images.len() == 1 { "" } else { "s" }));
                 }
@@ -1947,11 +2095,11 @@ async fn export(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -> Respo
                 md.push_str("## Assistant\n\n");
                 for p in parts {
                     match p {
-                        Part::Text { text } => md.push_str(&format!("{text}\n\n")),
+                        Part::Text { text } => md.push_str(&format!("{}\n\n", close_fence(&text))),
                         Part::Tool { summary, result, is_error, .. } => {
                             md.push_str(&format!("**{}** `{}`\n\n", if is_error { "✗" } else { "●" }, summary));
                             if let Some(r) = result {
-                                let r = clip_chars(&r, 4000);
+                                let r = crate::tools::clip(&r, 4000);
                                 let fence = fence_for(&r);
                                 md.push_str(&format!("{fence}\n{r}\n{fence}\n\n"));
                             }
@@ -1980,17 +2128,35 @@ static SETTINGS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// webui.toml, to change and write back. A file that can't be read is an error:
 /// starting from an empty one would throw away every saved connection.
 fn overrides() -> Result<toml::Table, Response> {
-    config::read_overrides().map_err(|e| err(StatusCode::CONFLICT, format!("{e:#}")))
+    config::read_overrides().map_err(|e| err(StatusCode::CONFLICT, without_quotes(format!("{e:#}"))))
 }
 
 fn valid_name(n: &str) -> bool {
     !n.is_empty() && n.len() <= 40 && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+/// Does a key saved for one address belong at the other? Scheme, host and port
+/// say which server it is; on this computer the port may change.
+fn same_server(saved: &str, url: &str) -> bool {
+    if saved.trim_end_matches('/') == url {
+        return true;
+    }
+    let (Ok(a), Ok(b)) = (reqwest::Url::parse(saved), reqwest::Url::parse(url)) else { return false };
+    let local = |u: &reqwest::Url| matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    a.scheme() == b.scheme() && (local(&a) && local(&b) || a.host_str() == b.host_str() && a.port_or_known_default() == b.port_or_known_default())
+}
+
+/// A TOML error quotes the line it stopped at, which may hold a key: keep the
+/// file, the line number and the reason.
+fn without_quotes(e: String) -> String {
+    let quoted = |l: &&str| l.trim_start().trim_start_matches(|c: char| c.is_ascii_digit()).trim_start().starts_with('|');
+    e.lines().filter(|l| !quoted(l)).collect::<Vec<_>>().join("\n")
+}
+
 /// Save webui.toml and load the result. `note` goes before the reload's error.
 async fn save_overrides(st: &Shared, t: &toml::Table, note: &str) -> Result<(), Response> {
     config::write_overrides(t).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    st.reload().await.map_err(|e| err(StatusCode::BAD_REQUEST, format!("{note}{e:#}")))
+    st.reload().await.map_err(|e| err(StatusCode::BAD_REQUEST, without_quotes(format!("{note}{e:#}"))))
 }
 
 async fn list_connections(State(st): State<Shared>) -> Response {
@@ -2040,6 +2206,11 @@ async fn put_connection(State(st): State<Shared>, UrlPath(name): UrlPath<String>
     }
     let _g = SETTINGS.lock().await;
     let mut t = tri!(overrides());
+    // What is saved for one server is not for another one.
+    let moved = st.config().providers.get(&name).filter(|c| !same_server(&c.base_url, url)).cloned();
+    if moved.as_ref().is_some_and(|c| c.resolve_key().is_some()) && b.api_key.as_deref().is_none_or(|k| k.trim().is_empty()) {
+        return err(StatusCode::BAD_REQUEST, "not saved: the address is a different server, and the saved key is not for it. Type the key again (any word for a server without one)");
+    }
     let providers = t.entry("providers").or_insert_with(|| toml::Value::Table(toml::Table::new()));
     let Some(providers) = providers.as_table_mut() else {
         return err(StatusCode::INTERNAL_SERVER_ERROR, "webui.toml: providers is not a table");
@@ -2048,6 +2219,14 @@ async fn put_connection(State(st): State<Shared>, UrlPath(name): UrlPath<String>
     let Some(entry) = entry.as_table_mut() else {
         return err(StatusCode::INTERNAL_SERVER_ERROR, "webui.toml: provider is not a table");
     };
+    if let Some(old) = moved {
+        let own = entry.remove("headers");
+        let own = own.as_ref().and_then(|h| h.as_table());
+        // Those of config.toml can't be taken away from here.
+        if let Some(h) = old.headers.keys().find(|h| !own.is_some_and(|o| o.contains_key(h.as_str()))) {
+            return err(StatusCode::BAD_REQUEST, format!("not saved: this connection sends the header {h}, which would go to the new server too. Add a new connection for that server, or change this one in config.toml"));
+        }
+    }
     entry.insert("kind".into(), toml::Value::String(b.kind));
     entry.insert("base_url".into(), toml::Value::String(url.to_string()));
     if let Some(k) = b.api_key.filter(|k| !k.trim().is_empty()) {
@@ -2249,6 +2428,15 @@ async fn set_connection_enabled(State(st): State<Shared>, UrlPath(name): UrlPath
         }
     }
     tri!(save_overrides(&st, &t, "").await);
+    // config.toml itself turns it off: only saying the opposite here helps.
+    if b.enabled && st.router().providers.get(&name).is_some_and(|p| !p.cfg.enabled) {
+        let table = || toml::Value::Table(toml::Table::new());
+        let providers = t.entry("providers").or_insert_with(table).as_table_mut();
+        if let Some(entry) = providers.and_then(|p| p.entry(name).or_insert_with(table).as_table_mut()) {
+            entry.insert("enabled".into(), toml::Value::Boolean(true));
+        }
+        tri!(save_overrides(&st, &t, "").await);
+    }
     Json(json!({"ok": true})).into_response()
 }
 
@@ -2282,9 +2470,18 @@ async fn verify_connection(State(st): State<Shared>, Json(b): Json<VerifyBody>) 
     let Ok(kind) = serde_json::from_value::<config::ProviderKind>(fresh["kind"].clone()) else {
         return err(StatusCode::BAD_REQUEST, "kind must be openai or anthropic");
     };
+    let typed = b.api_key.filter(|k| !k.trim().is_empty());
+    // What is saved for one server is not sent to another one.
+    if !same_server(&cfg.base_url, &url) {
+        if typed.is_none() && cfg.resolve_key().is_some() {
+            return Json(json!({"ok": false, "error": "the saved key was not sent, because the address is a different server: type the key again to test it"})).into_response();
+        }
+        (cfg.api_key, cfg.api_key_env) = (None, None);
+        cfg.headers.clear();
+    }
     cfg.kind = kind;
     cfg.base_url = url;
-    if let Some(k) = b.api_key.filter(|k| !k.trim().is_empty()) {
+    if let Some(k) = typed {
         cfg.api_key = Some(k.trim().to_string());
     }
     let name = b.name.unwrap_or_else(|| "verify".into());
@@ -2315,6 +2512,33 @@ async fn export_all() -> Response {
         .into_response()
 }
 
+/// An imported file can come from anyone: it can make its chat ask more often than
+/// the user's other chats do, not less.
+fn imported_mode(mode: &str, cfg: &config::Config) -> String {
+    use config::PermissionMode::*;
+    let own = &cfg.permissions.mode;
+    match permissions::parse_mode(mode) {
+        Some(Ask) => mode.to_string(),
+        Some(AcceptEdits) if *own != Ask => mode.to_string(),
+        _ => permissions::mode_name(own).to_string(),
+    }
+}
+
+/// The folder of an imported chat, if this computer has it. A network path is not
+/// even looked at: Windows would sign in to the server that the file names.
+fn imported_dir(cwd: &str) -> Option<String> {
+    use std::path::{Component, Path, Prefix};
+    let path = Path::new(cwd.trim());
+    let local = match path.components().next()? {
+        Component::Prefix(p) => matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)),
+        _ => true,
+    };
+    if !local || !path.is_absolute() {
+        return None;
+    }
+    check_dir(cwd).ok()
+}
+
 /// Import chats exported by lumen (an array, or {"chats": [...]}). Each gets a
 /// new id, so importing twice makes copies rather than overwriting.
 async fn import_chats(State(st): State<Shared>, Json(v): Json<Value>) -> Response {
@@ -2342,20 +2566,12 @@ async fn import_chats(State(st): State<Shared>, Json(v): Json<Value>) -> Respons
         if f.meta.mode != "chat" {
             f.meta.mode = "agent".into();
         }
-        // An imported file must not bring "never ask" along.
-        f.meta.permission_mode = without_bypass(&f.meta.permission_mode, &cfg);
-        if !std::path::Path::new(&f.meta.cwd).is_dir() {
-            f.meta.cwd = st.cwd.display().to_string();
-        }
+        f.meta.permission_mode = imported_mode(&f.meta.permission_mode, &cfg);
+        f.meta.cwd = imported_dir(&f.meta.cwd).unwrap_or_else(|| st.cwd.display().to_string());
         if f.meta.project.as_deref().is_some_and(|p| projects::load(p).is_none()) {
             f.meta.project = None;
         }
-        let write = || -> anyhow::Result<()> {
-            std::fs::create_dir_all(chats_dir())?;
-            std::fs::write(chat_path(&f.meta.id), serde_json::to_vec(&f)?)?;
-            Ok(())
-        };
-        match write() {
+        match write_chat(&f) {
             Ok(()) => imported += 1,
             Err(_) => skipped += 1,
         }
@@ -2406,7 +2622,7 @@ async fn bulk_chats(State(st): State<Shared>, Json(b): Json<BulkBody>) -> Respon
                 let saved = match chats.get(&f.meta.id) {
                     // Loaded: a turn may be saving it right now.
                     Some(h) => h.persist(None).is_ok(),
-                    None => serde_json::to_vec(&f).ok().and_then(|d| std::fs::write(p, d).ok()).is_some(),
+                    None => serde_json::to_vec(&f).ok().and_then(|d| config::write_file(p, d).ok()).is_some(),
                 };
                 if saved {
                     count += 1;
@@ -2469,6 +2685,56 @@ mod tests {
     fn a_branch_cannot_end_at_the_summary() {
         let chat = [Message::user_text(format!("{COMPACT_MARKER}\n\nx")), Message::assistant_text("Understood."), Message::user_text("go on")];
         assert_eq!((0..3).map(|i| copy(&chat, i).is_some()).collect::<Vec<_>>(), [false, false, true]);
+    }
+
+    #[test]
+    fn an_imported_chat_brings_no_permissions_along() {
+        let mut cfg: config::Config = toml::from_str(config::SAMPLE_CONFIG).unwrap();
+        let mut modes = |own: &str| {
+            cfg.permissions.mode = permissions::parse_mode(own).unwrap();
+            ["ask", "accept-edits", "bypass", "?"].map(|m| imported_mode(m, &cfg))
+        };
+        assert_eq!(modes("ask"), ["ask", "ask", "ask", "ask"]);
+        assert_eq!(modes("accept-edits"), ["ask", "accept-edits", "accept-edits", "accept-edits"]);
+        assert_eq!(modes("bypass"), ["ask", "accept-edits", "bypass", "bypass"]);
+    }
+
+    #[test]
+    fn an_imported_chat_works_in_a_folder_of_this_computer() {
+        let here = check_dir(&std::env::temp_dir().display().to_string()).unwrap();
+        assert_eq!(imported_dir(&here), Some(here.clone()));
+        for other in ["", ".", "C:", r"\\127.0.0.1\C$", "//127.0.0.1/C$", r"\\?\UNC\127.0.0.1\C$", r"\\.\C:\", r"C:\not\here"] {
+            assert_eq!(imported_dir(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_saved_key_stays_with_its_server() {
+        let saved = "https://api.example.com/v1";
+        assert!(same_server(saved, "https://api.example.com/v2"));
+        assert!(same_server(saved, "https://API.example.com:443/v1"));
+        for other in ["http://api.example.com/v1", "https://example.com/v1", "https://api.example.com:8443/v1", "https://api.example.com.evil.test/v1"] {
+            assert!(!same_server(saved, other), "{other}");
+        }
+        assert!(same_server("http://127.0.0.1:11434/v1", "http://localhost:8080/v1"));
+        assert!(!same_server("http://127.0.0.1:11434/v1", "http://192.168.0.2:11434/v1"));
+    }
+
+    #[test]
+    fn a_toml_error_does_not_repeat_the_line() {
+        let e = toml::from_str::<toml::Table>("a = 1\napi_key = \"sk-secret\n").unwrap_err();
+        let shown = without_quotes(format!("webui.toml is not valid TOML: {e}"));
+        assert!(!shown.contains("sk-secret"), "{shown}");
+        assert!(shown.contains("webui.toml") && shown.contains("line 2") && shown.lines().count() > 1, "{shown}");
+    }
+
+    #[test]
+    fn a_code_block_left_open_is_closed() {
+        assert_eq!(close_fence("a\n```rs\nfn f() {"), "a\n```rs\nfn f() {\n```");
+        assert_eq!(close_fence("1. x\n  ~~~~\n  ~~~\n"), "1. x\n  ~~~~\n  ~~~\n  ~~~~");
+        for closed in ["```\nx\n```", "````md\n```\n````", "say ``` to start", "```inline``` code"] {
+            assert_eq!(close_fence(closed), closed);
+        }
     }
 
     #[test]

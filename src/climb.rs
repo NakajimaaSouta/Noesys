@@ -56,14 +56,15 @@ pub fn undated(id: &str) -> &str {
 /// The list price of a Claude model, December 2026.
 fn claude_price(id: &str) -> Option<Price> {
     let (input, output, cached) = match undated(id) {
-        "claude-fable-5-2" => (8.0, 40.0, 0.2),
-        "claude-fable-5-1" => (10.0, 50.0, 0.25),
-        "claude-fable-5" => (10.0, 50.0, 1.0),
+        "claude-fable-5-2" | "claude-mythos-5-2" => (8.0, 40.0, 0.2),
+        "claude-fable-5-1" | "claude-mythos-5-1" => (10.0, 50.0, 0.25),
+        "claude-fable-5" | "claude-mythos-5" => (10.0, 50.0, 1.0),
         "claude-opus-5-6" | "claude-opus-5-5" => (4.0, 20.0, 0.2),
         "claude-opus-5" | "claude-opus-4-8" | "claude-opus-4-7" | "claude-opus-4-6" | "claude-opus-4-5" => (5.0, 25.0, 0.5),
         "claude-sonnet-5-6" | "claude-sonnet-5-5" => (2.0, 10.0, 0.1),
         "claude-sonnet-5" => (2.0, 10.0, 0.2),
-        "claude-sonnet-4-6" | "claude-sonnet-4-5" => (3.0, 15.0, 0.3),
+        "claude-opus-4-1" | "claude-opus-4" => (15.0, 75.0, 1.5),
+        "claude-sonnet-4-6" | "claude-sonnet-4-5" | "claude-sonnet-4" => (3.0, 15.0, 0.3),
         "claude-haiku-5-5" => (0.1, 0.5, 0.01),
         "claude-haiku-4-5" => (1.0, 5.0, 0.1),
         _ => return None,
@@ -176,10 +177,13 @@ impl Verdict {
 
 /// The tests never ran, which says nothing about the change.
 fn could_not_start(output: &str) -> bool {
+    static RAN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)^test result: |\b[1-9]\d* (?:tests? )?(?:passed|failed|passing|failing)\b|^Ran [1-9]\d* tests?\b|^(?:--- )?FAIL\b|^not ok\b").expect("valid pattern")
+    });
     static MISSING: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)is not recognized as |command not found|No module named '?(?:pytest|unittest|nose)\b|Missing script: |could not find `Cargo\.toml`").expect("valid pattern")
     });
-    MISSING.is_match(output)
+    MISSING.is_match(output) && !RAN.is_match(output)
 }
 
 /// Does the reply that just ended work? Runs the project's tests, with the usual
@@ -291,6 +295,9 @@ mod tests {
         near(cost(&r, "small", &[call(1_000_000, 0, 0, 9)]), 0.0);
         assert_eq!(cost(&r, "far/unknown", &[call(1, 0, 0, 1)]), None);
         near(cost(&r, "claude/claude-opus-5-5-20261101", &[call(1_000_000, 0, 0, 0)]), 4.0);
+        near(cost(&r, "claude/claude-mythos-5-2", &[call(1_000_000, 0, 0, 1_000_000)]), 48.0);
+        near(cost(&r, "claude/claude-opus-4-1-20250805", &[call(1_000_000, 0, 0, 1_000_000)]), 90.0);
+        near(cost(&r, "claude/claude-sonnet-4-20250514", &[call(1_000_000, 0, 0, 1_000_000)]), 18.0);
         // Each call is priced by its own length.
         let haiku = "claude/claude-haiku-5-5";
         near(cost(&r, haiku, &[call(100_000, 0, 0, 0), call(100_001, 0, 0, 0)]), 0.01 + 0.0500005);
@@ -317,5 +324,9 @@ mod tests {
         assert!(could_not_start("/usr/bin/python: No module named pytest"));
         assert!(!could_not_start("ModuleNotFoundError: No module named 'shop.cart'"));
         assert!(!could_not_start("AssertionError: 1 != 2"));
+        // Tests that ran and failed may well print such words.
+        assert!(!could_not_start("sh: foo: command not found\ntest result: FAILED. 0 passed; 1 failed"));
+        assert!(!could_not_start("'x' is not recognized as a command\n==== 2 failed, 5 passed in 1s ===="));
+        assert!(!could_not_start("bash: rg: command not found\nTests:       1 failed, 1 total"));
     }
 }

@@ -1,6 +1,6 @@
 //! OpenAI-compatible Chat Completions adapter (streaming + function tools).
 
-use super::{check, classify_status, merge_extra, new_id, parse_tool_input, sse, Provider, ProviderError};
+use super::{check, classify_status, cut_off, merge_extra, new_id, parse_tool_input, sse, Provider, ProviderError};
 use crate::types::{Block, Completion, Event, Message, OnEvent, Request, Role, StopReason, Usage};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -153,9 +153,11 @@ pub async fn complete(
     let mut calls: BTreeMap<u64, PartialCall> = BTreeMap::new();
     let mut finish: Option<String> = None;
     let mut usage = Usage::default();
+    let mut done = false;
 
     sse::for_each_event(resp, cancel, |ev| {
         if ev.data.trim() == "[DONE]" {
+            done = true;
             return Ok(false);
         }
         let v: Value = match serde_json::from_str(&ev.data) {
@@ -212,6 +214,9 @@ pub async fn complete(
         Ok(true)
     })
     .await?;
+    if finish.is_none() && !done {
+        return Err(cut_off());
+    }
 
     let mut blocks = Vec::new();
     if !text.is_empty() {

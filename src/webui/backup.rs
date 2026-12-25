@@ -47,15 +47,20 @@ async fn upload(State(st): State<Shared>, body: axum::body::Bytes) -> Response {
     }
     let data = body.to_vec();
     let result = tokio::task::spawn_blocking(move || crate::backup::restore(&data)).await;
+    drop(chats);
     let (sum, safety) = match result {
         Ok(Ok(r)) => r,
-        Ok(Err(e)) => return err(StatusCode::BAD_REQUEST, format!("{e:#}")),
+        Ok(Err(e)) => {
+            // It may have stopped half-way: go by what is on disk now.
+            let _ = st.reload().await;
+            crate::mcp::sync(&st.config().env);
+            return err(StatusCode::BAD_REQUEST, format!("{e:#}"));
+        }
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
-    drop(chats);
     let mut warning = None;
     if let Err(e) = st.reload().await {
-        warning = Some(format!("restored, but the configuration has a problem: {e:#}"));
+        warning = Some(without_quotes(format!("restored, but the configuration has a problem: {e:#}")));
     }
     crate::mcp::sync(&st.config().env);
     Json(json!({

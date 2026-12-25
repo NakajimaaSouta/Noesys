@@ -154,6 +154,8 @@ pub struct Recorder {
     running: Vec<Arc<Checkpoint>>,
     /// What can't be reverted.
     problems: Vec<String>,
+    /// The chat's folder; empty when not told.
+    pub root: PathBuf,
 }
 
 /// What the files touched so far look like; None for one that doesn't exist.
@@ -171,7 +173,7 @@ fn fingerprint(content: &Option<Vec<u8>>) -> Option<u64> {
 impl Recorder {
     pub fn new(chat_dir: &Path) -> Self {
         let id = crate::providers::new_id("t");
-        Recorder { dir: chat_dir.join(&id), id, files: Vec::new(), runs: Vec::new(), failure: String::new(), running: Vec::new(), problems: Vec::new() }
+        Recorder { dir: chat_dir.join(&id), id, files: Vec::new(), runs: Vec::new(), failure: String::new(), running: Vec::new(), problems: Vec::new(), root: PathBuf::new() }
     }
 
     pub fn state(&self) -> State {
@@ -325,7 +327,7 @@ impl Recorder {
         if !changed {
             return None;
         }
-        Some((Proof::new(self.checks(&changes), &changes, "")?, self.failure.clone()))
+        Some((self.proof(changes, "")?, self.failure.clone()))
     }
 
     /// The file as the running reply found it.
@@ -390,7 +392,7 @@ impl Recorder {
         }
         if !files.is_empty() {
             let mut record = Record { files, proof: None };
-            record.proof = record.contents(&self.dir).ok().and_then(|c| Proof::new(self.checks(&c), &c, said));
+            record.proof = record.contents(&self.dir).ok().and_then(|c| self.proof(c, said));
             match save(&self.dir, &record) {
                 Ok(()) => return (Some(self.id), problems),
                 Err(e) => problems.push(format!("the file changes of this reply can't be reverted: {e:#}")),
@@ -398,6 +400,17 @@ impl Recorder {
         }
         let _ = std::fs::remove_dir_all(&self.dir);
         (None, problems)
+    }
+
+    fn proof(&self, mut changes: Vec<Change>, said: &str) -> Option<Proof> {
+        let runs = self.checks(&changes);
+        // A folder called tests above the chat's own says nothing about a file.
+        for c in &mut changes {
+            if let Ok(inside) = c.path.strip_prefix(&self.root) {
+                c.path = inside.to_path_buf();
+            }
+        }
+        Proof::new(runs, &changes, said)
     }
 
     /// The checks that ran. One is stale when a file looks different now.
@@ -946,6 +959,21 @@ mod tests {
         let id = r.finish("All tests pass.").0.unwrap();
         let v = view(&chat, &id, &ws).unwrap().proof.unwrap();
         assert_eq!((v.status, v.proof.claims.len()), ("stale", 1));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn folders_above_the_chat_do_not_make_tests() {
+        let (base, chat, _) = setup("under-tests");
+        let ws = real_path(&base).join("tests").join("app");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.py"), "assert ready\n").unwrap();
+        let mut r = Recorder::new(&chat);
+        r.root = ws.clone();
+        r.touch(&ws.join("a.py")).unwrap();
+        std::fs::write(ws.join("a.py"), "x = 1\n").unwrap();
+        let id = r.finish("").0.unwrap();
+        assert_eq!(view(&chat, &id, &ws).unwrap().proof.unwrap().proof.warnings, Vec::<String>::new());
         let _ = std::fs::remove_dir_all(base);
     }
 

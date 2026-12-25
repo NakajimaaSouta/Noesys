@@ -6,9 +6,9 @@
 
 use super::{ToolCtx, ToolOutput, clip};
 use anyhow::{anyhow, bail, Result};
-use futures_util::future::join_all;
+use futures_util::future::{join_all, select_ok};
 use serde_json::{json, Value};
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 
@@ -42,7 +42,7 @@ fn parse_ports(spec: &str) -> Result<Vec<u16>> {
         } else if let Some(p) = NAMES.iter().find(|(n, _)| *n == part.to_ascii_lowercase()).map(|(_, p)| *p) {
             out.push(p);
         } else {
-            out.push(part.parse()?);
+            out.push(part.parse().map_err(|_| anyhow!("`{part}` is not a port"))?);
         }
     }
     out.sort_unstable();
@@ -58,10 +58,12 @@ fn parse_ports(spec: &str) -> Result<Vec<u16>> {
 
 /// An open port: its banner (whatever the service sends first), and on web
 /// ports an HTTP status and page title.
-async fn probe(host: &str, port: u16, timeout: Duration) -> Option<Value> {
-    // The connect itself decides whether the port is open.
-    let stream = match tokio::time::timeout(timeout, tokio::net::TcpStream::connect((host, port))).await {
-        Ok(Ok(s)) => s,
+async fn probe(host: &str, ips: &[IpAddr], port: u16, timeout: Duration) -> Option<Value> {
+    // The connect itself decides whether the port is open. A name can stand for several
+    // addresses (localhost: ::1 and 127.0.0.1), and a service may listen on only one.
+    let connects = ips.iter().map(|ip| Box::pin(tokio::net::TcpStream::connect((*ip, port))));
+    let stream = match tokio::time::timeout(timeout, select_ok(connects)).await {
+        Ok(Ok((s, _))) => s,
         _ => return None,
     };
     let mut out = json!({"port": port, "open": true});
@@ -82,15 +84,18 @@ async fn probe(host: &str, port: u16, timeout: Duration) -> Option<Value> {
         let client = reqwest::Client::builder()
             .timeout(timeout)
             .user_agent(concat!("lumen/", env!("CARGO_PKG_VERSION")))
+            // What this port says, not another host or port.
+            .redirect(reqwest::redirect::Policy::custom(|a| {
+                let here = a.previous().first().is_some_and(|first| first.origin() == a.url().origin());
+                if here && a.previous().len() < 5 { a.follow() } else { a.stop() }
+            }))
             .danger_accept_invalid_certs(true) // scanning self-signed servers is the point
             .build();
         if let Ok(client) = client {
             if let Ok(resp) = client.get(&url).send().await {
                 out["http_status"] = json!(resp.status().as_u16());
-                if let Ok(body) = resp.text().await {
-                    if let Some(title) = html_title(&body) {
-                        out["http_title"] = json!(title);
-                    }
+                if let Some(title) = html_title(&start_of(resp).await) {
+                    out["http_title"] = json!(title);
                 }
             }
         }
@@ -98,7 +103,19 @@ async fn probe(host: &str, port: u16, timeout: Duration) -> Option<Value> {
     Some(out)
 }
 
-fn html_title(body: &str) -> Option<String> {
+/// The part of a page with its title: what a port sends may have no end.
+async fn start_of(mut resp: reqwest::Response) -> String {
+    const ENOUGH: usize = 64 * 1024;
+    let mut bytes = Vec::new();
+    while bytes.len() < ENOUGH {
+        let Ok(Some(chunk)) = resp.chunk().await else { break };
+        bytes.extend_from_slice(&chunk);
+    }
+    bytes.truncate(ENOUGH);
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+pub(super) fn html_title(body: &str) -> Option<String> {
     let lower = body.to_ascii_lowercase();
     // Find the tag first, so a "<title" mention inside text is not mistaken for it.
     let start = lower.find("<title")? + "<title".len();
@@ -139,9 +156,10 @@ pub async fn scan(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
     if target.contains("://") || target.contains('/') {
         bail!("`host` is a hostname or IP, not a URL — give just the host");
     }
-    let ports: Vec<u16> = match input["ports"].as_str() {
-        Some(spec) if !spec.trim().is_empty() => parse_ports(spec)?,
-        _ => DEFAULT_PORTS.to_vec(),
+    let ports: Vec<u16> = match &input["ports"] {
+        Value::String(spec) if !spec.trim().is_empty() => parse_ports(spec)?,
+        Value::Null | Value::String(_) => DEFAULT_PORTS.to_vec(),
+        other => bail!("`ports` must be text such as \"80,443\", not {other}"),
     };
     // Resolve first so a bad name fails fast with a clear message. A literal IP
     // needs no lookup; a name gets at most 8 addresses.
@@ -149,7 +167,7 @@ pub async fn scan(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
         Ok(ip) => vec![SocketAddr::new(ip, 0)],
         Err(_) => tokio::task::spawn_blocking({
             let target = target.to_string();
-            move || target.to_socket_addrs().map(|a| a.take(8).collect::<Vec<_>>())
+            move || (target.as_str(), 0).to_socket_addrs().map(|a| a.take(8).collect::<Vec<_>>())
         })
         .await
         .map_err(|e| anyhow!(e))?
@@ -158,12 +176,14 @@ pub async fn scan(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
     let Some(first) = addrs.first() else {
         bail!("`{target}` has no addresses");
     };
+    let ips: Vec<IpAddr> = addrs.iter().map(SocketAddr::ip).collect();
     let timeout = Duration::from_millis(input["timeout_ms"].as_u64().unwrap_or(1500).clamp(200, 10_000));
     let started = Instant::now();
     let mut open = Vec::new();
-    // Scan at most 64 ports at a time so a big range does not exhaust file handles.
-    for chunk in ports.chunks(64) {
-        let futures = chunk.iter().map(|&port| probe(target, port, timeout));
+    // Scan at most 64 ports at a time so a big range does not exhaust file handles, and
+    // fewer when a name stands for many addresses: each is tried at the same time.
+    for chunk in ports.chunks((128 / ips.len()).clamp(1, 64)) {
+        let futures = chunk.iter().map(|&port| probe(target, &ips, port, timeout));
         open.extend(join_all(futures).await.into_iter().flatten());
     }
     let secs = started.elapsed().as_secs_f32();
@@ -190,4 +210,21 @@ pub async fn scan(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
     }
     let _ = ctx; // the tool only reads the network; no workspace state needed
     Ok(ToolOutput::ok(clip(&out, 20_000)))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn scans_a_host_by_its_name() {
+    let (ctx, dir) = super::test_ctx("scan");
+    // "localhost" is ::1 too, where nothing listens.
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    let out = scan(&ctx, &json!({"host": "localhost", "ports": port.to_string()})).await.unwrap().content;
+    assert!(out.contains(&format!("{port}/tcp  open")), "{out}");
+    // What was not understood must not look like closed ports.
+    assert!(scan(&ctx, &json!({"host": format!("localhost:{port}"), "ports": port.to_string()})).await.is_err());
+    assert!(scan(&ctx, &json!({"host": "127.0.0.1", "ports": port})).await.is_err());
+    let e = scan(&ctx, &json!({"host": "127.0.0.1", "ports": "80,mongodb"})).await.err().expect("an error");
+    assert!(e.to_string().contains("mongodb"), "{e}");
+    let _ = std::fs::remove_dir_all(dir);
 }

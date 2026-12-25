@@ -99,8 +99,7 @@ async fn create(Json(b): Json<SkillBody>) -> Response {
 
 /// The skill in ~/.lumen/skills with this name, if there is one.
 fn user_skill(name: &str) -> Option<PathBuf> {
-    let dir = sk::user_dir().join(name);
-    (sk::valid_name(name) && dir.join("SKILL.md").is_file()).then_some(dir)
+    sk::user_skill_dir(name)
 }
 
 async fn update(UrlPath(name): UrlPath<String>, Json(b): Json<SkillBody>) -> Response {

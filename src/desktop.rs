@@ -16,30 +16,67 @@ fn data_dir() -> PathBuf {
     config::home_dir().join("desktop")
 }
 
-/// Bind the app's server. If another Lumen app already serves the port, reuse it
-/// (a second window); if something else holds it, take any free port.
-async fn listen() -> Result<(Option<tokio::net::TcpListener>, u16)> {
-    match tokio::net::TcpListener::bind(("127.0.0.1", APP_PORT)).await {
-        Ok(l) => Ok((Some(l), APP_PORT)),
-        Err(_) => {
-            let url = format!("http://127.0.0.1:{APP_PORT}/health");
+/// Held for as long as this data folder's app runs, so None means it is open
+/// already. The system frees it when the app ends, however that happens.
+fn lock(dir: &std::path::Path) -> Option<std::fs::File> {
+    let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(dir.join("app.lock")).ok()?;
+    file.try_lock().ok()?;
+    Some(file)
+}
+
+/// Bind the app's server. If this user's app is running, reuse its server (a
+/// second window). Another user's Lumen or another program on the port is never
+/// shown: then take any free port.
+async fn listen(dir: &std::path::Path, preferred: u16) -> Result<(Option<tokio::net::TcpListener>, u16, Option<std::fs::File>)> {
+    std::fs::create_dir_all(dir)?;
+    let lock = lock(dir);
+    let port_file = dir.join("port");
+    if lock.is_none() {
+        if let Some(port) = std::fs::read_to_string(&port_file).ok().and_then(|p| p.parse::<u16>().ok()) {
             let ours = async {
-                let r = reqwest::Client::new().get(&url).timeout(std::time::Duration::from_secs(2)).send().await.ok()?;
+                let client = reqwest::Client::builder().no_proxy().build().ok()?;
+                let r = client.get(format!("http://127.0.0.1:{port}/health")).timeout(std::time::Duration::from_secs(2)).send().await.ok()?;
                 let v: serde_json::Value = r.json().await.ok()?;
                 (v["app"] == "lumen").then_some(())
             };
             if ours.await.is_some() {
-                return Ok((None, APP_PORT));
+                return Ok((None, port, None));
             }
-            let l = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
-            let port = l.local_addr()?.port();
-            Ok((Some(l), port))
         }
     }
+    let l = match tokio::net::TcpListener::bind(("127.0.0.1", preferred)).await {
+        Ok(l) => l,
+        Err(_) => tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?,
+    };
+    let port = l.local_addr()?.port();
+    if lock.is_some() {
+        std::fs::write(port_file, port.to_string())?;
+    }
+    Ok((Some(l), port, lock))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_stranger_on_the_port_is_not_shown() {
+    let dir = std::env::temp_dir().join(format!("lumen-test-app-{}", std::process::id()));
+    // Somebody else's Lumen holds the preferred port and says it is Lumen.
+    let other = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let taken = other.local_addr().unwrap().port();
+    let health = axum::Router::new().route("/health", axum::routing::get(|| async { r#"{"app":"lumen"}"# }));
+    tokio::spawn(async move { axum::serve(other, health).await });
+    let (first, port, lock) = listen(&dir, taken).await.unwrap();
+    assert!(first.is_some() && lock.is_some() && port != taken);
+    // Our own app is shown again, on whatever port it got.
+    let health = axum::Router::new().route("/health", axum::routing::get(|| async { r#"{"app":"lumen"}"# }));
+    tokio::spawn(async move { axum::serve(first.unwrap(), health).await });
+    let (second, again, _) = listen(&dir, taken).await.unwrap();
+    assert!(second.is_none() && again == port);
+    drop(lock);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 pub async fn run(config: Arc<Config>, router: Arc<Router>, cwd: PathBuf, explicit_config: Option<PathBuf>) -> Result<()> {
-    let (listener, port) = listen().await?;
+    let (listener, port, _lock) = listen(&data_dir(), APP_PORT).await?;
     if let Some(listener) = listener {
         let app = crate::server::build_app(config.clone(), router, cwd, explicit_config);
         tokio::spawn(async move {
@@ -126,6 +163,24 @@ mod window {
         let _ = std::fs::write(placement_path(), serde_json::to_vec(&p).unwrap_or_default());
     }
 
+    /// Would a window there show enough of its top edge to be dragged? The screen
+    /// it was on may be gone. Screens are (x, y, width, height).
+    fn reachable(p: &Placement, screens: &[(i32, i32, u32, u32)]) -> bool {
+        screens.iter().any(|&(x, y, width, height)| {
+            let shared = p.x.saturating_add(p.width as i32).min(x + width as i32) - p.x.max(x);
+            shared >= 100 && p.y >= y - 20 && p.y < y + height as i32 - 40
+        })
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_window_from_a_screen_that_is_gone_comes_back() {
+        let screen = [(0, 0, 1920, 1080)];
+        let at = |x, y| reachable(&Placement { x, y, width: 1280, height: 840, maximized: false }, &screen);
+        assert!(at(100, 100) && at(-8, -8) && at(1700, 500));
+        assert!(!at(2500, 100) && !at(100, 1200) && !at(-1900, 0) && !at(100, -600));
+    }
+
     fn open_external(url: &str) {
         // Links to other sites open in the default browser, not inside the app.
         if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") {
@@ -151,8 +206,12 @@ mod window {
         let saved = load_placement();
         let start_maximized = matches!(&saved, Some(p) if p.maximized);
         if let Some(p) = &saved {
-            if p.width >= 300 && p.height >= 300 && p.x > -10_000 && p.y > -10_000 {
-                wb = wb.with_inner_size(PhysicalSize::new(p.width, p.height)).with_position(PhysicalPosition::new(p.x, p.y));
+            if p.width >= 300 && p.height >= 300 {
+                wb = wb.with_inner_size(PhysicalSize::new(p.width, p.height));
+                let screens: Vec<_> = event_loop.available_monitors().map(|m| (m.position().x, m.position().y, m.size().width, m.size().height)).collect();
+                if reachable(p, &screens) {
+                    wb = wb.with_position(PhysicalPosition::new(p.x, p.y));
+                }
             }
             wb = wb.with_maximized(p.maximized);
         }

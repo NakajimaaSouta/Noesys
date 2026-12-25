@@ -34,8 +34,14 @@ try {
     $exe = Join-Path $env:CARGO_TARGET_DIR "$profile\lumen.exe"
     $dest = Join-Path $PSScriptRoot 'bin'
     New-Item -ItemType Directory -Force $dest | Out-Null
-    Copy-Item $exe $dest -Force
-    Copy-Item (Join-Path $env:CARGO_TARGET_DIR "$profile\lumen-desktop.exe") $dest -Force
+    # A running Lumen locks its files: say so instead of leaving the old program in bin.
+    try {
+        Copy-Item $exe $dest -Force -ErrorAction Stop
+        Copy-Item (Join-Path $env:CARGO_TARGET_DIR "$profile\lumen-desktop.exe") $dest -Force -ErrorAction Stop
+    } catch {
+        Write-Host "Could not copy the new build to ${dest}: $($_.Exception.Message) Close Lumen if it is running from there."
+        exit 1
+    }
     # The GNU build of the desktop window loads WebView2Loader.dll (Microsoft's
     # WebView2 SDK, shipped in the webview2-com-sys crate): keep it next to lumen.exe.
     $loader = Get-ChildItem (Join-Path $env:CARGO_TARGET_DIR "$profile\build") -Recurse -Filter WebView2Loader.dll -ErrorAction SilentlyContinue |

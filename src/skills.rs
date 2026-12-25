@@ -117,7 +117,14 @@ pub fn parse(text: &str) -> Parsed {
     }
     lines.next();
     let mut fields: Vec<(String, String)> = Vec::new();
-    let mut block: Option<(String, bool, Vec<String>)> = None; // key, literal (|), lines
+    // key, lines, and how they go together: Some(true) for |, Some(false) for >,
+    // None for a plain or quoted value that runs on over several lines.
+    let mut block: Option<(String, Option<bool>, Vec<String>)> = None;
+    let finish = |(key, style, buf): (String, Option<bool>, Vec<String>)| {
+        let joined = buf.join(if style == Some(true) { "\n" } else { " " });
+        let value = if style.is_none() { unquote(joined.trim()) } else { joined.trim().to_string() };
+        (key, value)
+    };
     let mut body_start = None;
     let all: Vec<&str> = text.lines().collect();
     for (i, line) in all.iter().enumerate().skip(1) {
@@ -132,9 +139,8 @@ pub fn parse(text: &str) -> Parsed {
                 continue;
             }
         }
-        if let Some((k, literal, buf)) = block.take() {
-            let joined = if literal { buf.join("\n") } else { buf.join(" ") };
-            fields.push((k, joined.trim().to_string()));
+        if let Some(done) = block.take() {
+            fields.push(finish(done));
         }
         if indented {
             continue; // nested YAML (metadata: …) is not needed
@@ -143,26 +149,30 @@ pub fn parse(text: &str) -> Parsed {
             let k = k.trim().to_string();
             let v = v.trim();
             if matches!(v, ">" | "|" | ">-" | "|-") {
-                block = Some((k, v.starts_with('|'), Vec::new()));
+                block = Some((k, Some(v.starts_with('|')), Vec::new()));
+            } else if k == "description" {
+                block = Some((k, None, vec![v.to_string()]));
             } else {
-                let v = if let Some(q) = v.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
-                    q.replace("\\\"", "\"").replace("\\\\", "\\")
-                } else {
-                    v.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')).unwrap_or(v).to_string()
-                };
-                fields.push((k, v));
+                fields.push((k, unquote(v)));
             }
         }
     }
-    if let Some((k, literal, buf)) = block.take() {
-        let joined = if literal { buf.join("\n") } else { buf.join(" ") };
-        fields.push((k, joined.trim().to_string()));
+    if let Some(done) = block.take() {
+        fields.push(finish(done));
     }
     let body = match body_start {
         Some(s) => all[s.min(all.len())..].join("\n"),
         None => String::new(), // unterminated front matter
     };
     Parsed { fields, body: body.trim().to_string() }
+}
+
+/// A value without the quotes around it.
+fn unquote(v: &str) -> String {
+    match v.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
+        Some(q) => q.replace("\\\"", "\"").replace("\\\\", "\\"),
+        None => v.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')).unwrap_or(v).to_string(),
+    }
 }
 
 fn read_skill_file(dir: &Path) -> Option<String> {
@@ -401,13 +411,23 @@ pub fn marker_name(text: &str) -> Option<&str> {
     text.strip_prefix(MARKER)?.split('"').next()
 }
 
+/// The folder of the skill in ~/.lumen/skills that goes by `name`. Its front
+/// matter can name it otherwise than the folder, as in a copied folder.
+pub fn user_skill_dir(name: &str) -> Option<PathBuf> {
+    let mut found = Vec::new();
+    scan(&user_dir(), "user", true, &mut found);
+    found.into_iter().find(|s| s.name == name).map(|s| s.dir)
+}
+
 /// Write a skill in ~/.lumen/skills.
 pub fn save_user_skill(name: &str, description: &str, body: &str, overwrite: bool) -> Result<PathBuf> {
     if !valid_name(name) {
         bail!("use letters, digits, '-', '_' or '.' for the name (at most 64)");
     }
-    let dir = user_dir().join(name);
-    if dir.exists() && !overwrite {
+    let found = user_skill_dir(name);
+    let taken = found.is_some();
+    let dir = found.unwrap_or_else(|| user_dir().join(name));
+    if (taken || dir.exists()) && !overwrite {
         bail!("a skill named `{name}` already exists");
     }
     std::fs::create_dir_all(&dir)?;
@@ -453,6 +473,10 @@ mod tests {
 
     #[test]
     fn front_matter() {
+        // A description may run on over several lines without `>`.
+        for text in ["---\ndescription: Use when\n  asked\n---\n", "---\ndescription:\n  Use when\n  asked\n---\n", "---\ndescription: \"Use when\n  asked\"\n---\n"] {
+            assert_eq!(parse(text).get("description"), Some("Use when asked"), "{text}");
+        }
         let p = parse("---\nname: pdf\ndescription: >\n  Read and\n  fill PDFs\nmetadata:\n  version: 2\ndisable-model-invocation: true\n---\n\n# PDF\nDo it.");
         assert_eq!(p.get("name"), Some("pdf"));
         assert_eq!(p.get("description"), Some("Read and fill PDFs"));

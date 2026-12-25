@@ -2,6 +2,7 @@
 
 use crate::agent::Agent;
 use crate::config::PermissionMode;
+use crate::permissions::{Approver, Permissions};
 use crate::session::{self, Session};
 use crate::tools;
 use crate::ui;
@@ -38,7 +39,7 @@ pub fn install_ctrl_c(cancel: Arc<AtomicBool>) {
             }
             if BUSY.load(Ordering::Relaxed) {
                 cancel.store(true, Ordering::Relaxed);
-                println!("\n{}[interrupting…]{}", ui::YELLOW, ui::RESET);
+                eprintln!("\n{}[interrupting…]{}", ui::YELLOW, ui::RESET);
             } else {
                 println!();
                 std::process::exit(0);
@@ -63,6 +64,23 @@ async fn read_input() -> Option<String> {
     }
 }
 
+/// A new conversation has read no files and allowed nothing with "always".
+/// The permission mode stays as set.
+fn new_chat(old: &tools::ToolCtx) -> Arc<tools::ToolCtx> {
+    let perms = Permissions::new(&old.config.permissions, Approver::Terminal);
+    perms.set_mode(old.perms.mode.lock().unwrap().clone());
+    Arc::new(tools::ToolCtx {
+        cwd: old.cwd.clone(),
+        config: old.config.clone(),
+        router: std::sync::RwLock::new(old.router()).into(),
+        perms: Arc::new(perms),
+        cancel: old.cancel.clone(),
+        read_files: Default::default(),
+        todos: Default::default(),
+        changes: Default::default(),
+    })
+}
+
 fn save(agent: &Agent, id: &str) {
     let s = Session {
         id: id.to_string(),
@@ -77,17 +95,18 @@ fn save(agent: &Agent, id: &str) {
     }
 }
 
-pub async fn run_turn_reporting(agent: &mut Agent, input: String) -> bool {
+/// The reply's final text, or None when the turn failed (the error is printed).
+pub async fn run_turn_reporting(agent: &mut Agent, input: String) -> Option<String> {
     agent.ctx.cancel.store(false, Ordering::Relaxed);
     BUSY.store(true, Ordering::Relaxed);
     let r = agent.run_turn(input).await;
     BUSY.store(false, Ordering::Relaxed);
     match r {
-        Ok(_) => true,
+        Ok(answer) => Some(answer),
         Err(e) => {
             agent.repair_after_interrupt();
-            println!("\n{}✗ {e:#}{}", ui::RED, ui::RESET);
-            false
+            eprintln!("\n{}✗ {e:#}{}", ui::RED, ui::RESET);
+            None
         }
     }
 }
@@ -137,14 +156,15 @@ pub async fn repl(mut agent: Agent, mut session_id: String) -> Result<()> {
             continue;
         }
         if let Some(cmd) = input.strip_prefix('/') {
-            let (name, arg) = cmd.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((cmd, ""));
+            let (name, arg) = cmd.split_once(char::is_whitespace).map(|(a, b)| (a, b.trim())).unwrap_or((cmd, ""));
             match name {
                 "exit" | "quit" | "q" => break,
                 "help" | "?" => println!("{HELP}"),
                 "clear" => {
                     agent.messages.clear();
+                    agent.usage = Default::default(); // saved with the session, and a new one starts here
                     agent.last_prompt_tokens = 0;
-                    agent.ctx.todos.lock().unwrap().clear();
+                    agent.ctx = new_chat(&agent.ctx);
                     session_id = session::new_id();
                     println!("{}conversation cleared{}", ui::DIM, ui::RESET);
                 }

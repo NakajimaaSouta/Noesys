@@ -493,6 +493,7 @@ pre.box { background: var(--code-bg); border: 1px solid var(--border); padding: 
 .st-help { font-size: 12px; color: var(--text-3); font-weight: 400; margin-top: 2px; line-height: 1.5; }
 .st-hr { border: 0; border-top: 1px solid var(--border); margin: 14px 0; width: 100%; }
 .st-select { background: transparent; border: 0; color: var(--text-2); font-size: 13px; text-align: right; outline: 0; cursor: pointer; padding: 4px 2px; max-width: 240px; }
+.st-select:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 70%, transparent); } /* it has no border to light up */
 .st-select:hover { color: var(--text); }
 .st-select option { background: var(--bg-2); color: var(--text); }
 .field .st-select { width: 100%; max-width: none; text-align: left; color: var(--text); }
@@ -610,7 +611,7 @@ a.sb-item { text-decoration: none; }
 .pc-pin svg { width: 14px; height: 14px; fill: currentColor; }
 .card-more { opacity: 0; margin: -4px -6px -4px 0; }
 .proj-card:hover .card-more, .card-more:focus-visible { opacity: 1; }
-.pc-desc { flex: 1; color: var(--text-2); font-size: 13px; line-height: 1.5; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.pc-desc { flex: 1; color: var(--text-2); font-size: 13px; line-height: 1.5; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 .muted-i { color: var(--text-3); font-style: italic; }
 .pc-foot { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; color: var(--text-3); }
 .proj-empty { grid-column: 1 / -1; display: flex; flex-direction: column; align-items: center; gap: 6px; text-align: center; padding: 56px 20px; border: 1px dashed var(--border-2); border-radius: var(--r-lg); color: var(--text-3); }
@@ -638,7 +639,7 @@ a.sb-item { text-decoration: none; }
 .back-link svg { width: 15px; height: 15px; transform: rotate(180deg); }
 .ph-title { display: flex; align-items: center; gap: 8px; margin: 10px 0 4px; }
 .ph-title h1 { margin: 0; font-size: 26px; font-weight: 600; letter-spacing: -.02em; line-height: 1.25; min-width: 0; overflow-wrap: anywhere; }
-.ph-desc { margin: 0; color: var(--text-2); font-size: 14px; line-height: 1.6; white-space: pre-wrap; }
+.ph-desc { margin: 0; color: var(--text-2); font-size: 14px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 .proj-chats { max-width: var(--col); margin: 0 auto; }
 .pchat { display: flex; flex-direction: column; gap: 2px; padding: 11px 14px; border-radius: var(--r); color: var(--text); text-decoration: none; border-bottom: 1px solid var(--border); transition: background .12s; }
 .pchat:hover { background: var(--bg-2); }
@@ -937,6 +938,8 @@ textarea.mono { font-family: var(--mono); font-size: 12.5px; }
   .cchip { padding: 0 9px; }
   .seg button { padding: 3px 9px; }
 }
+/* Without a pointer to hover with, what only shows on hover would never be seen. */
+@media (hover: none) { .chat-item .more, .chat-item .pin-btn, .card-more, .kf-x, .att-img button { opacity: 1; } }
 ::-webkit-scrollbar { width: 10px; height: 10px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: var(--bg-3); border-radius: 10px; border: 2px solid transparent; background-clip: padding-box; }

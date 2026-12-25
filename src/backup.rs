@@ -30,7 +30,55 @@ fn allowed(rel: &str) -> bool {
 
 fn secret_name(k: &str) -> bool {
     let k = k.to_ascii_lowercase();
-    ["key", "token", "secret", "password", "auth", "cookie"].iter().any(|w| k.contains(w))
+    // `api_key_env` only names the variable that holds the key.
+    !k.ends_with("_env") && ["key", "token", "secret", "password", "auth", "cookie"].iter().any(|w| k.contains(w))
+}
+
+/// `--max-tokens 4096` is a number of tokens, not one.
+fn is_secret(name: &str, value: &str) -> bool {
+    let number = ["max", "tokens", "timeout", "limit"].iter().any(|w| name.to_ascii_lowercase().contains(w)) && value.parse::<f64>().is_ok();
+    secret_name(name) && !value.is_empty() && !number
+}
+
+/// A string that carries a key inside, with the key replaced: in a URL (password,
+/// `?api_key=`), in `--token=x` and, among a program's arguments, `Authorization: x`.
+fn hide_inside(s: &str, argument: bool) -> Option<String> {
+    let word = |n: &str| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    let mut out = s.to_string();
+    if let Some((scheme, rest)) = s.split_once("://") {
+        let end = rest.find(|c: char| matches!(c, '/' | '?' | '#') || c.is_whitespace()).unwrap_or(rest.len());
+        let (host, tail) = rest.split_at(end);
+        // A short name alone, as in ssh://git@host, is no secret.
+        let host = match host.rsplit_once('@') {
+            Some((who, at)) if who.contains(':') || who.len() >= 16 => format!("{REDACTED}@{at}"),
+            _ => host.to_string(),
+        };
+        let mut url = format!("{scheme}://{host}");
+        for (i, part) in tail.split_inclusive(['?', '&']).enumerate() {
+            let body = part.trim_end_matches(['?', '&']);
+            match body.split_once('=') {
+                // Only up to the end of the address: in a prompt, the text goes on.
+                Some((name, value)) if i > 0 && word(name) && secret_name(name) && !value.is_empty() => {
+                    let end = value.find(|c: char| c == '#' || c.is_whitespace()).unwrap_or(value.len());
+                    url.push_str(&format!("{name}={REDACTED}{}", &value[end..]));
+                }
+                _ => url.push_str(body),
+            }
+            url.push_str(&part[body.len()..]);
+        }
+        out = url;
+    }
+    if let Some((name, value)) = s.split_once('=') {
+        if word(name) && is_secret(name, value) {
+            out = format!("{name}={REDACTED}");
+        }
+    }
+    if let Some((name, value)) = s.split_once(':') {
+        if argument && word(name) && secret_name(name) && !value.is_empty() && !value.starts_with("//") {
+            out = format!("{name}: {REDACTED}");
+        }
+    }
+    (out != s).then_some(out)
 }
 
 /// Replace secret strings by the placeholder. Under `env` and `headers` (MCP
@@ -42,18 +90,60 @@ fn redact(v: &mut Value, all: bool) {
                 let inner_all = all || k == "env" || k == "headers";
                 match x {
                     Value::String(s) if (all || secret_name(k)) && !s.is_empty() => *s = REDACTED.into(),
+                    Value::String(s) => {
+                        if let Some(clean) = hide_inside(s, false) {
+                            *s = clean;
+                        }
+                    }
                     _ => redact(x, inner_all),
                 }
             }
         }
-        Value::Array(a) => a.iter_mut().for_each(|x| redact(x, all)),
+        Value::Array(a) => {
+            // `--api-key`, then the key.
+            let mut flag = String::new();
+            for x in a.iter_mut() {
+                match x {
+                    Value::String(s) => {
+                        let value_of_flag = !s.starts_with('-') && is_secret(&flag, s);
+                        flag = if s.starts_with('-') && !s.contains('=') { s.clone() } else { String::new() };
+                        if all || value_of_flag {
+                            *s = REDACTED.into();
+                        } else if let Some(clean) = hide_inside(s, true) {
+                            *s = clean;
+                        }
+                    }
+                    _ => redact(x, all),
+                }
+            }
+        }
         _ => {}
     }
 }
 
 /// Put back the values a redacted backup left out, from this computer's file;
-/// placeholders with nothing to put back are dropped.
+/// placeholders with nothing to put back are dropped. In a list, such as a program's
+/// arguments, they stay and show where the value belongs.
 fn unredact(new: &mut Value, current: Option<&Value>) {
+    // This computer's file as a backup would show it, to tell which value is which.
+    let shown = current.map(|c| {
+        let mut c = c.clone();
+        redact(&mut c, false);
+        c
+    });
+    fill(new, current, shown.as_ref());
+}
+
+fn fill(new: &mut Value, current: Option<&Value>, shown: Option<&Value>) {
+    let put_back = |x: &mut Value, cur: Option<&Value>, shown: Option<&Value>| {
+        if x.as_str().is_some_and(|s| !s.contains(REDACTED)) {
+            return;
+        }
+        match cur {
+            Some(c) if c.is_string() && shown == Some(x) => *x = c.clone(),
+            _ => fill(x, cur, shown),
+        }
+    };
     if let Value::Object(m) = new {
         let keys: Vec<String> = m.keys().cloned().collect();
         for k in keys {
@@ -67,12 +157,31 @@ fn unredact(new: &mut Value, current: Option<&Value>) {
                     }
                 }
             } else {
-                unredact(x, cur);
+                put_back(x, cur, shown.and_then(|c| c.get(&k)));
             }
         }
     } else if let Value::Array(a) = new {
         for (i, x) in a.iter_mut().enumerate() {
-            unredact(x, current.and_then(|c| c.get(i)));
+            put_back(x, current.and_then(|c| c.get(i)), shown.and_then(|c| c.get(i)));
+        }
+    }
+}
+
+/// Keys this computer has where the backup, made without keys, has no entry at
+/// all: added since, or for a connection it doesn't know.
+fn keep_keys(new: &mut Value, current: &Value) {
+    let (Value::Object(new), Value::Object(current)) = (new, current) else { return };
+    for (k, c) in current {
+        match new.get_mut(k) {
+            Some(x) => keep_keys(x, c),
+            None => {
+                let alone = Value::Object([(k.clone(), c.clone())].into_iter().collect());
+                let mut hidden = alone.clone();
+                redact(&mut hidden, false);
+                if hidden != alone {
+                    new.insert(k.clone(), c.clone());
+                }
+            }
         }
     }
 }
@@ -123,8 +232,7 @@ fn walk(dir: &Path, base: &Path, out: &mut Vec<(String, PathBuf)>) {
     }
 }
 
-fn collect() -> Vec<(String, PathBuf)> {
-    let base = home();
+fn collect(base: &Path) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     for f in FILES {
         let p = base.join(f);
@@ -133,7 +241,7 @@ fn collect() -> Vec<(String, PathBuf)> {
         }
     }
     for d in DIRS {
-        walk(&base.join(d), &base, &mut out);
+        walk(&base.join(d), base, &mut out);
     }
     out
 }
@@ -153,7 +261,11 @@ fn count(names: &[String]) -> (usize, usize) {
 
 /// The backup as .zip bytes.
 pub fn create(include_secrets: bool) -> Result<(Vec<u8>, Summary)> {
-    let files = collect();
+    create_in(&home(), include_secrets)
+}
+
+fn create_in(base: &Path, include_secrets: bool) -> Result<(Vec<u8>, Summary)> {
+    let files = collect(base);
     let names: Vec<String> = files.iter().map(|(r, _)| r.clone()).collect();
     let (chats, images) = count(&names);
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
@@ -196,6 +308,10 @@ pub fn create(include_secrets: bool) -> Result<(Vec<u8>, Summary)> {
 /// same name (the months of the spending ledger are merged); everything else stays. The current data is saved first to
 /// ~/.lumen/backups/before-restore-<time>.zip.
 pub fn restore(data: &[u8]) -> Result<(Summary, PathBuf)> {
+    restore_in(&home(), data)
+}
+
+fn restore_in(base: &Path, data: &[u8]) -> Result<(Summary, PathBuf)> {
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(data)).context("this is not a .zip file")?;
     let manifest: Value = {
         let mut f = zip.by_name(MANIFEST).map_err(|_| anyhow::anyhow!("this .zip is not an Lumen backup (no {MANIFEST})"))?;
@@ -209,11 +325,11 @@ pub fn restore(data: &[u8]) -> Result<(Summary, PathBuf)> {
     if manifest["format"].as_u64().unwrap_or(0) > 1 {
         bail!("this backup comes from a newer Lumen; update Lumen first");
     }
-    // Check every entry before writing anything.
+    // Check every entry before writing anything, its contents too.
     let mut entries = Vec::new();
     let mut total = 0u64;
     for i in 0..zip.len() {
-        let f = zip.by_index(i)?;
+        let mut f = zip.by_index(i)?;
         if f.is_dir() || f.name() == MANIFEST {
             continue;
         }
@@ -226,41 +342,75 @@ pub fn restore(data: &[u8]) -> Result<(Summary, PathBuf)> {
         if total > MAX_UNPACKED {
             bail!("the backup is too large to unpack");
         }
+        let size = f.size();
+        if !std::io::copy(&mut (&mut f).take(size + 1), &mut std::io::sink()).is_ok_and(|n| n == size) {
+            bail!("the backup is damaged ({rel}); nothing was changed");
+        }
+        drop(f);
         entries.push((i, rel));
     }
 
-    let base = home();
     std::fs::create_dir_all(base.join("backups"))?;
-    let safety = base.join("backups").join(format!("before-restore-{}.zip", chrono::Local::now().format("%Y%m%d-%H%M%S")));
-    let (before, _) = create(true)?;
+    let (before, _) = create_in(base, true)?;
+    let time = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let mut safety = base.join("backups").join(format!("before-restore-{time}.zip"));
+    // Never over the copy of a restore made in the same second.
+    for n in 2.. {
+        if !safety.exists() {
+            break;
+        }
+        safety = base.join("backups").join(format!("before-restore-{time}-{n}.zip"));
+    }
     std::fs::write(&safety, before)?;
 
+    let keys_left_out = manifest["secrets"] != true;
     let mut bytes = 0u64;
     let names: Vec<String> = entries.iter().map(|(_, r)| r.clone()).collect();
-    for (i, rel) in &entries {
-        let mut f = zip.by_index(*i)?;
-        let mut buf = Vec::with_capacity(f.size() as usize);
-        f.read_to_end(&mut buf)?;
-        let dest = base.join(rel);
-        if rel.starts_with("usage/") && rel.ends_with(".jsonl") {
-            crate::spending::restore(&dest, &buf)?;
-            bytes += buf.len() as u64;
-            continue;
-        }
-        if has_secrets(rel) {
-            if let Ok(mut v) = parse(rel, &buf) {
-                let current = std::fs::read(&dest).ok().and_then(|c| parse(rel, &c).ok());
-                unredact(&mut v, current.as_ref());
-                buf = render(rel, &v)?;
+    for (done, (i, rel)) in entries.iter().enumerate() {
+        let mut one = || -> Result<u64> {
+            let mut buf = Vec::new();
+            zip.by_index(*i)?.read_to_end(&mut buf)?;
+            let dest = base.join(rel);
+            if rel.starts_with("usage/") && rel.ends_with(".jsonl") {
+                crate::spending::restore(&dest, &buf)?;
+                return Ok(buf.len() as u64);
             }
-        }
-        if let Some(d) = dest.parent() {
-            std::fs::create_dir_all(d)?;
-        }
-        let tmp = dest.with_extension("restore.tmp");
-        std::fs::write(&tmp, &buf)?;
-        std::fs::rename(&tmp, &dest)?;
-        bytes += buf.len() as u64;
+            if has_secrets(rel) && keys_left_out {
+                if let Ok(mut v) = parse(rel, &buf) {
+                    let packed = v.clone();
+                    let current = std::fs::read(&dest).ok().and_then(|c| parse(rel, &c).ok());
+                    unredact(&mut v, current.as_ref());
+                    if let Some(c) = &current {
+                        keep_keys(&mut v, c);
+                    }
+                    if v != packed {
+                        buf = render(rel, &v)?;
+                    }
+                }
+            }
+            let size = buf.len() as u64;
+            // A file that is there already is left alone: Windows refuses to
+            // replace a read-only one, such as those in a skill's .git.
+            if std::fs::read(&dest).is_ok_and(|old| old == buf) {
+                return Ok(size);
+            }
+            if let Some(d) = dest.parent() {
+                std::fs::create_dir_all(d)?;
+            }
+            let tmp = dest.with_extension("restore.tmp");
+            std::fs::write(&tmp, &buf)?;
+            std::fs::rename(&tmp, &dest).inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp);
+            })?;
+            Ok(size)
+        };
+        bytes += one().with_context(|| {
+            format!(
+                "the restore stopped at {rel}, with {done} of {} files restored. The data from before is in {}: restore that file to undo",
+                entries.len(),
+                safety.display()
+            )
+        })?;
     }
     let (chats, images) = count(&names);
     Ok((Summary { chats, images, files: entries.len(), bytes }, safety))
@@ -287,5 +437,88 @@ mod tests {
         assert!(v["mcpServers"]["gh"]["env"].get("GITHUB_TOKEN").is_none());
         assert!(allowed("webui/chats/a.json") && allowed("memory.json") && allowed("usage/2026-12.jsonl"));
         assert!(!allowed("target/x") && !allowed("desktop/webview/x"));
+    }
+
+    #[test]
+    fn a_number_of_tokens_is_no_secret() {
+        let mut v = json!(["--max-tokens", "4096", "--max-tokens=4096", "--auth-timeout", "60", "--token", "4096", "--api-tokens", "a,b"]);
+        redact(&mut v, false);
+        assert_eq!(v, json!(["--max-tokens", "4096", "--max-tokens=4096", "--auth-timeout", "60", "--token", REDACTED, "--api-tokens", REDACTED]));
+    }
+
+    #[test]
+    fn keys_inside_urls_and_arguments_are_left_out() {
+        let here = json!({"mcpServers": {
+            "web": {"url": "https://mcp.example.com/mcp/?tavilyApiKey=tvly-1&x=2"},
+            "db": {"command": "npx", "args": ["-y", "server-postgres", "postgresql://me:pw-2@localhost/db", "--api-key", "k-3", "--token=t-4", "--header", "Authorization: Bearer b-5"]}},
+            "providers": {"mine": {"base_url": "https://x/v1", "api_key_env": "MINE_API_KEY"}}});
+        let mut v = here.clone();
+        redact(&mut v, false);
+        let text = v.to_string();
+        for secret in ["tvly-1", "pw-2", "k-3", "t-4", "b-5"] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+        assert_eq!(v["mcpServers"]["web"]["url"], "https://mcp.example.com/mcp/?tavilyApiKey=__REDACTED__&x=2");
+        assert_eq!(v["providers"]["mine"]["api_key_env"], "MINE_API_KEY");
+        let prompt = "Ask https://x.example/?token=t-1 first. Is my key idea a=b?";
+        assert_eq!(hide_inside(prompt, false).unwrap(), "Ask https://x.example/?token=__REDACTED__ first. Is my key idea a=b?");
+        let elsewhere = v.clone();
+        unredact(&mut v, Some(&here));
+        assert_eq!(v, here, "the computer that has the keys keeps them");
+        let mut v = elsewhere.clone();
+        unredact(&mut v, None);
+        assert_eq!(v["mcpServers"], elsewhere["mcpServers"], "the addresses survive on a new computer");
+    }
+
+    fn folder(name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("lumen-test-backup-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (f, text) in files {
+            std::fs::create_dir_all(dir.join(f).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(f), text).unwrap();
+        }
+        dir
+    }
+
+    fn text(dir: &Path, f: &str) -> String {
+        std::fs::read_to_string(dir.join(f)).unwrap()
+    }
+
+    #[test]
+    fn a_damaged_backup_changes_nothing() {
+        let old = folder("damaged-from", &[("LUMEN.md", "old notes"), ("webui/images/img_1.png", "pixels-pixels")]);
+        let mut zip = create_in(&old, false).unwrap().0;
+        let at = zip.windows(13).position(|w| w == b"pixels-pixels").unwrap();
+        zip[at] = b'X';
+        let here = folder("damaged-to", &[("LUMEN.md", "new notes")]);
+        let why = restore_in(&here, &zip).err().unwrap().to_string();
+        assert!(why.contains("nothing was changed"), "{why}");
+        assert_eq!(text(&here, "LUMEN.md"), "new notes");
+        let _ = (std::fs::remove_dir_all(old), std::fs::remove_dir_all(here));
+    }
+
+    #[test]
+    fn a_restore_keeps_keys_added_since_and_read_only_files() {
+        let here = folder("keys", &[("webui.toml", "[providers.a]\nbase_url = \"https://a\"\n"), ("skills/s/.git/obj", "same")]);
+        let zip = create_in(&here, false).unwrap().0;
+        std::fs::write(here.join("webui.toml"), "[providers.a]\nbase_url = \"https://a\"\napi_key = \"sk-a\"\n[providers.b]\napi_key = \"sk-b\"\n").unwrap();
+        let object = here.join("skills/s/.git/obj");
+        let mut p = std::fs::metadata(&object).unwrap().permissions();
+        p.set_readonly(true);
+        std::fs::set_permissions(&object, p.clone()).unwrap();
+        let (_, first) = restore_in(&here, &zip).unwrap();
+        let toml = text(&here, "webui.toml");
+        assert!(toml.contains("sk-a") && toml.contains("sk-b"), "{toml}");
+        // With keys in it, a backup comes back as it was, comments and all.
+        std::fs::write(here.join("config.toml"), "# my note\nmodel = \"x\"\n").unwrap();
+        let full = create_in(&here, true).unwrap().0;
+        std::fs::write(here.join("config.toml"), "model = \"y\"\n").unwrap();
+        let (_, second) = restore_in(&here, &full).unwrap();
+        assert!(text(&here, "config.toml").starts_with("# my note"));
+        assert!(first != second && first.exists());
+        #[allow(clippy::permissions_set_readonly_false)]
+        p.set_readonly(false);
+        std::fs::set_permissions(&object, p).unwrap();
+        let _ = std::fs::remove_dir_all(here);
     }
 }
