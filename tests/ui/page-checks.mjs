@@ -429,6 +429,42 @@ export const pageChecks = {
     deepEqual(r, { start: [['Plant'], '1 done Open in Planner'], added: true, open: ['Plant', 'project', true], closed: true, draft: true, other: true, planner: ['Paint'] });
   },
 
+  async 'Planner: reminders are set in the settings, and a click on one opens it'({ page, api }) {
+    const made = (await api.call('/api/planner/items', 'POST', { title: 'Reminded', when: '2030-01-01' })).value;
+    await page.load('#/', { clear: true });
+    const r = await page.run(async (id) => {
+      const r = {};
+      openSettings('personalization');
+      const row = (name) => [...document.querySelectorAll('.st-row')].find((e) => e.querySelector('.st-label > div').textContent === name);
+      await T.until(() => row('Reminders'), 'the setting');
+      const saved = async (test, what) => { // the server has it
+        for (let i = 0; i < 100; i++) { if (test((await api('/api/planner')).reminders)) return; await T.sleep(50); }
+        throw new Error('not saved: ' + what);
+      };
+      const before = row('Tasks and events with a time').querySelector('select'), at = $('input[type=time]');
+      r.start = [before.value, at.value, row('Reminders').querySelector('.switch').getAttribute('aria-checked')];
+      before.value = '60'; before.dispatchEvent(new Event('change'));
+      await saved((v) => v.before === 60, 'the time before');
+      at.value = '07:30'; at.dispatchEvent(new Event('change'));
+      await saved((v) => v.at === '07:30' && v.before === 60, 'the time of day');
+      row('Reminders').querySelector('.switch').click();
+      await saved((v) => !v.on, 'off');
+      await T.until(() => !at.offsetParent, 'the rest to go');
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      await T.until(() => !$('.settings'), 'the settings to close');
+      for (let i = 0; i < 2; i++) {
+        location.hash = '#/planner/item/' + id;
+        await T.until(() => $('.pn-dtitle')?.value === 'Reminded', 'the item');
+        plClose();
+      }
+      r.hash = location.hash;
+      return r;
+    }, made.id);
+    await api.call('/api/planner/settings', 'PUT', { reminders: { on: true, at: '09:00', before: 15 } });
+    await emptyPlanner(api);
+    deepEqual(r, { start: ['15', '09:00', 'true'], hash: '#/planner' });
+  },
+
   async 'Planner panel: description, subtasks and comments save by themselves'({ page, api }) {
     await api.call('/api/planner/items', 'POST', { title: 'Move', notes: 'Old <img src=x onerror=1> **plan**' });
     await page.load('#/planner/list', { clear: true });

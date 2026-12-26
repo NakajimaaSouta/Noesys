@@ -2538,7 +2538,7 @@ const TABS = [
   { k: 'models', label: 'Models', icon: 'cube', keys: 'default task fast model hide show', render: modelsTab },
   { k: 'images', label: 'Images', icon: 'image', keys: 'image generation dall-e gpt-image size quality vision picture', render: imagesTab },
   { k: 'search', label: 'Web Search', icon: 'globe', keys: 'internet websearch brave tavily searxng key', render: webSearchTab },
-  { k: 'personalization', label: 'Personalization', icon: 'brain', keys: 'memory remember forget personal preferences about me planner tasks events calendar schedule', render: personalizationTab },
+  { k: 'personalization', label: 'Personalization', icon: 'brain', keys: 'memory remember forget personal preferences about me planner tasks events calendar schedule reminders notifications deadline', render: personalizationTab },
   { k: 'skills', label: 'Skills', icon: 'bolt', keys: 'skill slash command skill.md claude instructions', render: skillsTab },
   { k: 'mcp', label: 'MCP', icon: 'plug', keys: 'mcp model context protocol server tools connector integration npx', render: mcpTab },
   { k: 'chats', label: 'Chats', icon: 'chat', keys: 'import export archive archived delete', render: chatsTab },
@@ -3689,14 +3689,34 @@ function slashKey(e) {
 
 /// What the assistant may do with the planner.
 async function plannerAccess(el) {
-  let access;
-  try { ({ access } = await api('/api/planner')); } catch (e) { el.append(h('div', { class: 'st-help' }, e.message), hr()); return; }
+  let access, reminders, can_remind;
+  try { ({ access, reminders, can_remind } = await api('/api/planner')); } catch (e) { el.append(h('div', { class: 'st-help' }, e.message), hr()); return; }
   const select = selectEl(access, [['write', 'Read and change'], ['read', 'Read only'], ['off', 'Off']], async (v) => {
     try { ({ access } = await api('/api/planner/settings', { method: 'PUT', body: { access: v } })); } catch (e) { toast(e.message, true); }
     select.value = access;
   });
   select.setAttribute('aria-label', 'Planner access');
   el.append(row('Planner', select, 'What Lumen may do with your tasks and events in chats. What it reads goes to the model you chat with.'), hr());
+  if (can_remind) plannerReminders(el, reminders);
+}
+
+/// The notifications about tasks and events (src/planner/reminders.rs).
+function plannerReminders(el, now) {
+  const save = async (change) => {
+    try { ({ reminders: now } = await api('/api/planner/settings', { method: 'PUT', body: { reminders: { ...now, ...change } } })); } catch (e) { toast(e.message, true); return false; }
+    details.hidden = !now.on;
+  };
+  const ahead = [0, 5, 10, 15, 30, 60, 120, 1440];
+  if (!ahead.includes(now.before)) ahead.push(now.before);
+  const before = selectEl(now.before, ahead.sort((a, b) => a - b).map((m) => [m, m === 0 ? 'At the time' : m === 1440 ? '1 day before' : m % 60 ? `${m} minutes before` : plural(m / 60, 'hour') + ' before']),
+    async (v) => { await save({ before: Number(v) }); before.value = now.before; });
+  before.setAttribute('aria-label', 'When to remind of something with a time');
+  const at = h('input', { type: 'time', class: 'st-select', value: now.at, 'aria-label': 'When to remind of the day', onchange: async () => { if (at.value) await save({ at: at.value }); at.value = now.at; } });
+  const test = h('button', { type: 'button', class: 'pill-btn', onclick: async () => {
+    try { await api('/api/planner/reminders/test', { method: 'POST' }); toast('Sent. If nothing appears, check Do not disturb in Windows.'); } catch (e) { toast(e.message, true); }
+  } }, 'Send a test');
+  const details = h('div', { hidden: !now.on }, row('Tasks and events with a time', before), row('Tasks and events for a whole day', at, 'One notification with what is due that day and what is overdue.'), row('Try it', test));
+  el.append(row('Reminders', toggle(now.on, (on) => save({ on })), 'Windows notifications about your tasks and events. They come while Lumen is open, also when it is minimized.'), details, hr());
 }
 
 async function personalizationTab(el) {
@@ -4086,6 +4106,7 @@ function route() {
   let m;
   if ((m = hash.match(/^#\/c\/([\w-]+)/))) { if (!S.chat || S.chat.id !== m[1] || !S.items.length || S.view !== 'chat') openChat(m[1]); }
   else if (hash.startsWith('#/projects')) showProjects();
+  else if ((m = hash.match(/^#\/planner\/item\/(\w+)/))) showPlannerItem(m[1]);
   else if ((m = hash.match(/^#\/planner(?:\/(list|board|calendar|trash))?/))) showPlanner(m[1] || 'today');
   else if ((m = hash.match(/^#\/p\/([\w-]+)/))) openProject(m[1]);
   else if (S.chat || S.view !== 'chat' || S.draft.project) newChat();

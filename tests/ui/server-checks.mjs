@@ -1353,6 +1353,38 @@ export const damageChecks = {
     deepEqual([(await found(pid)).project, (await found(pid)).tags], ['', []], 'the task stays, without its project');
   },
 
+  async 'Planner: reminders come once, from one Lumen, also over a restart'({ exe, env, home, ws, root }) {
+    const own = path.join(root, 'reminders-home'), to = path.join(own, 'shown.txt');
+    fs.mkdirSync(path.join(own, 'planner'), { recursive: true });
+    fs.copyFileSync(path.join(home, 'config.toml'), path.join(own, 'config.toml'));
+    const local = (ms) => { const d = new Date(Date.now() + ms); return new Date(d - d.getTimezoneOffset() * 6e4).toISOString().slice(0, 16); };
+    const soon = local(6 * 6e4), item = (id, title, o) => ({ id, kind: 'task', title, created: 1, updated: 1, source: 'user', ...o });
+    fs.writeFileSync(path.join(own, 'planner', 'planner.json'), JSON.stringify({ last_id: 9, reminders: { on: true, at: '00:00', before: 10 }, items: [
+      item('p1', 'Rapat <b> & kopi', { kind: 'event', when: soon }), item('p2', 'Later', { when: local(9e6) }), item('p3', 'Old', { when: '2020-01-01' })] }));
+    const shown = () => (fs.existsSync(to) ? fs.readFileSync(to, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
+    const run = await Promise.all([1, 2].map(() => anotherLumen({ exe, env: { ...env, LUMEN_REMINDERS_TO: to }, home: own, ws })));
+    let both = await Promise.all(run.map((start) => start()));
+    try {
+      for (let i = 0; i < 50 && shown().length < 2; i++) await sleep(100);
+      await sleep(500);
+      const [event, day] = shown();
+      equal(shown().length, 2);
+      ok(event.title === 'Rapat <b> & kopi' && event.id === 'p1' && /^Starts in [56] minutes, at /.test(event.body), JSON.stringify(event));
+      deepEqual(day, { title: '1 overdue task', body: 'Old', id: 'p3' });
+      const call = both[0].other.call;
+      equal((await call('/api/planner/settings', 'PUT', { reminders: { on: true, at: '25:00', before: 5 } })).status, 400);
+      deepEqual((await call('/api/planner/settings', 'PUT', { reminders: { on: true, at: '08:30', before: 5 } })).value, { access: 'write', reminders: { on: true, at: '08:30', before: 5 } });
+      equal((await call('/api/planner/reminders/test', 'POST')).status, 200);
+      equal(shown().length, 3);
+      await Promise.all(both.map((b) => b.stop()));
+      both = [await run[0]()];
+      await sleep(1000);
+      equal(shown().length, 3);
+    } finally {
+      await Promise.all(both.map((b) => b.stop()));
+    }
+  },
+
   async 'Planner: everything is there after a restart'({ exe, env, home, ws, root }) {
     const own = path.join(root, 'restart-home');
     fs.mkdirSync(own);

@@ -317,6 +317,9 @@ pub async fn serve(config: Arc<Config>, router: Arc<Router>, cwd: PathBuf, expli
     if config.serve.api_key.is_none() && !is_loopback_host(&config.serve.host) {
         println!("WARNING: listening on {} without serve.api_key - anyone on the network can run tools on this machine", config.serve.host);
     }
+    let page = format!("http://{shown}/");
+    crate::planner::reminders::on_click(move |to| crate::desktop::open_external(&format!("{page}{to}")));
+    crate::planner::reminders::start();
     axum::serve(listener, app).await?;
     Ok(())
 }

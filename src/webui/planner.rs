@@ -1,12 +1,13 @@
 //! Web UI API for the planner (see crate::planner).
 
 use super::*;
-use crate::planner::{self, Access, Fields};
+use crate::planner::{self, reminders, Access, Fields};
 
 pub fn routes() -> axum::Router<Shared> {
     axum::Router::new()
         .route("/api/planner", get(view))
         .route("/api/planner/settings", axum::routing::put(settings))
+        .route("/api/planner/reminders/test", post(test_reminder))
         .route("/api/planner/tags", post(add_tag))
         .route("/api/planner/tags/:name", axum::routing::patch(edit_tag).delete(remove_tag))
         .route("/api/planner/items", post(add))
@@ -25,7 +26,7 @@ async fn view() -> Response {
     match planner::read() {
         Ok(s) => {
             let (trash, items): (Vec<_>, Vec<_>) = s.items.into_iter().partition(|i| i.deleted.is_some());
-            Json(json!({"access": s.access, "items": items, "trash": trash, "tags": s.tags, "colors": planner::COLORS})).into_response()
+            Json(json!({"access": s.access, "reminders": s.reminders, "can_remind": reminders::available(), "items": items, "trash": trash, "tags": s.tags, "colors": planner::COLORS})).into_response()
         }
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
     }
@@ -96,12 +97,22 @@ async fn remove_tag(UrlPath(name): UrlPath<String>) -> Response {
 
 #[derive(Deserialize)]
 struct SettingsBody {
-    access: Access,
+    #[serde(default)]
+    access: Option<Access>,
+    #[serde(default)]
+    reminders: Option<reminders::Settings>,
 }
 
 async fn settings(Json(b): Json<SettingsBody>) -> Response {
     done(planner::update(|s| {
-        s.access = b.access;
-        Ok(json!({"access": s.access}))
+        if let Some(r) = b.reminders {
+            s.reminders = r.check()?;
+        }
+        s.access = b.access.unwrap_or(s.access);
+        Ok(json!({"access": s.access, "reminders": s.reminders}))
     }))
+}
+
+async fn test_reminder() -> Response {
+    done(tokio::task::spawn_blocking(reminders::test).await.unwrap_or_else(|e| Err(e.into())).map(|()| json!({"ok": true})))
 }

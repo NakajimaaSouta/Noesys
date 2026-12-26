@@ -58,6 +58,10 @@ Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{%USERPROF
 Name: "{group}\{cm:UninstallProgram,{#AppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{%USERPROFILE}"; IconFilename: "{app}\{#AppExe}"; Tasks: desktopicon
 
+[Registry]
+; Lumen writes this for its reminders; the uninstaller removes it.
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\Lumen.Planner"; Flags: dontcreatekey uninsdeletekey
+
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#StringChange(AppVerName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
