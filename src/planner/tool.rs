@@ -13,7 +13,7 @@ type Projects = [(String, String)];
 
 /// The system-prompt section ("" when off). It holds nothing that changes during the
 /// day: a changed prompt can't be read from the provider's cache.
-pub fn prompt_section(access: Access) -> String {
+pub fn prompt_section(access: Access, reminders: bool) -> String {
     if access == Access::Off {
         return String::new();
     }
@@ -29,6 +29,12 @@ pub fn prompt_section(access: Access) -> String {
     } else {
         "You may only read it; the user turned changes off in Settings → Personalization.\n"
     });
+    if reminders {
+        s.push_str(
+            "While Lumen is running it shows the user a notification shortly before anything with a time, and one in the morning about \
+             whole-day items. So `remind me at 3 pm` is a task with that time.\n",
+        );
+    }
     s
 }
 
@@ -396,6 +402,6 @@ mod tests {
         let actions = |a| tool_spec(a).input_schema["properties"]["action"]["enum"].as_array().unwrap().len();
         assert_eq!((actions(Access::Read), actions(Access::Write)), (2, 6));
         assert!(tool_spec(Access::Read).input_schema["properties"]["title"].is_null());
-        assert_eq!(prompt_section(Access::Off), "");
+        assert_eq!(prompt_section(Access::Off, true), "");
     }
 }

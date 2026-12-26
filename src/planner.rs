@@ -5,6 +5,7 @@
 //! Dates are the user's local ones, without a time zone: "2026-12-25" for a whole
 //! day, "2026-12-25T15:00" with a time. Written this way they sort as text.
 
+pub mod reminders;
 mod tool;
 
 pub use tool::{prompt_section, run_tool, tool_spec};
@@ -137,6 +138,8 @@ pub struct Item {
 pub struct Store {
     #[serde(default)]
     pub access: Access,
+    #[serde(default)]
+    pub reminders: reminders::Settings,
     /// The number of the newest id, of items, subtasks and comments. Ids are short, because
     /// models copy them.
     #[serde(default)]
@@ -247,6 +250,11 @@ pub fn update<T>(f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
 /// Off when the file can't be read: who turned it off must not be overruled.
 pub fn access() -> Access {
     read().map(|s| s.access).unwrap_or(Access::Off)
+}
+
+/// Does the user get reminders?
+pub fn reminds() -> bool {
+    reminders::available() && read().is_ok_and(|s| s.reminders.on)
 }
 
 fn now_ms() -> i64 {

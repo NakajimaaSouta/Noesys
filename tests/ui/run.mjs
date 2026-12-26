@@ -55,8 +55,10 @@ async function startLumen(name, mock) {
   fs.writeFileSync(path.join(home, 'config.toml'), `model = "mock/m1"\nfast_model = "mock/m1"\nretries = 1\n[providers.mock]\nkind = "openai"\nbase_url = "${mock.url}"\nmodels = ["m1", "m2"]\n[fallbacks]\n"mock/gone" = ["mock/m2"]\n[climb]\nmodels = ["mock/m1", "mock/m2"]\n[prices."mock/m1"]\ninput = 1\noutput = 2\n[prices."mock/m2"]\ninput = 10\noutput = 20\n`);
   // No real keys: nothing here may reach a real provider.
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/_(API_KEY|TOKEN)$/i.test(k)));
+  env.LUMEN_HOME = home;
+  env.LUMEN_REMINDERS_TO = path.join(home, 'reminders.txt'); // not on the screen of who runs this
   const port = await freePort();
-  const proc = spawn(exe, ['serve', '--port', String(port)], { cwd: ws, env: { ...env, LUMEN_HOME: home }, stdio: 'ignore', windowsHide: true });
+  const proc = spawn(exe, ['serve', '--port', String(port)], { cwd: ws, env, stdio: 'ignore', windowsHide: true });
   let dead = false;
   const gone = new Promise((r) => { for (const e of ['exit', 'error']) proc.once(e, () => { dead = true; r(); }); });
   cleanups.push(async () => { proc.kill(); await Promise.race([gone, sleep(3000)]); });

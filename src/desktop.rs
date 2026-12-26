@@ -79,6 +79,7 @@ pub async fn run(config: Arc<Config>, router: Arc<Router>, cwd: PathBuf, explici
     let (listener, port, _lock) = listen(&data_dir(), APP_PORT).await?;
     if let Some(listener) = listener {
         let app = crate::server::build_app(config.clone(), router, cwd, explicit_config);
+        crate::planner::reminders::start();
         tokio::spawn(async move {
             if let Err(e) = axum::serve(listener, app).await {
                 eprintln!("server stopped: {e}");
@@ -119,12 +120,14 @@ mod window {
     /// Commands sent from the page's custom title bar through
     /// `window.ipc.postMessage(...)`; applied on the event loop, where the
     /// window handle lives.
-    #[derive(Debug, Clone, Copy)]
+    #[derive(Debug, Clone)]
     enum Chrome {
         Minimize,
         ToggleMaximize,
         Close,
         Drag,
+        /// A reminder was clicked: come to the front and show this page ("#/planner").
+        Show(String),
     }
 
     #[derive(Serialize, Deserialize)]
@@ -181,7 +184,7 @@ mod window {
         assert!(!at(2500, 100) && !at(100, 1200) && !at(-1900, 0) && !at(100, -600));
     }
 
-    fn open_external(url: &str) {
+    pub fn open_external(url: &str) {
         // Links to other sites open in the default browser, not inside the app.
         if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") {
             use std::os::windows::process::CommandExt;
@@ -193,6 +196,10 @@ mod window {
         std::fs::create_dir_all(data_dir())?;
         let event_loop = EventLoopBuilder::<Chrome>::with_user_event().build();
         let proxy = event_loop.create_proxy();
+        let clicked = std::sync::Mutex::new(event_loop.create_proxy());
+        crate::planner::reminders::on_click(move |to| {
+            let _ = clicked.lock().unwrap_or_else(|e| e.into_inner()).send_event(Chrome::Show(to.to_string()));
+        });
         // No native title bar: the page draws its own, inside the header. The
         // undecorated shadow keeps the Windows 11 shadow, rounded corners and
         // the resize borders, and tao keeps hit-testing the window edges.
@@ -266,6 +273,11 @@ mod window {
                 Event::UserEvent(Chrome::Drag) => {
                     let _ = window.drag_window();
                 }
+                Event::UserEvent(Chrome::Show(to)) => {
+                    window.set_minimized(false);
+                    window.set_focus();
+                    let _ = webview.evaluate_script(&format!("location.hash = {};", serde_json::Value::from(to)));
+                }
                 Event::UserEvent(Chrome::Close)
                 | Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
                     save_placement(&window);
@@ -294,6 +306,8 @@ mod window {
 mod window {
     use super::*;
 
+    pub fn open_external(_: &str) {}
+
     pub fn open(url: &str, _token: Option<String>) -> Result<()> {
         println!("The desktop window is only built for Windows so far. Open {url} in a browser.");
         loop {
@@ -301,6 +315,8 @@ mod window {
         }
     }
 }
+
+pub use window::open_external;
 
 /// Show a fatal error: the app has no console to print it to.
 pub fn report_error(msg: &str) {

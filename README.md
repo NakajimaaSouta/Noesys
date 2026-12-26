@@ -239,7 +239,11 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
     tags). The ⋯ beside a tag, where you choose tags, renames, colours or deletes it everywhere.
   - *Projects*: a project's page lists its open tasks and coming events. Deleting a project keeps
     its tasks.
-  - Events can't repeat yet, and there are no reminders. Stored in `~/.lumen/planner/planner.json`; it is
+  - *Reminders*: a Windows notification 15 minutes before a task or an event with a time, and one at
+    9:00 with what is due that day and what is overdue. A click opens it. They come while Lumen is
+    open, also minimized (or while `lumen serve` runs); what came due while it was closed is made up
+    for at the next start. Change the times, try one or turn them off in *Settings → Personalization*.
+  - Events can't repeat yet. Stored in `~/.lumen/planner/planner.json`; it is
     part of a backup, and two running Lumens can change it at the same time.
 - **Skills** (as in Claude): a skill is a folder with a `SKILL.md` (front matter with
   `name` and `description`, then instructions; the folder may hold scripts and

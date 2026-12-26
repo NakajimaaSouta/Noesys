@@ -19,6 +19,15 @@ async function showPlanner(tab) {
   await loadPlanner();
 }
 
+/// Today with one item open: what a click on a reminder shows.
+async function showPlannerItem(id) {
+  history.replaceState(null, '', '#/planner'); // the same reminder can be clicked again
+  await showPlanner('today');
+  if (S.view !== 'planner') return;
+  if (plFind(id)) plOpen(id);
+  else toast('It is no longer in the planner.', true);
+}
+
 function plannerPage() {
   const trash = PL.tab === 'trash', filters = ['list', 'board', 'calendar'].includes(PL.tab);
   const tabs = h('div', { class: 'pn-tabs', role: 'tablist', 'aria-label': 'Planner view' }, PL_TABS.map(([k, label]) =>

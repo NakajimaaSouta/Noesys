@@ -323,7 +323,7 @@ impl Agent {
             // The user's tasks and events, looked up when they are needed.
             let access = crate::planner::access();
             if takes_tools && access != crate::planner::Access::Off {
-                self.system.push_str(&crate::planner::prompt_section(access));
+                self.system.push_str(&crate::planner::prompt_section(access, crate::planner::reminds()));
                 self.tools.push(crate::planner::tool_spec(access));
             }
         }
