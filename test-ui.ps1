@@ -1,31 +1,105 @@
-# Builds Noesys (debug) and runs the web UI tests in headless Chrome or Edge.
-# Uses a temporary folder and a pretend model, never your own chats or keys.
-#   .\test-ui.ps1                 all tests
-#   .\test-ui.ps1 -Only approval  only tests whose name contains "approval"
-#   .\test-ui.ps1 -Exe x.exe      test that program instead of building one
-param([string]$Only = '', [string]$Exe = '')
+# Builds Noesys and runs the UI test suite in a temporary environment.
+[CmdletBinding()]
+param(
+    [string]$Only = '',
+    [string]$Exe = ''
+)
 
-# Not 'Stop': cargo writes progress to stderr (see build.ps1).
 $ErrorActionPreference = 'Continue'
-if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-    Write-Host 'Node.js 22 or newer is needed: https://nodejs.org'
+
+function Stop-WithError {
+    param([string]$Message)
+
+    [Console]::Error.WriteLine($Message)
     exit 1
 }
 
-if (-not $Exe) {
-    $env:Path = "$(Join-Path $env:USERPROFILE '.cargo\bin');$(Join-Path $env:USERPROFILE 'winlibs\mingw64\bin');$env:Path"
-    # The same folder as in build.ps1, which says why it may have an older name.
-    if (-not $env:CARGO_TARGET_DIR) {
-        $data = '.noesys', '.lumen', '.orion', '.relay' | ForEach-Object { Join-Path $env:USERPROFILE $_ } | Where-Object { Test-Path $_ } | Select-Object -First 1
-        if (-not $data) { $data = Join-Path $env:USERPROFILE '.noesys' }
-        $env:CARGO_TARGET_DIR = Join-Path $data 'target'
+function Test-Node {
+    $node = Get-Command node -ErrorAction SilentlyContinue
+    if (-not $node) {
+        Stop-WithError 'Node.js 22 or newer is required: https://nodejs.org'
     }
-    cargo build --manifest-path (Join-Path $PSScriptRoot 'Cargo.toml')
-    if ($LASTEXITCODE) { exit $LASTEXITCODE }
-    $Exe = Join-Path $env:CARGO_TARGET_DIR 'debug\noesys.exe'
+
+    $versionOutput = (& $node.Source --version 2>$null | Select-Object -First 1)
+    if ($LASTEXITCODE -ne 0 -or $versionOutput -notmatch '^v([0-9]+)\.') {
+        Stop-WithError 'Could not determine the installed Node.js version.'
+    }
+
+    $major = [int]$Matches[1]
+    if ($major -lt 22) {
+        Stop-WithError "Node.js 22 or newer is required (found $versionOutput)."
+    }
+
+    return $node.Source
 }
 
-$nodeArgs = @((Join-Path $PSScriptRoot 'tests\ui\run.mjs'), $Exe)
-if ($Only) { $nodeArgs += $Only }
-& node $nodeArgs
+function Get-NoesysTargetDirectory {
+    if ($env:CARGO_TARGET_DIR) {
+        return $env:CARGO_TARGET_DIR
+    }
+
+    $dataDirectory = '.noesys', '.lumen', '.orion', '.relay' |
+        ForEach-Object { Join-Path $env:USERPROFILE $_ } |
+        Where-Object { Test-Path $_ } |
+        Select-Object -First 1
+
+    if (-not $dataDirectory) {
+        $dataDirectory = Join-Path $env:USERPROFILE '.noesys'
+    }
+
+    $env:CARGO_TARGET_DIR = Join-Path $dataDirectory 'target'
+    return $env:CARGO_TARGET_DIR
+}
+
+$nodeExe = Test-Node
+
+if (-not $Exe) {
+    $cargo = Get-Command cargo -ErrorAction SilentlyContinue
+    if (-not $cargo) {
+        Stop-WithError 'Rust/Cargo was not found. Install Rust from https://rustup.rs'
+    }
+
+    $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
+    $mingwBin = Join-Path $env:USERPROFILE 'winlibs\mingw64\bin'
+    $asExe = Join-Path $mingwBin 'as.exe'
+    if (-not (Test-Path $asExe)) {
+        Stop-WithError "MinGW-w64 was not found at $mingwBin. Install WinLibs at https://winlibs.com."
+    }
+
+    $env:Path = "$cargoBin;$mingwBin;$env:Path"
+    $targetDirectory = Get-NoesysTargetDirectory
+
+    Push-Location $PSScriptRoot
+    try {
+        & $cargo.Source build --manifest-path (Join-Path $PSScriptRoot 'Cargo.toml')
+        $buildExitCode = $LASTEXITCODE
+    } finally {
+        Pop-Location
+    }
+
+    if ($buildExitCode -ne 0) {
+        exit $buildExitCode
+    }
+
+    $Exe = Join-Path $targetDirectory 'debug\noesys.exe'
+} elseif (-not [System.IO.Path]::IsPathRooted($Exe)) {
+    $Exe = Join-Path $PSScriptRoot $Exe
+}
+
+$resolvedExe = [System.IO.Path]::GetFullPath($Exe)
+if (-not (Test-Path -LiteralPath $resolvedExe -PathType Leaf)) {
+    Stop-WithError "Noesys executable was not found: $resolvedExe"
+}
+
+$testRunner = Join-Path $PSScriptRoot 'tests\ui\run.mjs'
+if (-not (Test-Path -LiteralPath $testRunner -PathType Leaf)) {
+    Stop-WithError "UI test runner was not found: $testRunner"
+}
+
+$nodeArguments = @($testRunner, $resolvedExe)
+if ($Only) {
+    $nodeArguments += $Only
+}
+
+& $nodeExe $nodeArguments
 exit $LASTEXITCODE
