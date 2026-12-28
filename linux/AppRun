@@ -1,0 +1,8 @@
+#!/bin/sh
+# Starts Noesys from the AppImage: on its own as the app, with arguments as the command `noesys`.
+here=$(dirname "$(readlink -f "$0")")
+# These are about the AppImage. The commands that the agent runs shouldn't get them:
+# ARGV0, for example, confuses zsh and rustup.
+unset APPDIR APPIMAGE ARGV0 OWD
+[ $# -gt 0 ] || set -- app
+exec "$here/usr/bin/noesys" "$@"

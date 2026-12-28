@@ -1,0 +1,15 @@
+# Makes the Linux packages. linux.ps1 runs it; it isn't part of Noesys.
+[package]
+name = "noesys-packages"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+# Writes SquashFS, the file system inside an AppImage. Without zstd and xz it needs no C compiler.
+backhand = { version = "0.25", default-features = false, features = ["gzip"] }
+flate2 = "1"
+tar = { version = "0.4", default-features = false }

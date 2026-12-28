@@ -1,0 +1,13 @@
+Package: noesys
+Version: {version}
+Architecture: amd64
+Maintainer: NakajimaaSouta <99324732+NakajimaaSouta@users.noreply.github.com>
+Installed-Size: {size}
+Depends: ca-certificates
+Recommends: xdg-utils
+Section: devel
+Priority: optional
+Homepage: https://github.com/NakajimaaSouta/Noesys
+Description: Coding agent for the AI model you choose
+ Give it a folder and a task, and it reads, edits and runs code there. It opens
+ in your web browser, or works in the terminal as the command noesys.

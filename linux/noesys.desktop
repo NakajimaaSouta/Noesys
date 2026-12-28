@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Noesys
+GenericName=Coding Agent
+Comment=Reads, edits and runs code in your projects with the AI model you choose
+Exec=noesys app
+Icon=noesys
+Terminal=false
+StartupNotify=false
+Categories=Development;
+Keywords=AI;agent;code;chat;
