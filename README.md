@@ -78,25 +78,28 @@ files and the `LUMEN_HOME` variable keep working.
 
 ## Linux
 
-`Noesys-0.1.0-linux-x86_64.tar.gz` from the [releases](../../releases) holds one program
-that needs nothing else and runs on any x86-64 distribution:
+The [releases](../../releases) have two packages for Linux, both for 64-bit PCs (x86-64):
 
-```sh
-tar -xzf Noesys-0.1.0-linux-x86_64.tar.gz
-install -Dm755 Noesys-0.1.0-linux-x86_64/noesys ~/.local/bin/noesys
-noesys app     # the web UI, in your browser
-noesys         # the agent in the terminal, for the folder you are in
-```
+- **Debian, Ubuntu, Mint** and others made from them: `noesys_0.1.0_amd64.deb`. Open it with the
+  software center, or run `sudo apt install ./noesys_0.1.0_amd64.deb` in the folder it is in.
+  Noesys is then in the applications menu, and `noesys` starts the agent in the terminal.
+- **Any other distribution**: `Noesys-0.1.0-x86_64.AppImage`, one file that needs no installation.
+  Allow it to run (in the file's properties, or with `chmod +x`) and double-click it. In a terminal
+  it takes the same options as the `noesys` command: `./Noesys-0.1.0-x86_64.AppImage -C ~/project`
+  starts the agent there. If nothing opens, the terminal also shows why: usually FUSE is missing,
+  which is in the `fuse3` package.
 
-If the shell doesn't find `noesys`, add `~/.local/bin` to your `PATH`. A minimal container may
-also need the `ca-certificates` package. Three things are only there on Windows so far: a window
-of its own, the folder picker (type the path instead) and the planner's reminders.
+Noesys opens in your browser and keeps running when you close the tab. To end it, click your name at
+the bottom left and choose **Quit Noesys**. Do the same after an update, then open it again. It
+knows the `PATH` and the API keys that your shell sets, also from `~/.bashrc`. Three things are only
+there on Windows so far: a window of its own, the folder picker (type the path instead) and the
+planner's reminders.
 
 Do other people log in to the same computer? Then set `api_key` under `[serve]` in
 `~/.noesys/config.toml` first. They can reach `127.0.0.1` too, and without a key whoever opens the
 web UI can run commands as you.
 
-`.\linux.ps1` builds the `.tar.gz` on a Windows PC. To build on Linux itself, install Rust, a C
+`.\linux.ps1` builds both on a Windows PC, into `dist`. To build on Linux itself, install Rust, a C
 compiler, `pkg-config` and OpenSSL's headers (`libssl-dev` on Debian and Ubuntu), then run
 `cargo build --release`.
 
@@ -237,7 +240,7 @@ noesys serve                             # web UI + gateway on http://127.0.0.1:
   and position are remembered; links to other sites open in your browser.
   `noesys app --install` adds Noesys to the Start Menu and the desktop. Keep
   `WebView2Loader.dll` next to `noesys.exe` (`build.ps1` copies it to `bin`).
-  On Linux `noesys app` opens it in your browser, and Ctrl+C in the terminal quits it.
+  On Linux it opens in your browser instead, and *Quit Noesys* in the menu behind your name ends it.
 - **MCP servers** (Model Context Protocol, as in Claude Desktop and Claude Code):
   connect local servers (stdio: a command such as `npx -y @modelcontextprotocol/server-github`)
   or remote ones (Streamable HTTP, with headers such as `Authorization`), and their
@@ -542,7 +545,7 @@ src/
   webui/             index.html, app.js, planner/ (one file per view), their .css, icon.svg (embedded in the binary)
   session.rs         ~/.noesys/sessions persistence
 tests/ui/            web UI tests (run with test-ui.ps1)
-linux.ps1            the Linux build, made on Windows
+linux.ps1            the Linux packages, made on Windows (linux/ puts them together)
 ```
 
 ## License
