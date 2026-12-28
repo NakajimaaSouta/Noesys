@@ -11,9 +11,8 @@ anything else) can use the same routing table as one connection.
 
 ## Where it comes from
 
-`../reference/desktop-0.1.4` is the Open WebUI Desktop source (from the zip in this
-folder; `open-webui-x64-setup.exe` is the packaged build of the same app). Reading
-it shows Desktop is an Electron launcher, not the chat app itself:
+Noesys began with reading the source of Open WebUI Desktop 0.1.4. Desktop turned out to be
+an Electron launcher, not the chat app itself:
 
 | Open WebUI Desktop (Electron/TS) | Noesys (Rust) |
 |---|---|
@@ -57,7 +56,7 @@ checks to `page-checks.mjs` and API checks to `server-checks.mjs`.
 
 ```powershell
 winget install JRSoftware.InnoSetup      # once
-.\installer.ps1                          # -> .\dist\Noesys-0.1.9-Setup.exe
+.\installer.ps1                          # -> .\dist\Noesys-0.1.0-Setup.exe
 ```
 
 `installer.ps1` runs the release build and then compiles
@@ -65,7 +64,7 @@ winget install JRSoftware.InnoSetup      # once
 user into `%LOCALAPPDATA%\Programs\Noesys` (no admin prompt; an all-users install is
 offered in the dialog), adds Start Menu and optional desktop shortcuts, and
 registers an uninstaller that can also delete `~/.noesys`. It warns when the
-WebView2 Runtime is missing. The current packaged build is version 0.1.9.
+WebView2 Runtime is missing. The current packaged build is version 0.1.0.
 
 ### Coming from Lumen
 
@@ -516,3 +515,7 @@ src/
   session.rs         ~/.noesys/sessions persistence
 tests/ui/            web UI tests (run with test-ui.ps1)
 ```
+
+## License
+
+[MIT](LICENSE)
