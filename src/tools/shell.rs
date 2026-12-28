@@ -16,6 +16,11 @@ const KEEP: usize = 512 * 1024;
 /// How long to wait for the rest of the output once the shell has exited.
 const DRAIN: Duration = Duration::from_secs(2);
 
+/// Not on every Linux: Alpine and NixOS only have `sh` there.
+pub fn has_bash() -> bool {
+    Path::new("/bin/bash").exists()
+}
+
 fn shell_command(cmd: &str) -> Command {
     if cfg!(windows) {
         let mut c = Command::new("powershell.exe");
@@ -28,7 +33,7 @@ fn shell_command(cmd: &str) -> Command {
         c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script]);
         c
     } else {
-        let shell = if std::path::Path::new("/bin/bash").exists() { "/bin/bash" } else { "/bin/sh" };
+        let shell = if has_bash() { "/bin/bash" } else { "/bin/sh" };
         let mut c = Command::new(shell);
         c.args(["-c", cmd]);
         c
@@ -56,11 +61,28 @@ fn kill_tree(pid: u32) {
 /// group of its own, so that Ctrl+C in a terminal still reaches the command.
 #[cfg_attr(windows, allow(dead_code))]
 fn kill_family(pid: u32) {
-    let ps = std::process::Command::new("ps").args(["-A", "-o", "pid=", "-o", "ppid="]).stderr(Stdio::null()).output();
-    let table = ps.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let mut table = parents(Path::new("/proc"));
+    if table.is_empty() {
+        let ps = std::process::Command::new("ps").args(["-A", "-o", "pid=", "-o", "ppid="]).stderr(Stdio::null()).output();
+        table = ps.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    }
     let pids: Vec<String> = family(&table, pid).iter().map(u32::to_string).collect();
     // `kill` is part of every shell, not of every system.
     let _ = std::process::Command::new("sh").args(["-c", &format!("kill -s KILL {}", pids.join(" "))]).stderr(Stdio::null()).status();
+}
+
+/// Lines of "pid parent" from Linux's /proc: containers often have no `ps`.
+#[cfg_attr(windows, allow(dead_code))]
+fn parents(proc: &Path) -> String {
+    let line = |e: std::fs::DirEntry| {
+        let stat = std::fs::read(e.path().join("stat")).ok()?;
+        // "12 (name) S 1 …": the name can have spaces and brackets, and be cut within a letter.
+        let stat = String::from_utf8_lossy(&stat);
+        let (pid, _) = stat.split_once(' ')?;
+        let parent = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?;
+        Some(format!("{pid} {parent}\n"))
+    };
+    std::fs::read_dir(proc).into_iter().flatten().flatten().filter_map(line).collect()
 }
 
 /// `pid` and its descendants, from lines of "pid parent".
@@ -324,6 +346,19 @@ mod tests {
         assert_eq!(family("", 10), [10]);
     }
 
+    #[test]
+    fn parents_are_read_whatever_a_program_is_called() {
+        let dir = std::env::temp_dir().join(format!("noesys-test-proc-{}", std::process::id()));
+        for (pid, stat) in [("7", &b"7 (sh) S 1 7 7 0"[..]), ("8", b"8 (a) S 99 (b) R 7 7 7 0"), ("9", b"9 (caf\xc3) S 8 7 7 0"), ("net", b"")] {
+            std::fs::create_dir_all(dir.join(pid)).unwrap();
+            std::fs::write(dir.join(pid).join("stat"), stat).unwrap();
+        }
+        let table = parents(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(family(&table, 7), [7, 8, 9]);
+        assert_eq!(parents(&dir), "");
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn a_command_too_long_for_windows_says_so() {
@@ -334,25 +369,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[cfg(windows)]
     #[tokio::test]
     async fn a_background_process_does_not_hold_the_turn() {
         let (ctx, dir) = test_ctx("background");
         let t0 = Instant::now();
-        let cmd = "Start-Process -NoNewWindow ping -ArgumentList '-n','25','127.0.0.1'; 'started'";
+        let cmd = if cfg!(windows) { "Start-Process -NoNewWindow ping -ArgumentList '-n','25','127.0.0.1'; 'started'" } else { "sleep 25 & echo started" };
         let out = bash(&ctx, &json!({"command": cmd})).await.unwrap();
         assert!(t0.elapsed() < Duration::from_secs(20), "waited {:?}", t0.elapsed());
         assert!(out.content.contains("started") && out.content.contains("still running"), "{}", out.content);
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[cfg(windows)]
     #[tokio::test]
     async fn dropping_a_command_kills_what_it_started() {
         let (ctx, dir) = test_ctx("drop");
         let mark = dir.join("mark.txt");
         // The grandchild writes the file only if it outlives the drop.
-        let cmd = format!("powershell -NoProfile -Command \"Set-Content ready.txt 1; Start-Sleep 5; Set-Content '{}' x\"", mark.display());
+        let cmd = if cfg!(windows) {
+            format!("powershell -NoProfile -Command \"Set-Content ready.txt 1; Start-Sleep 5; Set-Content '{}' x\"", mark.display())
+        } else {
+            format!("sh -c 'echo 1 > ready.txt; sleep 5; echo x > \"{}\"'; echo", mark.display())
+        };
         let input = json!({"command": cmd});
         let ready = dir.join("ready.txt");
         tokio::select! {

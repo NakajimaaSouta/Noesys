@@ -181,7 +181,8 @@ fn could_not_start(output: &str) -> bool {
         Regex::new(r"(?m)^test result: |\b[1-9]\d* (?:tests? )?(?:passed|failed|passing|failing)\b|^Ran [1-9]\d* tests?\b|^(?:--- )?FAIL\b|^not ok\b").expect("valid pattern")
     });
     static MISSING: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)is not recognized as |command not found|No module named '?(?:pytest|unittest|nose)\b|Missing script: |could not find `Cargo\.toml`").expect("valid pattern")
+        // PowerShell, bash, then the `sh` of Debian and Alpine: "sh: 1: jest: not found".
+        Regex::new(r"(?im)is not recognized as |command not found|^\S*sh: (?:(?:line )?\d+: )?[^:\n]+: not found$|No module named '?(?:pytest|unittest|nose)\b|Missing script: |could not find `Cargo\.toml`").expect("valid pattern")
     });
     MISSING.is_match(output) && !RAN.is_match(output)
 }
@@ -322,6 +323,10 @@ mod tests {
     fn a_missing_test_program_is_no_failure() {
         assert!(could_not_start("npm : The term 'npm' is not recognized as the name of a cmdlet"));
         assert!(could_not_start("/usr/bin/python: No module named pytest"));
+        assert!(could_not_start("> jest\n\nsh: 1: jest: not found\nnpm error code 127"));
+        assert!(could_not_start("./test.sh: line 2: jest: not found"));
+        assert!(!could_not_start("sh: 1: jest: not found\nTests:       1 failed, 1 total"));
+        assert!(!could_not_start("Error: page: not found"));
         assert!(!could_not_start("ModuleNotFoundError: No module named 'shop.cart'"));
         assert!(!could_not_start("AssertionError: 1 != 2"));
         // Tests that ran and failed may well print such words.

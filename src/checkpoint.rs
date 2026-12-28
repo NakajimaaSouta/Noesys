@@ -288,6 +288,26 @@ pub struct Found {
     pub lost: Vec<(PathBuf, &'static str)>,
 }
 
+/// When a file was made, if the system knows.
+#[cfg(not(target_os = "linux"))]
+fn made(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.created().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn made(path: &Path) -> Option<SystemTime> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `path` ends with a zero byte, and `about` has room for all that statx writes.
+    let mut about: libc::statx = unsafe { std::mem::zeroed() };
+    let done = unsafe { libc::statx(libc::AT_FDCWD, path.as_ptr(), 0, libc::STATX_BTIME, &mut about) } == 0;
+    if !done || about.stx_mask & libc::STATX_BTIME == 0 {
+        return None; // not every file system records it
+    }
+    let t = about.stx_btime;
+    SystemTime::UNIX_EPOCH.checked_add(Duration::new(t.tv_sec.try_into().ok()?, t.tv_nsec))
+}
+
 const NO_COPY: &str = "they are too large, or could not be read before";
 const NOT_A_FILE: &str = "they are no longer ordinary files";
 const UNSURE: &str = "the ignore rules changed too, and they may have been there before";
@@ -333,7 +353,7 @@ impl Checkpoint {
             }
             let m = std::fs::metadata(&path).ok();
             // Reverting deletes it, so be sure that it wasn't there, just ignored.
-            if !same_rules && !m.as_ref().and_then(|m| m.created().ok()).is_some_and(|t| t >= self.taken) {
+            if !same_rules && !made(&path).is_some_and(|t| t >= self.taken) {
                 out.lost.push((path, UNSURE));
             } else if m.is_some_and(|m| m.len() > MAX_FILE_BYTES) {
                 out.lost.push((path, NO_COPY));
@@ -437,6 +457,7 @@ mod tests {
         write(ws.join("keys.env"), "secret");
         std::thread::sleep(Duration::from_millis(20));
         let c = store.take(&GO).unwrap();
+        std::thread::sleep(Duration::from_millis(20)); // the clock of Linux's files lags a little
         write(ws.join(".gitignore"), "");
         write(ws.join("made.txt"), "x");
         assert_eq!(seen(&ws, &c), [".gitignore: *.env\n", "made.txt: new", "keys.env!"]);

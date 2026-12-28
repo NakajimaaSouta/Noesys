@@ -178,7 +178,9 @@ fn command_allowed(pattern: &str, command: &str) -> bool {
     }
     // git's --output writes a file from otherwise read-only commands.
     let bare: String = command.to_lowercase().chars().filter(|c| !matches!(c, '"' | '\'')).collect();
-    !(bare.starts_with("git ") && bare.contains("--out") && !pattern.contains("--out"))
+    // In bash also `--o\utput` and `--o$x"utput"` are that option.
+    let hidden = !cfg!(windows) && command.contains(['\\', '$']);
+    !(bare.starts_with("git ") && (hidden || bare.contains("--out")) && !pattern.contains("--out"))
 }
 
 /// The paths a rule may be written against, for one target.
@@ -568,6 +570,10 @@ mod tests {
             "git diff --output=src/main.rs",
             "git diff --o\"ut\"put=src/main.rs",
         ] {
+            assert!(!bash("Bash(git diff*)", cmd), "{cmd}");
+        }
+        #[cfg(not(windows))]
+        for cmd in [r"git diff --o\utput=a.rs", r#"git diff --o$x"utput"=a.rs"#, r"git diff $'--\x6futput=a.rs'"] {
             assert!(!bash("Bash(git diff*)", cmd), "{cmd}");
         }
         // A chain the rule spells out is what the user meant.

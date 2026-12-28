@@ -1,12 +1,14 @@
 //! `noesys app`: Noesys as a desktop app, like Claude Desktop. The web UI server
 //! runs inside the process on 127.0.0.1 and a native window (WebView2 on
 //! Windows) shows it. Closing the window quits the app. `noesys app --install`
-//! adds Start Menu and desktop shortcuts.
+//! adds Start Menu and desktop shortcuts. Without WebView2, on Linux and macOS,
+//! the user's browser shows it, and its page has a Quit.
 
 use crate::config::{self, Config};
 use crate::router::Router;
 use anyhow::{bail, Context, Result};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// The app's own port, apart from `noesys serve`, so both can run at once.
@@ -14,6 +16,24 @@ pub const APP_PORT: u16 = 4142;
 
 fn data_dir() -> PathBuf {
     config::home_dir().join("desktop")
+}
+
+/// Set where a browser shows the app: there, closing the page doesn't end it.
+static CAN_QUIT: AtomicBool = AtomicBool::new(false);
+
+/// May the page end this Noesys?
+pub fn can_quit() -> bool {
+    CAN_QUIT.load(Ordering::Relaxed)
+}
+
+/// End the app, once the page that asked for it has its answer.
+pub fn quit() {
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        // Exiting doesn't run destructors: end the commands and MCP servers by hand.
+        crate::tools::kill_all();
+        std::process::exit(0);
+    });
 }
 
 /// Held for as long as this data folder's app runs, so None means it is open
@@ -77,7 +97,14 @@ async fn a_stranger_on_the_port_is_not_shown() {
 
 pub async fn run(config: Arc<Config>, router: Arc<Router>, cwd: PathBuf, explicit_config: Option<PathBuf>) -> Result<()> {
     let (listener, port, _lock) = listen(&data_dir(), APP_PORT).await?;
+    let url = format!("http://127.0.0.1:{port}/");
+    if !cfg!(windows) && listener.is_none() {
+        println!("Noesys is open already, at {url}");
+        open_external(&url);
+        return Ok(());
+    }
     if let Some(listener) = listener {
+        CAN_QUIT.store(!cfg!(windows), Ordering::Relaxed);
         let app = crate::server::build_app(config.clone(), router, cwd, explicit_config);
         crate::planner::reminders::start();
         tokio::spawn(async move {
@@ -86,12 +113,12 @@ pub async fn run(config: Arc<Config>, router: Arc<Router>, cwd: PathBuf, explici
             }
         });
     }
-    let url = format!("http://127.0.0.1:{port}/");
     window::open(&url, config.serve.api_key.clone())
 }
 
 /// Is `url` a page of `origin` (scheme, host and port)? A plain prefix test would
 /// also accept `http://127.0.0.1:41420` and `http://127.0.0.1:4142@evil.example`.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn same_origin(url: &str, origin: &str) -> bool {
     url.strip_prefix(origin).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
 }
@@ -302,14 +329,26 @@ mod window {
     }
 }
 
+/// Elsewhere the user's browser shows the app.
 #[cfg(not(windows))]
 mod window {
     use super::*;
 
-    pub fn open_external(_: &str) {}
+    pub fn open_external(url: &str) {
+        use std::os::unix::process::CommandExt;
+        use std::process::Stdio;
+        let program = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        let mut cmd = std::process::Command::new(program);
+        // A group of its own: Ctrl+C in the terminal ends Noesys, not the browser.
+        cmd.arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
+        if let Ok(mut child) = cmd.spawn() {
+            std::thread::spawn(move || child.wait());
+        }
+    }
 
     pub fn open(url: &str, _token: Option<String>) -> Result<()> {
-        println!("The desktop window is only built for Windows so far. Open {url} in a browser.");
+        println!("Noesys is open at {url} (Ctrl+C here quits it)");
+        open_external(url);
         loop {
             std::thread::park();
         }
@@ -321,7 +360,13 @@ pub use window::open_external;
 /// Show a fatal error: the app has no console to print it to.
 pub fn report_error(msg: &str) {
     let _ = std::fs::create_dir_all(data_dir());
-    let _ = std::fs::write(data_dir().join("error.log"), msg);
+    let log = data_dir().join("error.log");
+    let _ = std::fs::write(&log, msg);
+    // Started from the menu: the user's text editor shows it.
+    #[cfg(not(windows))]
+    if !std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+        open_external(&log.to_string_lossy());
+    }
     #[cfg(windows)]
     {
         #[link(name = "user32")]

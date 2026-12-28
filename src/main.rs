@@ -11,6 +11,8 @@ mod folder_picker;
 mod config;
 mod desktop;
 mod images;
+#[cfg(unix)]
+mod login_shell;
 mod mcp;
 mod memory;
 mod permissions;
@@ -82,9 +84,9 @@ enum Cmd {
         #[arg(long)]
         host: Option<String>,
     },
-    /// Open Noesys as a desktop app (its own window, like Claude Desktop).
+    /// Open Noesys as a desktop app: its own window on Windows, your browser elsewhere.
     App {
-        /// Add Noesys to the Start Menu and the desktop instead.
+        /// Windows: add Noesys to the Start Menu and the desktop instead.
         #[arg(long)]
         install: bool,
     },
@@ -97,8 +99,17 @@ enum Cmd {
     ExtractText,
 }
 
+fn main() {
+    // Before the runtime starts its threads, see there.
+    #[cfg(unix)]
+    if std::env::args().nth(1).as_deref() == Some("app") {
+        login_shell::use_environment();
+    }
+    start();
+}
+
 #[tokio::main]
-async fn main() {
+async fn start() {
     ui::init();
     if let Err(e) = run().await {
         if std::env::args().nth(1).as_deref() == Some("app") {
@@ -128,7 +139,8 @@ async fn run() -> Result<()> {
     if let Some(Cmd::Init) = cli.command {
         let path = config::init_config()?;
         println!("config: {}", path.display());
-        println!("Set an API key, e.g.  $env:ANTHROPIC_API_KEY=\"...\"  or OPENROUTER_API_KEY / OPENAI_API_KEY,");
+        let set = if cfg!(windows) { "$env:" } else { "export " };
+        println!("Set an API key, e.g.  {set}ANTHROPIC_API_KEY=\"...\"  or OPENROUTER_API_KEY / OPENAI_API_KEY,");
         println!("or point a provider at a local llama.cpp / Ollama server. Then run `noesys`.");
         return Ok(());
     }

@@ -681,7 +681,14 @@ fn link(from: &Path, to: &Path) -> Result<()> {
 impl Copy {
     fn new(from: &Path, cancel: &AtomicBool) -> Result<Copy> {
         let dir = plain_path(&real_path(&std::env::temp_dir())).join(format!("{PREFIX}{}", crate::providers::new_id("p")));
+        #[cfg(windows)]
         std::fs::create_dir_all(&dir)?;
+        #[cfg(not(windows))]
+        {
+            // The temporary folder is everyone's here: only the user may open the copy.
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        }
         let mut copy = Copy { dir: dir.clone(), links: Vec::new(), bytes: 0, files: 0 };
         copy.fill(from, &dir, cancel)?;
         Ok(copy)
@@ -1121,7 +1128,7 @@ mod tests {
     const SAME: &str = if cfg!(windows) {
         "if ((Get-Content app.txt) -ne (Get-Content tests/want.txt)) { exit 1 }"
     } else {
-        "cmp app.txt tests/want.txt"
+        "test \"$(cat app.txt)\" = \"$(cat tests/want.txt)\""
     };
 
     #[tokio::test]

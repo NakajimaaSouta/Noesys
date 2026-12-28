@@ -298,16 +298,28 @@ pub fn home_dir() -> PathBuf {
     DIR.get_or_init(|| {
         // LUMEN_HOME is the older name: passing over it would open the user's real folder.
         let set = |name: &str| std::env::var_os(name).filter(|d| !d.is_empty()).map(PathBuf::from);
-        if let Some(dir) = set("NOESYS_HOME").or_else(|| set("LUMEN_HOME")) {
-            return dir;
-        }
-        // Unit tests leave the user's real folder alone.
-        if cfg!(test) {
-            return std::env::temp_dir().join("noesys-test-home");
-        }
-        own_folder(&dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")))
+        let dir = if let Some(dir) = set("NOESYS_HOME").or_else(|| set("LUMEN_HOME")) {
+            dir
+        } else if cfg!(test) {
+            // Unit tests leave the user's real folder alone.
+            std::env::temp_dir().join("noesys-test-home")
+        } else {
+            own_folder(&dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")))
+        };
+        #[cfg(unix)]
+        make_private(&dir);
+        dir
     })
     .clone()
+}
+
+/// Make the data folder, if it isn't there yet, so that only its owner can open it: it
+/// holds keys and chats. Windows keeps a user's folders private by itself.
+#[cfg(unix)]
+fn make_private(dir: &Path) {
+    use std::os::unix::fs::DirBuilderExt;
+    // Whoever needs the folder says why it can't be made.
+    let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir);
 }
 
 /// The app's folder in `base`. It used to be called relay, orion, then Lumen: the
@@ -565,6 +577,23 @@ mod tests {
         put(".lumen/config.toml");
         assert_eq!(own_folder(&base), new);
         assert!(old.join("config.toml").exists() && !new.join("config.toml").exists());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn others_cannot_open_a_new_data_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("noesys-test-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("home").join(".noesys");
+        let mode = || std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        make_private(&dir);
+        assert_eq!(mode(), 0o700);
+        // Who may open one that is there already is the user's choice.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        make_private(&dir);
+        assert_eq!(mode(), 0o750);
         std::fs::remove_dir_all(base).unwrap();
     }
 

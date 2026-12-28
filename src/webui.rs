@@ -344,6 +344,7 @@ pub fn routes() -> axum::Router<Shared> {
         }))
         .route("/assets/icon.png", get(|| async { asset_png("image/png", ICON_PNG) }))
         .route("/api/info", get(info))
+        .route("/api/quit", post(quit))
         .route("/api/models", get(models))
         .route("/api/workspace", get(workspace_info))
         .route("/api/pick-folder", post(pick_folder))
@@ -810,8 +811,27 @@ async fn info(State(st): State<Shared>, headers: HeaderMap) -> Response {
         "permission_mode": permissions::mode_name(&cfg.permissions.mode),
         "platform": std::env::consts::OS,
         "folder_picker": crate::folder_picker::AVAILABLE && crate::server::asked_locally(&headers),
+        "can_quit": crate::desktop::can_quit(),
     }))
     .into_response()
+}
+
+/// End the app from its page (see desktop.rs).
+async fn quit(State(st): State<Shared>) -> Response {
+    if !crate::desktop::can_quit() {
+        return err(StatusCode::FORBIDDEN, "only a Noesys that was opened as an app can be ended from its page");
+    }
+    // Replies that are running stop first: that saves what they have.
+    let chats: Vec<_> = st.chats.lock().await.values().cloned().collect();
+    chats.iter().for_each(|h| h.cancel.store(true, Ordering::SeqCst));
+    for _ in 0..30 {
+        if !chats.iter().any(|h| h.busy.load(Ordering::SeqCst)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    crate::desktop::quit();
+    Json(json!({"ok": true})).into_response()
 }
 
 async fn models(State(st): State<Shared>) -> Response {

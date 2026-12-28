@@ -143,8 +143,10 @@ fn spec(name: &str, description: &str, schema: Value) -> ToolSpec {
 pub fn shell_name() -> &'static str {
     if cfg!(windows) {
         "PowerShell"
-    } else {
+    } else if shell::has_bash() {
         "bash"
+    } else {
+        "sh"
     }
 }
 

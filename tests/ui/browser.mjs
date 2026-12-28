@@ -7,10 +7,12 @@ import path from 'node:path';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export function findBrowser() {
-  const { NOESYS_TEST_BROWSER, ProgramFiles, LOCALAPPDATA } = process.env;
+  const { NOESYS_TEST_BROWSER, ProgramFiles, LOCALAPPDATA, PATH } = process.env;
   const roots = [ProgramFiles, process.env['ProgramFiles(x86)'], LOCALAPPDATA].filter(Boolean);
+  const linux = process.platform === 'win32' ? [] : ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'microsoft-edge'];
   const found = [
     NOESYS_TEST_BROWSER,
+    ...linux.flatMap((name) => PATH.split(':').map((dir) => path.join(dir, name))),
     ...roots.map((r) => path.join(r, 'Google/Chrome/Application/chrome.exe')),
     ...roots.map((r) => path.join(r, 'Microsoft/Edge/Application/msedge.exe')),
   ].find((p) => p && fs.existsSync(p));

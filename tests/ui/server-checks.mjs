@@ -46,6 +46,8 @@ export function client(base, ws) {
 }
 
 const tool = (name, input) => `#tool ${name} ${JSON.stringify(input)}`;
+/// A command in the syntax of the shell that Noesys uses on this system.
+const shell = (powershell, bash) => (process.platform === 'win32' ? powershell : bash);
 const asked = (events) => events.some((e) => e.type === 'permission');
 const result = (events) => String(events.find((e) => e.type === 'tool_result')?.content);
 
@@ -63,6 +65,7 @@ const changes = async (api, id) => (await api.call('/api/chats/' + id)).value.it
 function unzipped(root, name, bytes) {
   const zip = path.join(root, name);
   fs.writeFileSync(zip, Buffer.from(bytes));
+  if (process.platform !== 'win32') return execFileSync('unzip', ['-p', zip], { maxBuffer: 1e9 });
   return execFileSync(path.join(process.env.SystemRoot, 'System32', 'tar.exe'), ['-xOf', zip], { maxBuffer: 1e9 });
 }
 
@@ -196,7 +199,7 @@ export const serverChecks = {
   },
 
   async 'An allowed command cannot bring another one along'({ api, ws }) {
-    const events = await api.turn(await api.chat(), tool('Bash', { command: 'git diff --stat; Set-Content chain.txt hi' }));
+    const events = await api.turn(await api.chat(), tool('Bash', { command: 'git diff --stat; ' + shell('Set-Content chain.txt hi', 'touch chain.txt') }));
     deepEqual([asked(events), fs.existsSync(path.join(ws, 'chain.txt'))], [true, false]);
   },
 
@@ -271,7 +274,7 @@ export const serverChecks = {
 
   async 'A background process does not hold up the reply'({ api }) {
     const id = await api.chat({ permission_mode: 'bypass' });
-    const command = "$p = Start-Process -NoNewWindow -PassThru ping -ArgumentList '-n','15','127.0.0.1'; \"pid=$($p.Id)\"";
+    const command = shell("$p = Start-Process -NoNewWindow -PassThru ping -ArgumentList '-n','15','127.0.0.1'; \"pid=$($p.Id)\"", 'sleep 15 & echo "pid=$!"');
     const t0 = Date.now();
     const events = await api.turn(id, tool('Bash', { command }));
     const ms = Date.now() - t0;
@@ -332,15 +335,16 @@ export const serverChecks = {
     const has = (f) => fs.existsSync(path.join(cwd, f));
     fs.writeFileSync(path.join(cwd, '.gitignore'), '*.log\n');
     const id = await api.chat({ cwd, permission_mode: 'bypass' });
-    await api.turn(id, tool('Bash', { command: 'Remove-Item calc.mjs; mkdir made | Out-Null; Set-Content made/new.mjs 1; Set-Content x.log 1' }));
-    await api.turn(id, tool('Bash', { command: 'Get-ChildItem' }));
+    await api.turn(id, tool('Bash', { command: shell('Remove-Item calc.mjs; mkdir made | Out-Null; Set-Content made/new.mjs 1; Set-Content x.log 1',
+      'rm calc.mjs; mkdir made; echo 1 > made/new.mjs; echo 1 > x.log') }));
+    await api.turn(id, tool('Bash', { command: 'ls' }));
     const all = await changes(api, id);
     deepEqual(all.map((c) => c.files.map((f) => [f.path, f.kind])), [[['calc.mjs', 'deleted'], ['made/new.mjs', 'created']]]);
     await api.call(`/api/chats/${id}/changes/${all[0].id}`, 'POST', { undo: false });
     match(calc(cwd), /a - b/);
     deepEqual([has('made'), has('x.log')], [false, true]);
 
-    const turn = api.turn(id, tool('Bash', { command: 'Set-Content calc.mjs broken; Start-Sleep 30' }));
+    const turn = api.turn(id, tool('Bash', { command: shell('Set-Content calc.mjs broken; Start-Sleep 30', 'echo broken > calc.mjs; sleep 30') }));
     for (let i = 0; i < 200 && calc(cwd).includes('a - b'); i++) await sleep(50);
     await sleep(300);
     await api.call(`/api/chats/${id}/stop`, 'POST');
@@ -497,7 +501,8 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   async 'Climb undoes what the commands of a failed attempt changed'({ api, ws }) {
     const cwd = climbProject(ws, 'climb-commands');
     const id = await api.chat({ model: 'climb', cwd, permission_mode: 'bypass' });
-    const bad = [['Bash', { command: 'Set-Content calc.mjs "export const add = () => 0;"; Set-Content junk.mjs 1' }]];
+    const bad = [['Bash', { command: shell('Set-Content calc.mjs "export const add = () => 0;"; Set-Content junk.mjs 1',
+      'echo "export const add = () => 0;" > calc.mjs; echo 1 > junk.mjs') }]];
     await api.turn(id, by(steps(bad, 'Fixed.'), steps(FIX, 'Fixed.')));
     match(calc(cwd), /a \+ b/, 'the second model started from the original file');
     ok(!fs.existsSync(path.join(cwd, 'junk.mjs')), 'the first attempt left a file');
@@ -641,7 +646,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   async 'A branch is refused while a reply runs and at a wrong place'({ api }) {
     const id = await api.chat();
     const status = async (index) => (await api.call(`/api/chats/${id}/branch`, 'POST', { index })).status;
-    await api.turn(id, tool('Bash', { command: 'Get-ChildItem' }), { answer: 'y' });
+    await api.turn(id, tool('Bash', { command: 'ls' }), { answer: 'y' });
     // 0 question, 1 tool call, 2 its result, 3 answer
     deepEqual([await status(1), await status(2), await status(3), await status(4), await status(-1)], [409, 409, 200, 409, 422]);
     let during;

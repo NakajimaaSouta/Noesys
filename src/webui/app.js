@@ -66,6 +66,7 @@ const ICON = {
   eye: '<svg viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>',
   refresh: '<svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg>',
   logout: '<svg viewBox="0 0 24 24"><path d="M9 4H5v16h4M16 8l4 4-4 4M20 12H9"/></svg>',
+  power: '<svg viewBox="0 0 24 24"><path d="M12 3v9M7 6.8a8 8 0 1 0 10 0"/></svg>',
   globe: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c5 5 5 13 0 18M12 3c-5 5-5 13 0 18"/></svg>',
   image: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m21 17-5-5-9 8"/></svg>',
   clip: '<svg viewBox="0 0 24 24"><path d="m21 11-8.5 8.5a5 5 0 0 1-7-7L14 4a3.5 3.5 0 0 1 5 5l-8.5 8.5a2 2 0 0 1-3-3L15 7"/></svg>',
@@ -2496,7 +2497,16 @@ function userMenu(anchor) {
     { label: 'Keyboard shortcuts', icon: ICON.info, run: () => openSettings('about') },
   ];
   if (S.token) entries.push({ sep: true }, { label: 'Sign out', icon: ICON.logout, run: () => { localStorage.removeItem('noesys.token'); S.token = ''; location.reload(); } });
+  if (S.info && S.info.can_quit) entries.push({ sep: true }, { label: 'Quit Noesys', icon: ICON.power, run: quitNoesys });
   menu(anchor, entries, { cls: 'user-menu', above: true });
+}
+
+/// End Noesys itself, where this page is all there is to see of the app (src/desktop.rs).
+async function quitNoesys() {
+  if (!(await confirm2('Quit Noesys?', 'Replies and commands that are still running end too. If you only close this tab, Noesys keeps running.', 'Quit'))) return;
+  try { await api('/api/quit', { method: 'POST' }); } catch (e) { toast(e.message, true); return; }
+  stopStream();
+  document.body.replaceChildren(h('div', { class: 'quit-note' }, h('b', {}, 'Noesys has quit'), h('span', {}, 'You can close this tab.')));
 }
 
 // --- small building blocks
