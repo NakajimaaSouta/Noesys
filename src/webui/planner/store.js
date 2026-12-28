@@ -233,10 +233,11 @@ function plPreset() {
 }
 
 /// Filters, sorting and such are kept over a restart, on this computer only.
-const plKeepView = () => localStorage.setItem('lumen.planner', JSON.stringify({ filter: PL.filter, sort: PL.sort, showDone: PL.showDone }));
+const plKeepView = () => localStorage.setItem('noesys.planner', JSON.stringify({ filter: PL.filter, sort: PL.sort, showDone: PL.showDone }));
 function plLoadView() {
   let v;
-  try { v = JSON.parse(localStorage.getItem('lumen.planner')) || {}; } catch { return; }
+  // This runs before app.js carries over what was saved under the app's older name.
+  try { v = JSON.parse(localStorage.getItem('noesys.planner') || localStorage.getItem('lumen.planner')) || {}; } catch { return; }
   for (const [k, empty] of Object.entries(PL_FILTER)) {
     const x = (v.filter || {})[k];
     if (Array.isArray(empty) ? Array.isArray(x) : typeof x === 'string') PL.filter[k] = x;

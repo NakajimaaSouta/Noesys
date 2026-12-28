@@ -89,11 +89,11 @@ function plWeek(days, placed, { today, month, tabbed }) {
     return days[getComputedStyle(week).direction === 'rtl' ? 6 - c : c];
   };
   const mark = (day) => cells.forEach((c) => c.classList.toggle('over', c.dataset.day === day));
-  const ours = (e) => [...e.dataTransfer.types].includes('application/x-lumen-item');
+  const ours = (e) => [...e.dataTransfer.types].includes('application/x-noesys-item');
   week.addEventListener('dragstart', (e) => {
     const bar = e.target.closest('.pn-bar2');
     if (!bar) return;
-    e.dataTransfer.setData('application/x-lumen-item', JSON.stringify({ id: bar.dataset.id, day: dayAt(e) }));
+    e.dataTransfer.setData('application/x-noesys-item', JSON.stringify({ id: bar.dataset.id, day: dayAt(e) }));
     e.dataTransfer.effectAllowed = 'move';
     bar.classList.add('drag');
   });
@@ -104,7 +104,7 @@ function plWeek(days, placed, { today, month, tabbed }) {
     if (!ours(e)) return;
     e.preventDefault();
     mark(null);
-    const { id, day } = JSON.parse(e.dataTransfer.getData('application/x-lumen-item')), i = plFind(id);
+    const { id, day } = JSON.parse(e.dataTransfer.getData('application/x-noesys-item')), i = plFind(id);
     // As many days as it was dragged, also when an event was taken at its middle.
     const days = Math.round((plDate(dayAt(e)) - plDate(day)) / 864e5);
     if (i && days) plSet(i, { when: plAfter(dayOf(i.when), days) + i.when.slice(10) });

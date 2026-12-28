@@ -203,7 +203,7 @@ pub async fn audit(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
     let timeout = Duration::from_millis(input["timeout_ms"].as_u64().unwrap_or(5000).clamp(1000, 30_000));
     let client = reqwest::Client::builder()
         .timeout(timeout)
-        .user_agent(concat!("lumen/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("noesys/", env!("CARGO_PKG_VERSION")))
         .danger_accept_invalid_certs(true) // auditing self-signed servers is common
         .redirect(super::web::same_site()) // the user named one site
         .build()?;

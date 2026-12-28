@@ -15,14 +15,14 @@ function drawBoard(el) {
       h('div', { class: 'pn-cards' }, all.slice(0, max).map(plCard),
         all.length > max ? h('button', { type: 'button', class: 'pill-btn', 'data-key': 'more.' + status, onclick: () => { PL.cards[status] = max + PL_CARDS; drawPlanner(); } }, `Show more (${all.length - max} left)`) : null,
         all.length ? null : h('p', { class: 'pn-none' }, hidden ? 'Hidden by the status filter' : 'No tasks')));
-    const ours = (e) => [...e.dataTransfer.types].includes('application/x-lumen-task');
+    const ours = (e) => [...e.dataTransfer.types].includes('application/x-noesys-task');
     col.addEventListener('dragover', (e) => { if (ours(e)) { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; col.classList.add('over'); } });
     col.addEventListener('dragleave', (e) => { if (!col.contains(e.relatedTarget)) col.classList.remove('over'); });
     col.addEventListener('drop', (e) => {
       if (!ours(e)) return;
       e.preventDefault();
       col.classList.remove('over');
-      const i = plFind(e.dataTransfer.getData('application/x-lumen-task'));
+      const i = plFind(e.dataTransfer.getData('application/x-noesys-task'));
       if (i && i.status !== status) plSet(i, { status });
     });
     return col;
@@ -39,7 +39,7 @@ function plCard(i) {
       ...PL_STATUS.map(([status, label]) => ({ label, checked: i.status === status, run: () => { if (i.status !== status) plSet(i, { status }); } })),
       { sep: true }, { label: 'Delete', icon: ICON.trash, danger: true, run: () => plDelete(i) }]) }),
   meta.length ? h('div', { class: 'pn-meta' }, meta) : null);
-  card.addEventListener('dragstart', (e) => { e.dataTransfer.setData('application/x-lumen-task', i.id); e.dataTransfer.effectAllowed = 'move'; card.classList.add('drag'); });
+  card.addEventListener('dragstart', (e) => { e.dataTransfer.setData('application/x-noesys-task', i.id); e.dataTransfer.effectAllowed = 'move'; card.classList.add('drag'); });
   card.addEventListener('dragend', () => card.classList.remove('drag'));
   return card;
 }

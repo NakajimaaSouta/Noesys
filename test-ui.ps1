@@ -1,4 +1,4 @@
-# Builds Lumen (debug) and runs the web UI tests in headless Chrome or Edge.
+# Builds Noesys (debug) and runs the web UI tests in headless Chrome or Edge.
 # Uses a temporary folder and a pretend model, never your own chats or keys.
 #   .\test-ui.ps1                 all tests
 #   .\test-ui.ps1 -Only approval  only tests whose name contains "approval"
@@ -14,10 +14,15 @@ if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
 
 if (-not $Exe) {
     $env:Path = "$(Join-Path $env:USERPROFILE '.cargo\bin');$(Join-Path $env:USERPROFILE 'winlibs\mingw64\bin');$env:Path"
-    if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = Join-Path $env:USERPROFILE '.lumen\target' }
+    # The same folder as in build.ps1, which says why it may have an older name.
+    if (-not $env:CARGO_TARGET_DIR) {
+        $data = '.noesys', '.lumen', '.orion', '.relay' | ForEach-Object { Join-Path $env:USERPROFILE $_ } | Where-Object { Test-Path $_ } | Select-Object -First 1
+        if (-not $data) { $data = Join-Path $env:USERPROFILE '.noesys' }
+        $env:CARGO_TARGET_DIR = Join-Path $data 'target'
+    }
     cargo build --manifest-path (Join-Path $PSScriptRoot 'Cargo.toml')
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
-    $Exe = Join-Path $env:CARGO_TARGET_DIR 'debug\lumen.exe'
+    $Exe = Join-Path $env:CARGO_TARGET_DIR 'debug\noesys.exe'
 }
 
 $nodeArgs = @((Join-Path $PSScriptRoot 'tests\ui\run.mjs'), $Exe)

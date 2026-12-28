@@ -21,12 +21,12 @@ const HELP: &str = "Commands:
   /cost                 token usage this session
   /todos                show the task list
   /permissions [mode]   show or set: ask | accept-edits | bypass
-  /init                 have the agent write a LUMEN.md for this project
-  /sessions             list saved sessions (resume with: lumen --resume <id>)
+  /init                 have the agent write a NOESYS.md for this project
+  /sessions             list saved sessions (resume with: noesys --resume <id>)
   /skills               list skills; run one with /<name> [arguments]
-  /memory [forget <id>] list what Lumen remembers about you, or delete one
+  /memory [forget <id>] list what Noesys remembers about you, or delete one
   /remember <text>      save a memory
-  /mcp [reload]         MCP servers and their tools (~/.lumen/mcp.json); reload re-reads the file
+  /mcp [reload]         MCP servers and their tools (~/.noesys/mcp.json); reload re-reads the file
   /exit                 quit
 Input: end a line with \\ to continue on the next line. Ctrl+C interrupts a running turn.";
 
@@ -142,7 +142,7 @@ async fn list_models(agent: &Agent) {
 
 pub async fn repl(mut agent: Agent, mut session_id: String) -> Result<()> {
     println!(
-        "{}{}lumen{} {} · model {}{}{} · {}\n{}Type /help for commands. Ctrl+C interrupts; Ctrl+C when idle exits.{}",
+        "{}{}noesys{} {} · model {}{}{} · {}\n{}Type /help for commands. Ctrl+C interrupts; Ctrl+C when idle exits.{}",
         ui::BOLD, ui::CYAN, ui::RESET, env!("CARGO_PKG_VERSION"),
         ui::BOLD, agent.model, ui::RESET,
         agent.ctx.cwd.display(), ui::DIM, ui::RESET
@@ -203,7 +203,7 @@ pub async fn repl(mut agent: Agent, mut session_id: String) -> Result<()> {
                         "input {} tokens (cache read {}), output {} tokens; context ≈ {} / {}",
                         u.input_tokens, u.cache_read_tokens, u.output_tokens, agent.context_used(), agent.ctx.config.context_window_for(&agent.model)
                     );
-                    println!("all of Lumen this month: about {} (Settings → Spending in the web UI)", crate::spending::money(crate::spending::spent_this_month()));
+                    println!("all of Noesys this month: about {} (Settings → Spending in the web UI)", crate::spending::money(crate::spending::spent_this_month()));
                 }
                 "todos" => {
                     let t = agent.ctx.todos.lock().unwrap().clone();
@@ -231,9 +231,9 @@ pub async fn repl(mut agent: Agent, mut session_id: String) -> Result<()> {
                     }
                 }
                 "init" => {
-                    let prompt = "Analyse this repository and write a concise LUMEN.md at its root for future \
+                    let prompt = "Analyse this repository and write a concise NOESYS.md at its root for future \
                         agent sessions: what the project is, how to build, test and run it, the layout of the \
-                        important directories, and conventions to follow. If LUMEN.md, AGENTS.md or CLAUDE.md \
+                        important directories, and conventions to follow. If NOESYS.md, LUMEN.md, AGENTS.md or CLAUDE.md \
                         already exists, improve it instead of duplicating it.";
                     run_turn_reporting(&mut agent, prompt.into()).await;
                     save(&agent, &session_id);

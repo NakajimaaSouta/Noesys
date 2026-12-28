@@ -1,5 +1,5 @@
-# Builds the Lumen app icon from ..\AppIcon.png: assets/lumen.ico (16-256 px, for
-# Windows) and assets/lumen-256.png / src\webui\icon.png (web UI). The source art
+# Builds the Noesys app icon from ..\AppIcon.png: assets/noesys.ico (16-256 px, for
+# Windows) and assets/noesys-256.png / src\webui\icon.png (web UI). The source art
 # already has a transparent background; it is only cropped and centred, no plate.
 Add-Type -AssemblyName System.Drawing
 
@@ -45,7 +45,7 @@ foreach ($n in $sizes) {
     $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
     $pngs += , $ms.ToArray()
     if ($n -eq 256) {
-        $bmp.Save((Join-Path $PSScriptRoot 'lumen-256.png'), [System.Drawing.Imaging.ImageFormat]::Png)
+        $bmp.Save((Join-Path $PSScriptRoot 'noesys-256.png'), [System.Drawing.Imaging.ImageFormat]::Png)
         $bmp.Save((Join-Path $PSScriptRoot '..\src\webui\icon.png'), [System.Drawing.Imaging.ImageFormat]::Png)
     }
     $bmp.Dispose()
@@ -65,5 +65,5 @@ for ($i = 0; $i -lt $sizes.Count; $i++) {
 }
 foreach ($q in $pngs) { $w.Write($q) }
 $w.Flush()
-[System.IO.File]::WriteAllBytes((Join-Path $PSScriptRoot 'lumen.ico'), $out.ToArray())
-"wrote lumen.ico, lumen-256.png and src\webui\icon.png"
+[System.IO.File]::WriteAllBytes((Join-Path $PSScriptRoot 'noesys.ico'), $out.ToArray())
+"wrote noesys.ico, noesys-256.png and src\webui\icon.png"

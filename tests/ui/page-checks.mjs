@@ -1278,7 +1278,7 @@ export const pageChecks = {
       await T.until(() => $('.modal textarea'), 'the dialog');
       $('.modal textarea').value = 'Be brief.';
       T.button('.modal', 'Save').click();
-      await T.until(() => /LUMEN\.md/.test(row('instructions').innerText), 'the new file');
+      await T.until(() => /NOESYS\.md/.test(row('instructions').innerText), 'the new file');
       // Revert takes the changes out again.
       T.button('.changes', 'Revert').click();
       await T.until(() => $('.rv-file'), 'the dialog');
@@ -1288,14 +1288,14 @@ export const pageChecks = {
       await setField('mode', 'chat');
       const chat = [row('folder'), row('instructions'), row('connectors'), row('memory')].map(Boolean);
       $('#panel-btn').click();
-      return { start, full, context, diff, output, chat, hidden: $('#panel').hidden, saved: localStorage.getItem('lumen.panel') };
+      return { start, full, context, diff, output, chat, hidden: $('#panel').hidden, saved: localStorage.getItem('noesys.panel') };
     }, cwd, `#steps ${JSON.stringify(steps)} #then Done.`);
     deepEqual(r.start, { open: true, changes: false });
     match(r.full, /Environment\s+Local\s+panel · [\s\S]*topic\s+Instructions\s+Add\s+Memory\s+Context\s+\d+%\s+Connectors\s+None\s+Outputs\s+made\.txt\s+Changes\s+\+3 −1\s+2 files/);
     match(r.context, /In use\s+[\d.]+k? of [\d.]+k tokens/);
     match(r.diff[0], /old\.txt[\s\S]*\+1 −1[\s\S]*-two\s+\+TWO/);
     equal(r.output, 'x\ny');
-    equal(fs.readFileSync(path.join(cwd, 'LUMEN.md'), 'utf8'), 'Be brief.');
+    equal(fs.readFileSync(path.join(cwd, 'NOESYS.md'), 'utf8'), 'Be brief.');
     deepEqual(r.chat, [false, false, false, true]);
     deepEqual([r.hidden, r.saved], [true, '0']);
     await page.load();
@@ -1710,8 +1710,21 @@ export const pageChecks = {
     deepEqual([sameTab, await page.run(() => S.draft.model)], ['mock/m2', 'mock/m2']);
   },
 
+  async 'What the browser saved when the app was called Lumen is still used'({ page }) {
+    await page.run(() => {
+      localStorage.clear();
+      localStorage.setItem('lumen.panel', '0');
+      localStorage.setItem('lumen.draft', JSON.stringify({ mode: 'chat' }));
+      localStorage.setItem('lumen.planner', JSON.stringify({ filter: { status: ['doing'] }, showDone: true }));
+    });
+    await page.load();
+    const r = await page.run(() => ({ panel: $('#panel').hidden, mode: S.draft.mode, status: PL.filter.status, done: PL.showDone, old: Object.keys(localStorage).filter((k) => k.startsWith('lumen.')) }));
+    await page.load('#/', { clear: true });
+    deepEqual(r, { panel: true, mode: 'chat', status: ['doing'], done: true, old: [] });
+  },
+
   async 'A damaged saved draft does not blank the page'({ page }) {
-    await page.run(() => localStorage.setItem('lumen.draft', '{bad'));
+    await page.run(() => localStorage.setItem('noesys.draft', '{bad'));
     await page.load();
     equal(await page.run(() => !!$('.hero')), true);
   },

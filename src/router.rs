@@ -272,7 +272,7 @@ mod tests {
         r.aliases.insert("cheap".into(), "a/other".into());
         r.prices.insert("a/m".into(), climb::Price { input: 5.0, output: 5.0, cached: None });
         r.prices.insert("cheap".into(), climb::Price { input: 2.0, output: 2.0, cached: None });
-        let dir = std::env::temp_dir().join(format!("lumen-test-booked-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("noesys-test-booked-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let msgs = vec![crate::types::Message::user_text("hi")];
         let req = Request { system: "", messages: &msgs, tools: &[], max_tokens: 16, params: None, cache: false };

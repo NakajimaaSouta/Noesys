@@ -1,5 +1,5 @@
 # Builds the release binaries and packages them into a Windows installer.
-# Output: dist\Lumen-<version>-Setup.exe
+# Output: dist\Noesys-<version>-Setup.exe
 param([switch]$SkipBuild)
 
 $ErrorActionPreference = 'Continue'
@@ -20,9 +20,9 @@ if (-not $iscc) {
     exit 1
 }
 
-& $iscc (Join-Path $root 'installer\lumen.iss')
+& $iscc (Join-Path $root 'installer\noesys.iss')
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
-$setup = Get-ChildItem (Join-Path $root 'dist') -Filter 'Lumen-*-Setup.exe' |
+$setup = Get-ChildItem (Join-Path $root 'dist') -Filter 'Noesys-*-Setup.exe' |
     Sort-Object LastWriteTime -Descending | Select-Object -First 1
 Write-Host "Installer: $($setup.FullName)"

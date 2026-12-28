@@ -1,4 +1,4 @@
-//! Conversation persistence in ~/.lumen/sessions/<id>.json.
+//! Conversation persistence in ~/.noesys/sessions/<id>.json.
 
 use crate::types::{Message, Usage};
 use anyhow::{Context, Result};
@@ -80,7 +80,7 @@ mod tests {
 
     #[test]
     fn the_last_used_session_comes_first() {
-        let dir = std::env::temp_dir().join(format!("lumen-test-sessions-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("noesys-test-sessions-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for (id, updated) in [

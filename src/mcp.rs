@@ -1,5 +1,5 @@
-//! MCP (Model Context Protocol) client. Lumen connects to the servers listed in
-//! ~/.lumen/mcp.json (the `mcpServers` format of Claude Desktop and Claude Code)
+//! MCP (Model Context Protocol) client. Noesys connects to the servers listed in
+//! ~/.noesys/mcp.json (the `mcpServers` format of Claude Desktop and Claude Code)
 //! and offers their tools to the agent as `mcp__<server>__<tool>`.
 //!
 //! Transports: stdio (a local program speaking newline-delimited JSON-RPC) and
@@ -439,7 +439,7 @@ async fn wait_cancel(cancel: Option<&AtomicBool>) {
 }
 
 fn initialize_params() -> Value {
-    json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "lumen", "version": env!("CARGO_PKG_VERSION")}})
+    json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "noesys", "version": env!("CARGO_PKG_VERSION")}})
 }
 
 /// HTTP 404 to a request with a session id: the server no longer knows it.
@@ -493,7 +493,7 @@ impl Http {
                 401 | 403 => " (check the server's headers, e.g. an Authorization token)".to_string(),
                 300..=399 => {
                     let to = resp.headers().get("location").and_then(|v| v.to_str().ok()).unwrap_or("another server");
-                    format!(" (it sends on to {to}; Lumen doesn't take the headers there: change the URL if you trust it)")
+                    format!(" (it sends on to {to}; Noesys doesn't take the headers there: change the URL if you trust it)")
                 }
                 _ => String::new(),
             };
@@ -830,7 +830,7 @@ pub async fn call(full: &str, input: &Value, cancel: &AtomicBool) -> Result<Tool
     };
     if !conn.alive() {
         restart(&server);
-        bail!("the MCP server `{server}` stopped; Lumen is restarting it, try again in a moment");
+        bail!("the MCP server `{server}` stopped; Noesys is restarting it, try again in a moment");
     }
     let args = if input.is_object() { input.clone() } else { json!({}) };
     let r = conn.request("tools/call", json!({"name": tool, "arguments": args}), CALL_TIMEOUT, Some(cancel)).await?;
@@ -928,7 +928,7 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn a_batch_file_gets_its_arguments_as_written() {
-        let dir = std::env::temp_dir().join(format!("lumen mcp {}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("noesys mcp {}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("server.cmd");
         std::fs::write(&script, "@echo off\r\necho \"%~1\" \"%~2\"\r\n").unwrap();

@@ -158,7 +158,7 @@ pub struct Snapshot {
 }
 
 /// Names of instruction files in a folder, the one that is made first.
-pub const INSTRUCTION_FILES: [&str; 4] = ["LUMEN.md", "AGENTS.md", "CLAUDE.md", "ORION.md"];
+pub const INSTRUCTION_FILES: [&str; 5] = ["NOESYS.md", "LUMEN.md", "AGENTS.md", "CLAUDE.md", "ORION.md"];
 
 /// Windows PowerShell's `>` writes UTF-16, and old editors the encoding of the
 /// system: better one odd letter than a file that is ignored without a word.
@@ -174,8 +174,8 @@ fn read_instructions(path: &Path) -> std::io::Result<String> {
 pub fn instruction_files(cwd: &Path) -> Vec<(std::path::PathBuf, String)> {
     let mut found = Vec::new();
     let home = crate::config::home_dir();
-    // LUMEN.md is the current name; ORION.md is read from installs before the rename.
-    for name in ["LUMEN.md", "ORION.md"] {
+    // NOESYS.md is the current name; the others are from when the app was called Lumen and Orion.
+    for name in ["NOESYS.md", "LUMEN.md", "ORION.md"] {
         let p = home.join(name);
         if let Ok(t) = read_instructions(&p) {
             found.push((p, t));
@@ -184,7 +184,7 @@ pub fn instruction_files(cwd: &Path) -> Vec<(std::path::PathBuf, String)> {
     let mut dirs: Vec<&Path> = cwd.ancestors().collect();
     dirs.reverse(); // outermost first, project-local last (highest priority)
     for d in dirs {
-        for name in ["AGENTS.md", "LUMEN.md", "ORION.md", "CLAUDE.md"] {
+        for name in ["AGENTS.md", "NOESYS.md", "LUMEN.md", "ORION.md", "CLAUDE.md"] {
             let p = d.join(name);
             if let Ok(t) = read_instructions(&p) {
                 found.push((p, t));
@@ -219,7 +219,7 @@ pub fn system_prompt(cwd: &Path, model: &str, sub_agent: bool) -> String {
          then reply with a concise, factual report: what you found, with file paths and line numbers. \
          Your final message is all the caller sees."
     } else {
-        "You are Lumen, an autonomous software engineering agent. You help with coding tasks: reading and \
+        "You are Noesys, an autonomous software engineering agent. You help with coding tasks: reading and \
          explaining code, fixing bugs, implementing features, refactoring, running builds and tests, and using git."
     };
     let mut s = format!(
@@ -308,13 +308,13 @@ impl Agent {
                     self.system.push_str(&section);
                     self.tools.push(crate::skills::tool_spec());
                 }
-                // Tools of the connected MCP servers (~/.lumen/mcp.json).
+                // Tools of the connected MCP servers (~/.noesys/mcp.json).
                 self.tools.extend(crate::mcp::tool_specs());
             }
         }
         if !self.sub_agent {
             let takes_tools = !(self.chat_mode && self.no_tools.as_ref() == Some(&self.model));
-            // What Lumen remembers about the user, in every chat.
+            // What Noesys remembers about the user, in every chat.
             let tool = crate::memory::tool_enabled() && takes_tools;
             self.system.push_str(&crate::memory::prompt_section(tool));
             if tool {
@@ -989,10 +989,11 @@ mod tests {
     fn instructions_count_in_other_encodings_too() {
         let (_, dir) = tools::test_ctx("instructions");
         let wide: Vec<u8> = "\u{FEFF}Use tabs, schön".encode_utf16().flat_map(u16::to_le_bytes).collect();
-        std::fs::write(dir.join("LUMEN.md"), wide).unwrap();
+        std::fs::write(dir.join("NOESYS.md"), wide).unwrap();
         std::fs::write(dir.join("AGENTS.md"), b"Use tabs, sch\xf6n").unwrap();
+        std::fs::write(dir.join("LUMEN.md"), "From before the rename").unwrap();
         let here = instruction_files(&dir).into_iter().filter(|(p, _)| p.starts_with(&dir));
-        assert_eq!(here.map(|(_, t)| t).collect::<Vec<_>>(), ["Use tabs, sch\u{FFFD}n", "Use tabs, schön"]);
+        assert_eq!(here.map(|(_, t)| t).collect::<Vec<_>>(), ["Use tabs, sch\u{FFFD}n", "Use tabs, schön", "From before the rename"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -3,8 +3,8 @@
 //! The folder may hold scripts and references the instructions point to.
 //!
 //! Where they are found (a later one wins when two share a name):
-//!   ~/.claude/skills (only when turned on), ~/.lumen/skills,
-//!   then .claude/skills and .lumen/skills in the working folder and its parents.
+//!   ~/.claude/skills (only when turned on), ~/.noesys/skills,
+//!   then .claude/skills and .noesys/skills in the working folder and its parents.
 //!
 //! The model sees each skill's name and description and loads one with the
 //! Skill tool when it fits the task; the user can run one with `/name args`.
@@ -27,13 +27,13 @@ const MAX_DESCRIPTION: usize = 1024;
 pub struct Skill {
     pub name: String,
     pub description: String,
-    /// "user" (~/.lumen/skills), "claude" (~/.claude/skills) or "project".
+    /// "user" (~/.noesys/skills), "claude" (~/.claude/skills) or "project".
     pub source: &'static str,
     pub dir: PathBuf,
     pub enabled: bool,
     /// Only the user can run it (front matter `disable-model-invocation: true`).
     pub user_only: bool,
-    /// Lives in ~/.lumen/skills, so the web UI may edit or delete it.
+    /// Lives in ~/.noesys/skills, so the web UI may edit or delete it.
     pub editable: bool,
     /// The folder ships .py scripts (top level or under scripts/).
     pub uses_python: bool,
@@ -77,7 +77,7 @@ impl SkillSettings {
     }
 }
 
-/// ~/.lumen/skills: where new skills are created.
+/// ~/.noesys/skills: where new skills are created.
 pub fn user_dir() -> PathBuf {
     crate::config::home_dir().join("skills")
 }
@@ -295,7 +295,7 @@ pub fn list(cwd: &Path) -> Vec<Skill> {
     let mut ancestors: Vec<&Path> = cwd.ancestors().collect();
     ancestors.reverse();
     for a in ancestors {
-        for sub in [".claude", ".lumen", ".orion"] {
+        for sub in [".claude", ".noesys", ".lumen", ".orion"] {
             let d = a.join(sub).join("skills");
             // The user-level folders were handled above (and ~/.claude only when turned on).
             if Some(&d) == claude.as_ref() || d == user {
@@ -329,7 +329,7 @@ fn instructions(skill: &Skill, args: &str) -> Result<String> {
         note.push_str(
             "\n\nNote: this skill's folder contains Python scripts, but no working Python 3 was found on PATH on this computer. \
              Do not try to run those scripts; follow the Markdown instructions directly and use another tool if needed. \
-             Tell the user which step would use Python and that installing Python 3 (and restarting Lumen) enables it.",
+             Tell the user which step would use Python and that installing Python 3 (and restarting Noesys) enables it.",
         );
     }
     Ok(format!(
@@ -411,7 +411,7 @@ pub fn marker_name(text: &str) -> Option<&str> {
     text.strip_prefix(MARKER)?.split('"').next()
 }
 
-/// The folder of the skill in ~/.lumen/skills that goes by `name`. Its front
+/// The folder of the skill in ~/.noesys/skills that goes by `name`. Its front
 /// matter can name it otherwise than the folder, as in a copied folder.
 pub fn user_skill_dir(name: &str) -> Option<PathBuf> {
     let mut found = Vec::new();
@@ -419,7 +419,7 @@ pub fn user_skill_dir(name: &str) -> Option<PathBuf> {
     found.into_iter().find(|s| s.name == name).map(|s| s.dir)
 }
 
-/// Write a skill in ~/.lumen/skills.
+/// Write a skill in ~/.noesys/skills.
 pub fn save_user_skill(name: &str, description: &str, body: &str, overwrite: bool) -> Result<PathBuf> {
     if !valid_name(name) {
         bail!("use letters, digits, '-', '_' or '.' for the name (at most 64)");

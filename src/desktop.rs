@@ -1,6 +1,6 @@
-//! `lumen app`: Lumen as a desktop app, like Claude Desktop. The web UI server
+//! `noesys app`: Noesys as a desktop app, like Claude Desktop. The web UI server
 //! runs inside the process on 127.0.0.1 and a native window (WebView2 on
-//! Windows) shows it. Closing the window quits the app. `lumen app --install`
+//! Windows) shows it. Closing the window quits the app. `noesys app --install`
 //! adds Start Menu and desktop shortcuts.
 
 use crate::config::{self, Config};
@@ -9,7 +9,7 @@ use anyhow::{bail, Context, Result};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// The app's own port, apart from `lumen serve`, so both can run at once.
+/// The app's own port, apart from `noesys serve`, so both can run at once.
 pub const APP_PORT: u16 = 4142;
 
 fn data_dir() -> PathBuf {
@@ -25,7 +25,7 @@ fn lock(dir: &std::path::Path) -> Option<std::fs::File> {
 }
 
 /// Bind the app's server. If this user's app is running, reuse its server (a
-/// second window). Another user's Lumen or another program on the port is never
+/// second window). Another user's Noesys or another program on the port is never
 /// shown: then take any free port.
 async fn listen(dir: &std::path::Path, preferred: u16) -> Result<(Option<tokio::net::TcpListener>, u16, Option<std::fs::File>)> {
     std::fs::create_dir_all(dir)?;
@@ -37,7 +37,7 @@ async fn listen(dir: &std::path::Path, preferred: u16) -> Result<(Option<tokio::
                 let client = reqwest::Client::builder().no_proxy().build().ok()?;
                 let r = client.get(format!("http://127.0.0.1:{port}/health")).timeout(std::time::Duration::from_secs(2)).send().await.ok()?;
                 let v: serde_json::Value = r.json().await.ok()?;
-                (v["app"] == "lumen").then_some(())
+                (v["app"] == "noesys").then_some(())
             };
             if ours.await.is_some() {
                 return Ok((None, port, None));
@@ -58,16 +58,16 @@ async fn listen(dir: &std::path::Path, preferred: u16) -> Result<(Option<tokio::
 #[cfg(test)]
 #[tokio::test]
 async fn a_stranger_on_the_port_is_not_shown() {
-    let dir = std::env::temp_dir().join(format!("lumen-test-app-{}", std::process::id()));
-    // Somebody else's Lumen holds the preferred port and says it is Lumen.
+    let dir = std::env::temp_dir().join(format!("noesys-test-app-{}", std::process::id()));
+    // Somebody else's Noesys holds the preferred port and says it is Noesys.
     let other = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let taken = other.local_addr().unwrap().port();
-    let health = axum::Router::new().route("/health", axum::routing::get(|| async { r#"{"app":"lumen"}"# }));
+    let health = axum::Router::new().route("/health", axum::routing::get(|| async { r#"{"app":"noesys"}"# }));
     tokio::spawn(async move { axum::serve(other, health).await });
     let (first, port, lock) = listen(&dir, taken).await.unwrap();
     assert!(first.is_some() && lock.is_some() && port != taken);
     // Our own app is shown again, on whatever port it got.
-    let health = axum::Router::new().route("/health", axum::routing::get(|| async { r#"{"app":"lumen"}"# }));
+    let health = axum::Router::new().route("/health", axum::routing::get(|| async { r#"{"app":"noesys"}"# }));
     tokio::spawn(async move { axum::serve(first.unwrap(), health).await });
     let (second, again, _) = listen(&dir, taken).await.unwrap();
     assert!(second.is_none() && again == port);
@@ -204,7 +204,7 @@ mod window {
         // undecorated shadow keeps the Windows 11 shadow, rounded corners and
         // the resize borders, and tao keeps hit-testing the window edges.
         let mut wb = WindowBuilder::new()
-            .with_title("Lumen")
+            .with_title("Noesys")
             .with_decorations(false)
             .with_undecorated_shadow(true)
             .with_inner_size(LogicalSize::new(1280.0, 840.0))
@@ -228,10 +228,10 @@ mod window {
         let mut web_context = WebContext::new(Some(data_dir().join("webview")));
         let origin = url.trim_end_matches('/').to_string();
         let nav_origin = origin.clone();
-        let mut init = format!("window.__LUMEN_DESKTOP__ = true; window.__LUMEN_WINDOW_MAXIMIZED__ = {start_maximized};");
+        let mut init = format!("window.__NOESYS_DESKTOP__ = true; window.__NOESYS_WINDOW_MAXIMIZED__ = {start_maximized};");
         if let Some(t) = token {
             // The server needs serve.api_key: hand it to the page.
-            init.push_str(&format!("try{{localStorage.setItem('lumen.token', {});}}catch(e){{}}", serde_json::to_string(&t)?));
+            init.push_str(&format!("try{{localStorage.setItem('noesys.token', {});}}catch(e){{}}", serde_json::to_string(&t)?));
         }
         let webview = WebViewBuilder::new_with_web_context(&mut web_context)
             .with_url(url)
@@ -292,7 +292,7 @@ mod window {
                     if now != maximized {
                         maximized = now;
                         let _ = webview.evaluate_script(&format!(
-                            "window.__lumenWindowState && window.__lumenWindowState({now});"
+                            "window.__noesysWindowState && window.__noesysWindowState({now});"
                         ));
                     }
                 }
@@ -329,29 +329,29 @@ pub fn report_error(msg: &str) {
             fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, kind: u32) -> i32;
         }
         let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-        unsafe { MessageBoxW(0, w(&format!("Lumen could not start:\n\n{msg}")).as_ptr(), w("Lumen").as_ptr(), 0x10) };
+        unsafe { MessageBoxW(0, w(&format!("Noesys could not start:\n\n{msg}")).as_ptr(), w("Noesys").as_ptr(), 0x10) };
     }
 }
 
-/// Start Menu and desktop shortcuts to lumen-desktop.exe.
+/// Start Menu and desktop shortcuts to noesys-desktop.exe.
 pub fn install_shortcuts() -> Result<Vec<PathBuf>> {
     if !cfg!(windows) {
         bail!("shortcuts are only made on Windows");
     }
     let exe = std::env::current_exe()?;
-    let launcher = exe.with_file_name("lumen-desktop.exe");
+    let launcher = exe.with_file_name("noesys-desktop.exe");
     if !launcher.is_file() {
         bail!("{} is missing; build it with build.ps1", launcher.display());
     }
     let appdata = std::env::var_os("APPDATA").map(PathBuf::from).context("APPDATA is not set")?;
-    let mut links = vec![appdata.join(r"Microsoft\Windows\Start Menu\Programs\Lumen.lnk")];
+    let mut links = vec![appdata.join(r"Microsoft\Windows\Start Menu\Programs\Noesys.lnk")];
     if let Some(desktop) = dirs::desktop_dir() {
-        links.push(desktop.join("Lumen.lnk"));
+        links.push(desktop.join("Noesys.lnk"));
     }
     for link in &links {
         let q = |p: &std::path::Path| p.display().to_string().replace('\'', "''");
         let script = format!(
-            "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}'); $s.TargetPath='{}'; $s.WorkingDirectory='{}'; $s.IconLocation='{},0'; $s.Description='Lumen'; $s.Save()",
+            "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}'); $s.TargetPath='{}'; $s.WorkingDirectory='{}'; $s.IconLocation='{},0'; $s.Description='Noesys'; $s.Save()",
             q(link),
             q(&launcher),
             q(&dirs::home_dir().unwrap_or_default()),

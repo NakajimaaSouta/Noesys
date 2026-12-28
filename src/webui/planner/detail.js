@@ -75,7 +75,7 @@ function drawDetail() {
     title, props, plNotes(i),
     ...(isNew ? [h('div', { class: 'pn-dadd' }, h('button', { type: 'button', class: 'btn', onclick: plClose }, 'Cancel'), h('button', { type: 'button', class: 'btn primary', 'data-key': 'add', onclick: plAdd }, 'Add'))]
       : [task || i.subtasks.length ? plSubtasks(i) : '', plComments(i),
-        h('p', { class: 'pn-made' }, `Added ${relTime(i.created)}${i.source === 'lumen' ? ' by Lumen' : ''} · Edited ${relTime(i.updated)}`)]));
+        h('p', { class: 'pn-made' }, `Added ${relTime(i.created)}${i.source === 'noesys' ? ' by Noesys' : ''} · Edited ${relTime(i.updated)}`)]));
 }
 
 let plAddingNew = false;
@@ -140,7 +140,7 @@ function plComments(i) {
       const key = 'com.' + c.id, editing = PL.typed[key] != null;
       const edit = () => { PL.typed[key] = c.text; drawPlanner(); $('.pn-cedit').focus(); };
       return h('div', { class: 'pn-comment' },
-        h('div', { class: 'pn-chead' }, h('b', {}, c.source === 'lumen' ? 'Lumen' : 'You'), h('span', { class: 'pn-dim', title: new Date(c.created).toLocaleString() }, relTime(c.created)), h('span', { class: 'spacer' }),
+        h('div', { class: 'pn-chead' }, h('b', {}, c.source === 'noesys' ? 'Noesys' : 'You'), h('span', { class: 'pn-dim', title: new Date(c.created).toLocaleString() }, relTime(c.created)), h('span', { class: 'spacer' }),
           h('button', { type: 'button', class: 'icon-btn sm', html: ICON.more, title: 'Edit or delete', 'aria-label': 'Edit or delete the comment', 'data-key': 'cm' + c.id, onclick: (e) => menu(e.currentTarget, [
             { label: 'Edit', icon: ICON.edit, run: edit },
             { label: 'Delete', icon: ICON.trash, danger: true, run: () => plSet(i, { delete_comments: [c.id] }) }]) })),

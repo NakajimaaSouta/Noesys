@@ -1,6 +1,6 @@
 //! Web UI API for skills (see crate::skills): list them for the / menu and
 //! the Skills settings tab, turn them on or off, and create, edit or delete
-//! the ones in ~/.lumen/skills.
+//! the ones in ~/.noesys/skills.
 
 use super::*;
 use crate::skills::{self as sk, SkillSettings};
@@ -97,14 +97,14 @@ async fn create(Json(b): Json<SkillBody>) -> Response {
     }
 }
 
-/// The skill in ~/.lumen/skills with this name, if there is one.
+/// The skill in ~/.noesys/skills with this name, if there is one.
 fn user_skill(name: &str) -> Option<PathBuf> {
     sk::user_skill_dir(name)
 }
 
 async fn update(UrlPath(name): UrlPath<String>, Json(b): Json<SkillBody>) -> Response {
     if user_skill(&name).is_none() {
-        return err(StatusCode::NOT_FOUND, "only skills in ~/.lumen/skills can be edited here");
+        return err(StatusCode::NOT_FOUND, "only skills in ~/.noesys/skills can be edited here");
     }
     if let Err(r) = check(&b) {
         return r;
@@ -117,7 +117,7 @@ async fn update(UrlPath(name): UrlPath<String>, Json(b): Json<SkillBody>) -> Res
 
 async fn remove(UrlPath(name): UrlPath<String>) -> Response {
     let Some(dir) = user_skill(&name) else {
-        return err(StatusCode::NOT_FOUND, "only skills in ~/.lumen/skills can be deleted here");
+        return err(StatusCode::NOT_FOUND, "only skills in ~/.noesys/skills can be deleted here");
     };
     if let Err(e) = std::fs::remove_dir_all(&dir) {
         return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());

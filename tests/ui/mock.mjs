@@ -4,7 +4,7 @@
 // #steps [["Name", {json}], …] #then text, which ends with that text.
 // Images that a tool returned are collected in `shown`; a prompt with #blind refuses them.
 // #by {"m1": "…", "m2": "…"} gives each model words of its own.
-// It is also a web search service, of each kind Lumen knows: the query #searchhang
+// It is also a web search service, of each kind Noesys knows: the query #searchhang
 // gets no answer, #searchlimit is too many, and the key "bad" is refused.
 import http from 'node:http';
 

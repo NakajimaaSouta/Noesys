@@ -3,7 +3,7 @@
 //!
 //! "climb" can be chosen like a model. The web UI then tries the models of
 //! `[climb]` in order: a reply that changed code is judged by the tests that ran
-//! (see proof.rs), and Lumen runs them itself when the model didn't. After a
+//! (see proof.rs), and Noesys runs them itself when the model didn't. After a
 //! failure its changes are undone and the next model starts from the same files,
 //! told what went wrong. Elsewhere, as in the terminal, "climb" is the first model.
 
@@ -72,7 +72,7 @@ fn claude_price(id: &str) -> Option<Price> {
     Some(Price { input, output, cached: Some(cached) })
 }
 
-/// The price Lumen knows without being told: Claude's, and models on this computer are free.
+/// The price Noesys knows without being told: Claude's, and models on this computer are free.
 pub fn known_price(router: &Router, model: &str) -> Option<Price> {
     let target = router.canonical(model).ok()?;
     let (provider, id) = target.split_once('/')?;

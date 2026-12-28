@@ -68,7 +68,7 @@ fn html_keeps_the_page_and_drops_scripts() {
 const MAX_BODY: usize = 5 * 1024 * 1024;
 
 /// Follow redirects within a site only. The user allowed this address; the next one could
-/// be a service on this computer, such as Lumen's own API with every chat.
+/// be a service on this computer, such as Noesys's own API with every chat.
 pub fn same_site() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|a| {
         let site = |u: &reqwest::Url| (u.host_str().map(|h| h.trim_start_matches("www.").to_string()), u.port_or_known_default());
@@ -108,7 +108,7 @@ pub async fn fetch(_ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .redirect(same_site())
-        .user_agent(concat!("lumen/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("noesys/", env!("CARGO_PKG_VERSION")))
         .build()?;
     let mut resp = client.get(url).send().await?;
     let status = resp.status();
@@ -188,7 +188,7 @@ pub mod tests {
     #[tokio::test]
     async fn stays_on_the_site_and_within_a_size() {
         let (ctx, dir) = test_ctx("fetch");
-        // On this computer, like Lumen's own API.
+        // On this computer, like Noesys's own API.
         let (other, asked) = serve(|_| reply("200 OK", "", "private chats")).await;
         let (port, _) = serve(move |path| match path {
             "/old" => reply("301 Moved", "location: /new\r\n", ""),

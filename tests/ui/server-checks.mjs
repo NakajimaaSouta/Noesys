@@ -119,11 +119,11 @@ const sameText = (a, b) => {
   ok(a === b, `different from character ${i} on: ${near(a)} instead of ${near(b)}`);
 };
 
-/// Another Lumen on `home`: a function that starts it and gives { other: its API, stop }.
-async function anotherLumen({ exe, env, home, ws }) {
+/// Another Noesys on `home`: a function that starts it and gives { other: its API, stop }.
+async function anotherNoesys({ exe, env, home, ws }) {
   const port = await new Promise((r) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
   return async () => {
-    const proc = spawn(exe, ['serve', '--port', String(port)], { cwd: ws, env: { ...env, LUMEN_HOME: home }, stdio: 'ignore', windowsHide: true });
+    const proc = spawn(exe, ['serve', '--port', String(port)], { cwd: ws, env: { ...env, NOESYS_HOME: home }, stdio: 'ignore', windowsHide: true });
     const other = client(`http://127.0.0.1:${port}`, ws);
     while (!(await other.call('/api/info').catch(() => null))) await sleep(100);
     return { other, stop: () => new Promise((r) => { proc.once('exit', r); proc.kill(); }) };
@@ -133,7 +133,7 @@ async function anotherLumen({ exe, env, home, ws }) {
 export const serverChecks = {
   async 'PortScan finds an open port on this machine'({ api }) {
     // A listener of our own: nothing outside this test is touched.
-    const server = net.createServer((s) => s.end('LUMEN-TEST\r\n'));
+    const server = net.createServer((s) => s.end('NOESYS-TEST\r\n'));
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
     const port = server.address().port;
     try {
@@ -141,7 +141,7 @@ export const serverChecks = {
       const events = await api.turn(id, tool('PortScan', { host: '127.0.0.1', ports: String(port) }));
       const out = result(events);
       ok(out.includes(`${port}/tcp  open`), out);
-      ok(out.includes('LUMEN-TEST'), 'no banner:\n' + out);
+      ok(out.includes('NOESYS-TEST'), 'no banner:\n' + out);
     } finally {
       server.close();
     }
@@ -880,7 +880,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     deepEqual([await put({ climb: ['mock/m1', 'mock/m1'] }), await put({ climb: ['climb'] }), await put({ climb: ['nope/x'] }), await put({ prices: { 'mock/m1': { input: -1, output: 1 } } })], [400, 400, 400, 400]);
     const { climb } = (await api.call('/api/settings')).value;
     deepEqual(climb.map((m) => [m.model, m.usable, m.price.input, m.known.input]), [['mock/m1', true, 1, 0], ['mock/m2', true, 10, 0]]);
-    deepEqual((await api.call('/api/models')).value[0], { id: 'climb', kind: 'climb', label: 'mock/m1 → mock/m2', provider: 'Lumen' });
+    deepEqual((await api.call('/api/models')).value[0], { id: 'climb', kind: 'climb', label: 'mock/m1 → mock/m2', provider: 'Noesys' });
   },
 
   async 'Proof: Stop ends the comparison, and prose needs none'({ api, ws }) {
@@ -1069,20 +1069,23 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   async 'The instructions of a folder are saved, and the agent gets them'({ api, ws, mock }) {
     const cwd = path.join(ws, 'told');
     fs.mkdirSync(cwd);
-    const url = '/api/instructions?path=' + encodeURIComponent(cwd), file = path.join(cwd, 'LUMEN.md');
+    const url = '/api/instructions?path=' + encodeURIComponent(cwd), file = path.join(cwd, 'NOESYS.md');
     const save = (text, was) => api.call('/api/instructions', 'PUT', { path: cwd, text, was });
     deepEqual([(await api.call(url)).value.text, (await save('  ', null)).status, fs.existsSync(file)], [null, 200, false], 'nothing to save makes no file');
     equal((await save('Always say moin.', null)).status, 200);
     equal(fs.readFileSync(file, 'utf8'), 'Always say moin.');
     equal((await save('Other', null)).status, 409, 'a file that came up meanwhile is not overwritten');
-    ok((await api.call('/api/workspace?path=' + encodeURIComponent(cwd))).value.instructions.some((p) => p.endsWith('LUMEN.md')));
+    ok((await api.call('/api/workspace?path=' + encodeURIComponent(cwd))).value.instructions.some((p) => p.endsWith('NOESYS.md')));
     const id = await api.chat({ cwd });
     await api.turn(id, 'told what');
     match(mock.systems.get('told what'), /Always say moin\./);
-    // A file under another name is edited where it is.
+    // A file under another name is edited where it is, also one from when the app was called Lumen.
     fs.renameSync(file, path.join(cwd, 'AGENTS.md'));
     equal((await save('New', 'Always say moin.')).status, 200);
     deepEqual([fs.readFileSync(path.join(cwd, 'AGENTS.md'), 'utf8'), fs.existsSync(file)], ['New', false]);
+    fs.writeFileSync(path.join(cwd, 'LUMEN.md'), 'Old');
+    equal((await save('Newer', 'Old')).status, 200);
+    deepEqual([fs.readFileSync(path.join(cwd, 'LUMEN.md'), 'utf8'), fs.existsSync(file)], ['Newer', false]);
     equal((await api.call('/api/instructions?path=' + encodeURIComponent(path.join(cwd, 'nowhere')))).status, 400);
   },
 
@@ -1172,7 +1175,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     const home = path.join(root, 'terminal'), ws = path.join(root, 'terminal-ws');
     for (const d of [home, ws]) fs.mkdirSync(d);
     fs.writeFileSync(path.join(home, 'config.toml'), `model = "mock/m1"\n[providers.mock]\nkind = "openai"\nbase_url = "${mock.url}"\n[search]\nenabled = true\nprovider = "tavily"\n[search.tavily]\napi_key_env = "TERMINAL_SEARCH"\nbase_url = "${mock.url}"\n`);
-    const proc = spawn(exe, [], { cwd: ws, env: { ...env, LUMEN_HOME: home, TERMINAL_SEARCH: 'from-env' }, windowsHide: true });
+    const proc = spawn(exe, [], { cwd: ws, env: { ...env, NOESYS_HOME: home, TERMINAL_SEARCH: 'from-env' }, windowsHide: true });
     let out = '';
     for (const s of [proc.stdout, proc.stderr]) s.on('data', (d) => { out += d; });
     const gone = new Promise((r) => proc.once('exit', r));
@@ -1195,10 +1198,10 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
 
   async 'A mistyped model is refused and the saved default stays'({ exe, env, root, mock }) {
     const home = path.join(root, 'models'), ws = path.join(root, 'models-ws');
-    for (const d of [home, path.join(ws, '.lumen')]) fs.mkdirSync(d, { recursive: true });
+    for (const d of [home, path.join(ws, '.noesys')]) fs.mkdirSync(d, { recursive: true });
     fs.writeFileSync(path.join(home, 'config.toml'), `model = "mock/m1"\n[providers.mock]\nkind = "openai"\nbase_url = "${mock.url}"\nmodels = ["m1"]\n[providers.anthropic]\nenabled = false\n[providers.openai]\nenabled = false\n[providers.openrouter]\nenabled = false\n`);
     const run = (...args) => new Promise((resolve) => {
-      const proc = spawn(exe, args, { cwd: ws, env: { ...env, LUMEN_HOME: home }, windowsHide: true });
+      const proc = spawn(exe, args, { cwd: ws, env: { ...env, NOESYS_HOME: home }, windowsHide: true });
       let out = '', err = '';
       proc.stdout.on('data', (d) => { out += d; });
       proc.stderr.on('data', (d) => { err += d; });
@@ -1210,7 +1213,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     equal(typo.code, 1, typo.out + typo.err);
     match(typo.err, /unknown provider `mokc`/, typo.out);
     // A project's model that isn't there is stood in for, but not saved as the user's default.
-    fs.writeFileSync(path.join(ws, '.lumen', 'config.toml'), 'model = "nothere/x"\n');
+    fs.writeFileSync(path.join(ws, '.noesys', 'config.toml'), 'model = "nothere/x"\n');
     equal((await run('-p', 'hello')).code, 0);
     ok(!fs.existsSync(path.join(home, 'webui.toml')), 'the saved settings were changed');
   },
@@ -1219,7 +1222,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     const home = path.join(root, 'print'), ws = path.join(root, 'print-ws');
     for (const d of [home, ws]) fs.mkdirSync(d);
     fs.writeFileSync(path.join(home, 'config.toml'), `model = "mock/m1"\n[providers.mock]\nkind = "openai"\nbase_url = "${mock.url}"\n`);
-    const proc = spawn(exe, ['-p', tool('LS', { path: '.' })], { cwd: ws, env: { ...env, LUMEN_HOME: home }, windowsHide: true });
+    const proc = spawn(exe, ['-p', tool('LS', { path: '.' })], { cwd: ws, env: { ...env, NOESYS_HOME: home }, windowsHide: true });
     let out = '';
     proc.stdout.on('data', (d) => { out += d; });
     proc.stderr.resume();
@@ -1235,7 +1238,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     const home = path.join(root, 'clear'), ws = path.join(root, 'clear-ws');
     for (const d of [home, ws]) fs.mkdirSync(d);
     fs.writeFileSync(path.join(home, 'config.toml'), `model = "mock/m1"\n[providers.mock]\nkind = "openai"\nbase_url = "${mock.url}"\n`);
-    const proc = spawn(exe, [], { cwd: ws, env: { ...env, LUMEN_HOME: home }, windowsHide: true });
+    const proc = spawn(exe, [], { cwd: ws, env: { ...env, NOESYS_HOME: home }, windowsHide: true });
     let out = '';
     for (const s of [proc.stdout, proc.stderr]) s.on('data', (d) => { out += d; });
     try {
@@ -1295,7 +1298,7 @@ export const damageChecks = {
     match(await plan({ action: 'list', from: day(1), to: day(1) }), /Now: [\s\S]*Dentist .*10:00-10:45/);
     await plan({ action: 'update', id: pid, when: day(3) + 'T15:00' });
     const dentist = (await found()).items.find((i) => i.id === pid);
-    deepEqual([dentist.end, dentist.source], [day(3) + 'T15:45', 'lumen']);
+    deepEqual([dentist.end, dentist.source], [day(3) + 'T15:45', 'noesys']);
     await plan({ action: 'delete', id: pid });
     ok((await found()).trash.some((i) => i.id === pid));
 
@@ -1338,7 +1341,7 @@ export const damageChecks = {
     const pid = /p\d+/.exec(added)[0];
     match(await plan({ action: 'update', id: pid, project: 'Kitchen' }), /no project "Kitchen"[\s\S]*"Balcony"/);
     const item = await found(pid);
-    deepEqual([item.project, item.comments[0].source], [p.id, 'lumen']);
+    deepEqual([item.project, item.comments[0].source], [p.id, 'noesys']);
     const patch = async (body) => (await api.call('/api/planner/items/' + pid, 'PATCH', body)).value;
     ok((await patch({ set_subtasks: [{ id: item.subtasks[0].id, done: true }] })).subtasks[0].done);
     equal((await patch({ delete_comments: [item.comments[0].id], comment: 'Mine' })).comments.map((c) => c.source + c.text).join(), 'userMine');
@@ -1353,7 +1356,7 @@ export const damageChecks = {
     deepEqual([(await found(pid)).project, (await found(pid)).tags], ['', []], 'the task stays, without its project');
   },
 
-  async 'Planner: reminders come once, from one Lumen, also over a restart'({ exe, env, home, ws, root }) {
+  async 'Planner: reminders come once, from one Noesys, also over a restart'({ exe, env, home, ws, root }) {
     const own = path.join(root, 'reminders-home'), to = path.join(own, 'shown.txt');
     fs.mkdirSync(path.join(own, 'planner'), { recursive: true });
     fs.copyFileSync(path.join(home, 'config.toml'), path.join(own, 'config.toml'));
@@ -1362,7 +1365,7 @@ export const damageChecks = {
     fs.writeFileSync(path.join(own, 'planner', 'planner.json'), JSON.stringify({ last_id: 9, reminders: { on: true, at: '00:00', before: 10 }, items: [
       item('p1', 'Rapat <b> & kopi', { kind: 'event', when: soon }), item('p2', 'Later', { when: local(9e6) }), item('p3', 'Old', { when: '2020-01-01' })] }));
     const shown = () => (fs.existsSync(to) ? fs.readFileSync(to, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
-    const run = await Promise.all([1, 2].map(() => anotherLumen({ exe, env: { ...env, LUMEN_REMINDERS_TO: to }, home: own, ws })));
+    const run = await Promise.all([1, 2].map(() => anotherNoesys({ exe, env: { ...env, NOESYS_REMINDERS_TO: to }, home: own, ws })));
     let both = await Promise.all(run.map((start) => start()));
     try {
       for (let i = 0; i < 50 && shown().length < 2; i++) await sleep(100);
@@ -1389,7 +1392,7 @@ export const damageChecks = {
     const own = path.join(root, 'restart-home');
     fs.mkdirSync(own);
     fs.copyFileSync(path.join(home, 'config.toml'), path.join(own, 'config.toml'));
-    const start = await anotherLumen({ exe, env, home: own, ws });
+    const start = await anotherNoesys({ exe, env, home: own, ws });
     let { other, stop } = await start();
     try {
       const call = async (...a) => { const r = await other.call(...a); equal(r.status, 200, JSON.stringify(r.value)); return r.value; };
@@ -1422,8 +1425,8 @@ export const damageChecks = {
     }
   },
 
-  async 'Planner: two Lumens changing it at once lose nothing, also over a restart'({ api, exe, env, home, ws }) {
-    const start = await anotherLumen({ exe, env, home, ws });
+  async 'Planner: two copies of Noesys changing it at once lose nothing, also over a restart'({ api, exe, env, home, ws }) {
+    const start = await anotherNoesys({ exe, env, home, ws });
     let { other, stop } = await start();
     try {
       const add = (who, name) => who.call('/api/planner/items', 'POST', { title: 'At once ' + name });
@@ -1568,9 +1571,9 @@ export const damageChecks = {
     deepEqual(await textOf(base, pdf([page('Still here')])), [200, 'Still here', null]);
   },
 
-  async 'Two Lumens on the same data keep what the other one saved'({ api, exe, env, home, ws }) {
+  async 'Two copies of Noesys on the same data keep what the other one saved'({ api, exe, env, home, ws }) {
     const port = await new Promise((r) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
-    const proc = spawn(exe, ['serve', '--port', String(port)], { cwd: ws, env: { ...env, LUMEN_HOME: home }, stdio: 'ignore', windowsHide: true });
+    const proc = spawn(exe, ['serve', '--port', String(port)], { cwd: ws, env: { ...env, NOESYS_HOME: home }, stdio: 'ignore', windowsHide: true });
     try {
       const other = client(`http://127.0.0.1:${port}`, ws);
       while (!(await other.call('/api/info').catch(() => null))) await sleep(100);
@@ -1589,7 +1592,7 @@ export const damageChecks = {
   async 'Connections: turned on against config.toml, and models of a server without a key'({ api, home, mock }) {
     const file = path.join(home, 'config.toml'), before = fs.readFileSync(file, 'utf8');
     const body = '{"data":[{"id":"llama"}]}';
-    // Not an address that Lumen knows as this computer: like a server on the network.
+    // Not an address that Noesys knows as this computer: like a server on the network.
     const server = net.createServer((s) => s.on('error', () => {}).on('data', () => s.end(`HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: ${body.length}\r\nconnection: close\r\n\r\n${body}`)));
     await new Promise((r) => server.listen(0, '127.0.0.2', r));
     try {
@@ -1617,7 +1620,7 @@ export const damageChecks = {
 
   async 'Connections: a saved key is not sent or kept for another server'({ api }) {
     const seen = [];
-    // 127.0.0.2 is not an address that Lumen knows as this computer.
+    // 127.0.0.2 is not an address that Noesys knows as this computer.
     const server = net.createServer((s) => s.on('error', () => {}).on('data', (d) => { seen.push(String(d)); s.end('HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 11\r\nconnection: close\r\n\r\n{"data":[]}'); }));
     await new Promise((r) => server.listen(0, '127.0.0.2', r));
     const other = `http://127.0.0.2:${server.address().port}/v1`;

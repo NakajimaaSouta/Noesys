@@ -1,6 +1,6 @@
 //! Reminders: a Windows notification shortly before what has a time, and one in the
-//! morning about the day. They come from the Lumen that is running (the app or
-//! `lumen serve`); no model is involved, and nothing is sent anywhere.
+//! morning about the day. They come from the Noesys that is running (the app or
+//! `noesys serve`); no model is involved, and nothing is sent anywhere.
 
 use super::*;
 use std::io::Write;
@@ -10,7 +10,7 @@ const EVERY: Duration = Duration::from_secs(20);
 /// More at once than this, such as after a holiday, become one notification.
 const MAX_AT_ONCE: usize = 3;
 /// Tests set this to a file: reminders are written there and never shown.
-const TO_FILE: &str = "LUMEN_REMINDERS_TO";
+const TO_FILE: &str = "NOESYS_REMINDERS_TO";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -156,7 +156,7 @@ pub fn available() -> bool {
     cfg!(windows) || std::env::var_os(TO_FILE).is_some()
 }
 
-/// Keep reminding for as long as this Lumen runs.
+/// Keep reminding for as long as this Noesys runs.
 pub fn start() {
     if available() {
         let _ = std::thread::Builder::new().name("reminders".into()).spawn(keep_reminding);
@@ -166,7 +166,7 @@ pub fn start() {
 fn keep_reminding() {
     let home = crate::config::home_dir();
     let state = home.join("planner-reminders.json");
-    // Only one Lumen reminds. When it ends, however that happens, the next one takes over.
+    // Only one Noesys reminds. When it ends, however that happens, the next one takes over.
     let _lock = loop {
         let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(home.join("planner-reminders.lock"));
         match file {
@@ -198,7 +198,7 @@ fn keep_reminding() {
 
 /// Show one now, to see what they look like and whether Windows lets them through.
 pub fn test() -> Result<()> {
-    show(&Note { title: "Reminders work".into(), body: "This is how Lumen reminds you of tasks and events.".into(), id: None })
+    show(&Note { title: "Reminders work".into(), body: "This is how Noesys reminds you of tasks and events.".into(), id: None })
 }
 
 fn show(n: &Note) -> Result<()> {
@@ -222,7 +222,7 @@ fn xml(s: &str) -> String {
 
 /// The name Windows knows the notifications by; the uninstaller removes it.
 #[cfg(windows)]
-const APP_ID: &str = "Lumen.Planner";
+const APP_ID: &str = "Noesys.Planner";
 
 /// Tell Windows the name and icon to show: a program that isn't from the Store has none.
 #[cfg(windows)]
@@ -232,7 +232,7 @@ fn register() -> Result<()> {
     let icon = crate::config::home_dir().join("desktop").join("icon.png");
     crate::config::write_file(&icon, include_bytes!("../webui/icon.png"))?;
     let key = HSTRING::from(format!(r"Software\Classes\AppUserModelId\{APP_ID}"));
-    for (name, value) in [("DisplayName", "Lumen".to_string()), ("IconUri", icon.display().to_string())] {
+    for (name, value) in [("DisplayName", "Noesys".to_string()), ("IconUri", icon.display().to_string())] {
         let value: Vec<u16> = value.encode_utf16().chain([0]).collect();
         unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, &key, &HSTRING::from(name), REG_SZ.0, Some(value.as_ptr().cast()), (value.len() * 2) as u32) }.ok()?;
     }
@@ -270,7 +270,7 @@ fn toast(n: &Note) -> Result<()> {
     let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_ID))?;
     // Before the first one Windows doesn't know the name yet: that is no "off".
     if notifier.Setting().is_ok_and(|s| s != NotificationSetting::Enabled) {
-        bail!("Windows has notifications turned off, for Lumen or for all apps: see Windows Settings → System → Notifications");
+        bail!("Windows has notifications turned off, for Noesys or for all apps: see Windows Settings → System → Notifications");
     }
     notifier.Show(&toast)?;
     let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());

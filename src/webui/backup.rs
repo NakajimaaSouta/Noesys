@@ -20,7 +20,7 @@ async fn download(Query(q): Query<BackupQuery>) -> Response {
     let secrets = matches!(q.secrets.as_deref(), Some("1" | "true"));
     match tokio::task::spawn_blocking(move || crate::backup::create(secrets)).await {
         Ok(Ok((bytes, _))) => {
-            let name = format!("lumen-backup-{}.zip", chrono::Local::now().format("%Y-%m-%d-%H%M"));
+            let name = format!("noesys-backup-{}.zip", chrono::Local::now().format("%Y-%m-%d-%H%M"));
             (
                 [
                     (axum::http::header::CONTENT_TYPE, "application/zip".to_string()),

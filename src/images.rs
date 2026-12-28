@@ -1,6 +1,6 @@
 //! Images: checking attached images (vision input) and generating images
 //! through an OpenAI-compatible Images API (`/images/generations`).
-//! Generated images are saved in ~/.lumen/webui/images.
+//! Generated images are saved in ~/.noesys/webui/images.
 
 use crate::config::{self, ProviderKind};
 use crate::providers::openai;

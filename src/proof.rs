@@ -1,6 +1,6 @@
 //! Proof: what shows that a reply's changes work.
 //!
-//! The model's word is not evidence. While a reply runs, Lumen notes the test,
+//! The model's word is not evidence. While a reply runs, Noesys notes the test,
 //! build and lint commands that really ran and what the changed files looked like
 //! at that moment. When the reply ends it compares that with what the reply says,
 //! and looks for tests that were removed, skipped or rewritten. On request it
@@ -636,7 +636,7 @@ struct Copy {
     files: usize,
 }
 
-const PREFIX: &str = "lumen-proof-";
+const PREFIX: &str = "noesys-proof-";
 const MAX_BYTES: u64 = 500 * 1024 * 1024;
 const MAX_FILES: usize = 50_000;
 /// For each of the two runs.
@@ -946,7 +946,7 @@ mod tests {
             ("./gradlew test", Some(Test)),
             (r".\test-ui.ps1 -Only x", Some(Test)),
             (r".\build.ps1", Some(Build)),
-            ("node tests/ui/run.mjs lumen.exe", Some(Test)),
+            ("node tests/ui/run.mjs noesys.exe", Some(Test)),
             ("node --test", Some(Test)),
             ("python latest.py", None),
             ("python -c \"import test\"", None),
@@ -1107,7 +1107,7 @@ mod tests {
 
     /// A folder with a program, its "test" and an installed package.
     fn project(name: &str) -> PathBuf {
-        let dir = real_path(&std::env::temp_dir()).join(format!("lumen-test-proof-{name}-{}", std::process::id()));
+        let dir = real_path(&std::env::temp_dir()).join(format!("noesys-test-proof-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         for d in ["tests", "node_modules/dep", "target", ".git"] {
             std::fs::create_dir_all(dir.join(d)).unwrap();

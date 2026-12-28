@@ -1,6 +1,6 @@
 //! Web UI backend: static assets plus a JSON/SSE API for chats, agent turns,
 //! tool approvals, connections and settings. Chats live in
-//! ~/.lumen/webui/chats/<id>.json; UI-edited settings in ~/.lumen/webui.toml.
+//! ~/.noesys/webui/chats/<id>.json; UI-edited settings in ~/.noesys/webui.toml.
 
 use crate::agent::{Agent, AgentEvent, Sink, COMPACT_MARKER};
 use crate::changes::{self, TurnMark};
@@ -331,7 +331,7 @@ fn asset_png(content_type: &'static str, body: &'static [u8]) -> Response {
 
 pub fn routes() -> axum::Router<Shared> {
     axum::Router::new()
-        // no-cache: the browser revalidates, so a new lumen build shows its new UI at once.
+        // no-cache: the browser revalidates, so a new noesys build shows its new UI at once.
         .route("/", get(|| async { ([(header::CONTENT_SECURITY_POLICY, CSP), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], asset("text/html; charset=utf-8", INDEX_HTML)) }))
         .route("/assets/app.js", get(|| async { asset("text/javascript; charset=utf-8", APP_JS) }))
         .route("/assets/app.css", get(|| async { asset("text/css; charset=utf-8", APP_CSS) }))
@@ -500,7 +500,7 @@ fn write_chat(file: &ChatFile) -> anyhow::Result<()> {
 type Stamp = (std::time::SystemTime, u64);
 
 /// The files of chats as this program last read or wrote them. The desktop app and
-/// `lumen serve` can run on the same chats: a file that looks different now was
+/// `noesys serve` can run on the same chats: a file that looks different now was
 /// saved by the other one.
 static SEEN: Mutex<std::collections::BTreeMap<String, Stamp>> = Mutex::new(std::collections::BTreeMap::new());
 
@@ -820,7 +820,7 @@ async fn models(State(st): State<Shared>) -> Response {
     let mut seen = std::collections::HashSet::new();
     let ladder = router.ladder(climb::NAME);
     if ladder.len() > 1 {
-        out.push(json!({"id": climb::NAME, "provider": "Lumen", "label": ladder.join(" → "), "kind": "climb"}));
+        out.push(json!({"id": climb::NAME, "provider": "Noesys", "label": ladder.join(" → "), "kind": "climb"}));
     }
     for (alias, target) in &router.aliases {
         if router.canonical(alias).is_ok() {
@@ -943,7 +943,7 @@ fn instruction_paths(cwd: &std::path::Path) -> Vec<String> {
 }
 
 /// The folder's own instruction file and its text. One that isn't there yet is
-/// LUMEN.md; a file that can't be read as text is an error, so it is never replaced.
+/// NOESYS.md; a file that can't be read as text is an error, so it is never replaced.
 fn own_instructions(cwd: &std::path::Path) -> Result<(PathBuf, Option<String>), Response> {
     let names = crate::agent::INSTRUCTION_FILES;
     let path = names.iter().map(|n| cwd.join(n)).find(|p| p.exists()).unwrap_or_else(|| cwd.join(names[0]));
@@ -2308,7 +2308,7 @@ async fn get_settings(State(st): State<Shared>) -> Response {
     .into_response()
 }
 
-/// The models of Climb, each with the price that was set and the one Lumen knows.
+/// The models of Climb, each with the price that was set and the one Noesys knows.
 fn climb_view(cfg: &config::Config, router: &Router) -> Vec<Value> {
     let view = |m: &String| json!({"model": m, "price": cfg.prices.get(m), "known": climb::known_price(router, m), "usable": router.canonical(m).is_ok()});
     cfg.climb.models.iter().map(view).collect()
@@ -2529,7 +2529,7 @@ async fn export_all() -> Response {
             chats.push(v);
         }
     });
-    let name = format!("lumen-chats-{}.json", chrono::Local::now().format("%Y-%m-%d"));
+    let name = format!("noesys-chats-{}.json", chrono::Local::now().format("%Y-%m-%d"));
     (
         [
             (header::CONTENT_TYPE, "application/json".to_string()),
@@ -2567,7 +2567,7 @@ fn imported_dir(cwd: &str) -> Option<String> {
     check_dir(cwd).ok()
 }
 
-/// Import chats exported by lumen (an array, or {"chats": [...]}). Each gets a
+/// Import chats exported by noesys (an array, or {"chats": [...]}). Each gets a
 /// new id, so importing twice makes copies rather than overwriting.
 async fn import_chats(State(st): State<Shared>, Json(v): Json<Value>) -> Response {
     let list = match v {

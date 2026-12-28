@@ -1,4 +1,4 @@
-// Runs the web UI tests: node tests/ui/run.mjs <lumen.exe> [part of a test name]
+// Runs the web UI tests: node tests/ui/run.mjs <noesys.exe> [part of a test name]
 // Normally started by test-ui.ps1. Everything happens in a new temporary folder
 // with a pretend model provider: your chats, settings and keys are never used.
 import { spawn } from 'node:child_process';
@@ -17,7 +17,7 @@ const LIMIT = 30000; // ms per check
 const [program = '', filter = ''] = process.argv.slice(2);
 const exe = path.resolve(program);
 if (!program || !fs.existsSync(exe)) {
-  console.error('usage: node tests/ui/run.mjs <lumen.exe> [part of a test name]');
+  console.error('usage: node tests/ui/run.mjs <noesys.exe> [part of a test name]');
   process.exit(2);
 }
 if (typeof WebSocket === 'undefined') {
@@ -26,7 +26,7 @@ if (typeof WebSocket === 'undefined') {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'lumen-ui-'));
+const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'noesys-ui-'));
 const cleanups = []; // run in reverse order
 const t0 = Date.now();
 let passed = 0;
@@ -46,8 +46,8 @@ const freePort = () => new Promise((resolve) => {
   const s = net.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)); });
 });
 
-/// A Lumen server with its own empty home and workspace.
-async function startLumen(name, mock) {
+/// A Noesys server with its own empty home and workspace.
+async function startNoesys(name, mock) {
   const home = path.join(root, name, 'home');
   const ws = path.join(root, name, 'ws');
   fs.mkdirSync(home, { recursive: true });
@@ -55,8 +55,8 @@ async function startLumen(name, mock) {
   fs.writeFileSync(path.join(home, 'config.toml'), `model = "mock/m1"\nfast_model = "mock/m1"\nretries = 1\n[providers.mock]\nkind = "openai"\nbase_url = "${mock.url}"\nmodels = ["m1", "m2"]\n[fallbacks]\n"mock/gone" = ["mock/m2"]\n[climb]\nmodels = ["mock/m1", "mock/m2"]\n[prices."mock/m1"]\ninput = 1\noutput = 2\n[prices."mock/m2"]\ninput = 10\noutput = 20\n`);
   // No real keys: nothing here may reach a real provider.
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/_(API_KEY|TOKEN)$/i.test(k)));
-  env.LUMEN_HOME = home;
-  env.LUMEN_REMINDERS_TO = path.join(home, 'reminders.txt'); // not on the screen of who runs this
+  env.NOESYS_HOME = home;
+  env.NOESYS_REMINDERS_TO = path.join(home, 'reminders.txt'); // not on the screen of who runs this
   const port = await freePort();
   const proc = spawn(exe, ['serve', '--port', String(port)], { cwd: ws, env, stdio: 'ignore', windowsHide: true });
   let dead = false;
@@ -70,8 +70,8 @@ async function startLumen(name, mock) {
     info = await fetch(base + '/api/info').then((r) => r.json()).catch(() => null);
   }
   if (!info) throw new Error(`${exe} did not start`);
-  // A build that doesn't know LUMEN_HOME would be using the real data folder.
-  if (info.default_model !== 'mock/m1') throw new Error('this Lumen is not using the test folder; stopped before changing anything');
+  // A build that doesn't know NOESYS_HOME would be using the real data folder.
+  if (info.default_model !== 'mock/m1') throw new Error('this Noesys is not using the test folder; stopped before changing anything');
   return { base, home, ws, root: path.join(root, name), exe, env, mock, api: client(base, ws) };
 }
 
@@ -95,13 +95,13 @@ const pick = (checks) => Object.entries(checks).filter(([name]) => name.toLowerC
 async function checkServer(mock) {
   const parallel = pick(serverChecks), serial = pick(damageChecks);
   if (!parallel.length && !serial.length) return;
-  const t = await startLumen('server', mock);
+  const t = await startNoesys('server', mock);
   await Promise.all(parallel.map(([name, f]) => check(name, () => f(t))));
   for (const [name, f] of serial) await check(name, () => f(t));
 }
 
 async function checkPage(n, queue, browser, mock) {
-  const t = await startLumen('page' + n, mock);
+  const t = await startNoesys('page' + n, mock);
   const page = await openBrowser(browser, path.join(root, 'browser' + n), t.base, t.ws);
   cleanups.push(() => page.close());
   for (let next; (next = queue.shift());) {

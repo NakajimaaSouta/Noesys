@@ -1,4 +1,4 @@
-//! `lumen serve`: the web UI (/, /api) plus an OpenAI-compatible gateway (/v1).
+//! `noesys serve`: the web UI (/, /api) plus an OpenAI-compatible gateway (/v1).
 //! Point Open WebUI or any OpenAI client at http://127.0.0.1:4141/v1 and every
 //! configured provider, alias and fallback chain is available as one connection.
 
@@ -28,7 +28,7 @@ use tokio_stream::StreamExt;
 pub struct AppState {
     pub config: RwLock<Arc<Config>>,
     pub router: RouterHandle,
-    /// Directory `lumen serve` started in: default workspace for new chats.
+    /// Directory `noesys serve` started in: default workspace for new chats.
     pub cwd: PathBuf,
     pub explicit_config: Option<PathBuf>,
     pub chats: tokio::sync::Mutex<HashMap<String, Arc<webui::ChatHandle>>>,
@@ -72,7 +72,7 @@ impl AppState {
 pub type Shared = Arc<AppState>;
 
 pub fn err(status: StatusCode, msg: impl Into<String>) -> Response {
-    (status, Json(json!({"error": {"message": msg.into(), "type": "lumen_error"}}))).into_response()
+    (status, Json(json!({"error": {"message": msg.into(), "type": "noesys_error"}}))).into_response()
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -143,9 +143,9 @@ async fn models(State(st): State<Shared>) -> Response {
     let router = st.router();
     let mut data = Vec::new();
     for (alias, target) in &router.aliases {
-        let owner = target.split('/').next().unwrap_or("lumen");
+        let owner = target.split('/').next().unwrap_or("noesys");
         if router.providers.get(owner).is_some_and(|p| p.cfg.enabled) {
-            data.push(json!({"id": alias, "object": "model", "created": 0, "owned_by": format!("lumen:{target}")}));
+            data.push(json!({"id": alias, "object": "model", "created": 0, "owned_by": format!("noesys:{target}")}));
         }
     }
     for (name, p) in router.providers.iter().filter(|(_, p)| p.cfg.enabled) {
@@ -312,7 +312,7 @@ pub async fn serve(config: Arc<Config>, router: Arc<Router>, cwd: PathBuf, expli
     let app = build_app(config.clone(), router, cwd, explicit_config);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     let shown = if config.serve.host == "0.0.0.0" { format!("127.0.0.1:{}", config.serve.port) } else { addr.clone() };
-    println!("lumen web UI:      http://{shown}/");
+    println!("noesys web UI:     http://{shown}/");
     println!("OpenAI-compatible: http://{shown}/v1   (default model: {})", config.model);
     if config.serve.api_key.is_none() && !is_loopback_host(&config.serve.host) {
         println!("WARNING: listening on {} without serve.api_key - anyone on the network can run tools on this machine", config.serve.host);
@@ -344,7 +344,7 @@ pub fn build_app(config: Arc<Config>, router: Arc<Router>, cwd: PathBuf, explici
     axum::Router::new()
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
-        .route("/health", get(|| async { Json(json!({"status": "ok", "app": "lumen"})) }))
+        .route("/health", get(|| async { Json(json!({"status": "ok", "app": "noesys"})) }))
         .merge(webui::routes())
         .layer(axum::middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state)
@@ -366,7 +366,7 @@ mod tests {
         assert!(!cross_site(&h(&[host, ("sec-fetch-site", "same-origin")])));
         assert!(!cross_site(&h(&[host, ("sec-fetch-site", "none")])));
         // Behind a reverse proxy that rewrites Host.
-        assert!(!cross_site(&h(&[host, ("origin", "https://lumen.example"), ("sec-fetch-site", "same-origin")])));
+        assert!(!cross_site(&h(&[host, ("origin", "https://noesys.example"), ("sec-fetch-site", "same-origin")])));
         assert!(cross_site(&h(&[host, ("origin", "https://evil.example")])));
         assert!(cross_site(&h(&[host, ("origin", "http://127.0.0.1:8000")])));
         assert!(cross_site(&h(&[host, ("origin", "null")])));

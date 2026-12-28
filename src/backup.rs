@@ -1,4 +1,4 @@
-//! Backup and restore of everything that is the user's in ~/.lumen: chats (with
+//! Backup and restore of everything that is the user's in ~/.noesys: chats (with
 //! their images), generated images, projects, settings and profile, memory, the planner,
 //! skills, MCP servers, connections, terminal sessions and spending, as one .zip file.
 //!
@@ -10,14 +10,16 @@ use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-const MANIFEST: &str = "lumen-backup.json";
+const MANIFEST: &str = "noesys-backup.json";
+/// In backups from when the app was called Lumen.
+const OLD_MANIFEST: &str = "lumen-backup.json";
 const REDACTED: &str = "__REDACTED__";
 /// Refuse backups that would unpack to more than this.
 const MAX_UNPACKED: u64 = 8 * 1024 * 1024 * 1024;
 
-/// What a backup holds, relative to ~/.lumen. Files that hold secrets are
+/// What a backup holds, relative to ~/.noesys. Files that hold secrets are
 /// handled by `redact` / `unredact`.
-const FILES: &[&str] = &["config.toml", "webui.toml", "LUMEN.md", "ORION.md", "memory.json", "mcp.json", "skills.json"];
+const FILES: &[&str] = &["config.toml", "webui.toml", "NOESYS.md", "LUMEN.md", "ORION.md", "memory.json", "mcp.json", "skills.json"];
 const DIRS: &[&str] = &["webui", "skills", "sessions", "usage", "planner"];
 
 fn home() -> PathBuf {
@@ -289,7 +291,7 @@ fn create_in(base: &Path, include_secrets: bool) -> Result<(Vec<u8>, Summary)> {
         zip.write_all(&data)?;
     }
     let manifest = json!({
-        "app": "lumen",
+        "app": "noesys",
         "format": 1,
         "version": env!("CARGO_PKG_VERSION"),
         "created": chrono::Utc::now().to_rfc3339(),
@@ -304,9 +306,9 @@ fn create_in(base: &Path, include_secrets: bool) -> Result<(Vec<u8>, Summary)> {
     Ok((out, Summary { chats, images, files: files.len(), bytes }))
 }
 
-/// Unpack a backup into ~/.lumen. Files in the backup replace those with the
+/// Unpack a backup into ~/.noesys. Files in the backup replace those with the
 /// same name (the months of the spending ledger are merged); everything else stays. The current data is saved first to
-/// ~/.lumen/backups/before-restore-<time>.zip.
+/// ~/.noesys/backups/before-restore-<time>.zip.
 pub fn restore(data: &[u8]) -> Result<(Summary, PathBuf)> {
     restore_in(&home(), data)
 }
@@ -314,23 +316,24 @@ pub fn restore(data: &[u8]) -> Result<(Summary, PathBuf)> {
 fn restore_in(base: &Path, data: &[u8]) -> Result<(Summary, PathBuf)> {
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(data)).context("this is not a .zip file")?;
     let manifest: Value = {
-        let mut f = zip.by_name(MANIFEST).map_err(|_| anyhow::anyhow!("this .zip is not an Lumen backup (no {MANIFEST})"))?;
+        let name = if zip.index_for_name(MANIFEST).is_some() { MANIFEST } else { OLD_MANIFEST };
+        let mut f = zip.by_name(name).map_err(|_| anyhow::anyhow!("this .zip is not a Noesys backup (no {MANIFEST})"))?;
         let mut s = String::new();
         f.read_to_string(&mut s)?;
         serde_json::from_str(&s)?
     };
-    if manifest["app"] != "lumen" {
-        bail!("this .zip is not an Lumen backup");
+    if manifest["app"] != "noesys" && manifest["app"] != "lumen" {
+        bail!("this .zip is not a Noesys backup");
     }
     if manifest["format"].as_u64().unwrap_or(0) > 1 {
-        bail!("this backup comes from a newer Lumen; update Lumen first");
+        bail!("this backup comes from a newer Noesys; update Noesys first");
     }
     // Check every entry before writing anything, its contents too.
     let mut entries = Vec::new();
     let mut total = 0u64;
     for i in 0..zip.len() {
         let mut f = zip.by_index(i)?;
-        if f.is_dir() || f.name() == MANIFEST {
+        if f.is_dir() || [MANIFEST, OLD_MANIFEST].contains(&f.name()) {
             continue;
         }
         let Some(path) = f.enclosed_name() else { bail!("unsafe path in backup: {}", f.name()) };
@@ -471,7 +474,7 @@ mod tests {
     }
 
     fn folder(name: &str, files: &[(&str, &str)]) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("lumen-test-backup-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("noesys-test-backup-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         for (f, text) in files {
             std::fs::create_dir_all(dir.join(f).parent().unwrap()).unwrap();
@@ -486,15 +489,30 @@ mod tests {
 
     #[test]
     fn a_damaged_backup_changes_nothing() {
-        let old = folder("damaged-from", &[("LUMEN.md", "old notes"), ("webui/images/img_1.png", "pixels-pixels")]);
+        let old = folder("damaged-from", &[("NOESYS.md", "old notes"), ("webui/images/img_1.png", "pixels-pixels")]);
         let mut zip = create_in(&old, false).unwrap().0;
         let at = zip.windows(13).position(|w| w == b"pixels-pixels").unwrap();
         zip[at] = b'X';
-        let here = folder("damaged-to", &[("LUMEN.md", "new notes")]);
+        let here = folder("damaged-to", &[("NOESYS.md", "new notes")]);
         let why = restore_in(&here, &zip).err().unwrap().to_string();
         assert!(why.contains("nothing was changed"), "{why}");
-        assert_eq!(text(&here, "LUMEN.md"), "new notes");
+        assert_eq!(text(&here, "NOESYS.md"), "new notes");
         let _ = (std::fs::remove_dir_all(old), std::fs::remove_dir_all(here));
+    }
+
+    #[test]
+    fn a_backup_from_when_the_app_was_called_lumen_can_be_restored() {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (f, text) in [("LUMEN.md", "my notes"), ("webui/chats/a.json", "{}"), ("lumen-backup.json", r#"{"app":"lumen","format":1}"#)] {
+            zip.start_file(f, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        }
+        let zip = zip.finish().unwrap().into_inner();
+        let here = folder("lumen", &[("LUMEN.md", "newer notes")]);
+        let (sum, _) = restore_in(&here, &zip).unwrap();
+        assert_eq!((sum.files, text(&here, "LUMEN.md"), text(&here, "webui/chats/a.json")), (2, "my notes".into(), "{}".into()));
+        assert!(!here.join("lumen-backup.json").exists());
+        let _ = std::fs::remove_dir_all(here);
     }
 
     #[test]

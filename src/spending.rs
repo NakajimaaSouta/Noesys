@@ -4,7 +4,7 @@
 //! chats, Climb, sub-agents, summaries, titles, the gateway and the terminal are all
 //! counted once. It only does so inside `scope`, which says who is asking.
 //!
-//! ~/.lumen/usage holds one file per month, `2026-12.jsonl`, a line per call: time,
+//! ~/.noesys/usage holds one file per month, `2026-12.jsonl`, a line per call: time,
 //! model, chat id, tokens and dollars, never what was said. The dollars are an
 //! estimate made at the time of the call, so a later price change leaves them alone.
 
@@ -161,7 +161,7 @@ fn append(dir: &Path, e: &Entry) -> Result<()> {
         f.read_exact(&mut last)?;
     }
     let line = if last == *b"\n" { line } else { format!("\n{line}") };
-    // One write to a file opened for appending: another Lumen can't get in between.
+    // One write to a file opened for appending: another Noesys can't get in between.
     Ok(f.write_all(line.as_bytes())?)
 }
 
@@ -177,7 +177,7 @@ fn spent(dir: &Path, month: &str) -> f64 {
     read(dir, month).iter().filter_map(|e| e.usd).sum()
 }
 
-/// What was spent this month, everywhere in Lumen.
+/// What was spent this month, everywhere in Noesys.
 pub fn spent_this_month() -> f64 {
     spent(&dir(), &this_month())
 }
@@ -268,7 +268,7 @@ pub struct Status {
 }
 
 /// A file of its own, read at every use: a new limit counts at once, also for
-/// replies that are running and for a Lumen in the terminal.
+/// replies that are running and for a Noesys in the terminal.
 fn limit_file(dir: &Path) -> PathBuf {
     dir.join("limit.json")
 }
@@ -333,7 +333,7 @@ mod tests {
     use super::*;
 
     fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("lumen-test-spending-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("noesys-test-spending-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }

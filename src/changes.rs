@@ -1,7 +1,7 @@
 //! What each reply changed on disk, so the web UI can revert it.
 //!
 //! Before a file tool first touches a file in a reply, a copy is kept in
-//! ~/.lumen/changes/<chat>/<reply>/; when the reply ends, a copy of the result
+//! ~/.noesys/changes/<chat>/<reply>/; when the reply ends, a copy of the result
 //! joins it. A revert only touches files that still look the way the reply left
 //! them, so it never overwrites later work, and it can be undone the same way.
 //! What commands and MCP tools change in the chat's folder is found by comparing the
@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Copies older than this are deleted when Lumen starts.
+/// Copies older than this are deleted when Noesys starts.
 const KEEP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// Ties a record to its place in the chat: the messages the reply spans.
@@ -292,7 +292,7 @@ impl Recorder {
                 self.files[i].touched = true;
                 return Ok(());
             }
-            // Changed since the replaced reply, so not by Lumen: start from here.
+            // Changed since the replaced reply, so not by Noesys: start from here.
         }
         let f = FileChange {
             n: at.unwrap_or(self.files.len()),
@@ -430,7 +430,7 @@ impl Recorder {
             return Ok(false);
         }
         // Left alone by this reply: keep what the replaced one left, so that a
-        // change made since is not taken for Lumen's.
+        // change made since is not taken for Noesys's.
         if f.touched {
             self.keep(f, Side::After, &now)?;
             f.after = now.is_some();
@@ -713,7 +713,7 @@ mod tests {
 
     /// A chat's records and a workspace in a fresh temporary folder.
     fn setup(name: &str) -> (PathBuf, PathBuf, PathBuf) {
-        let base = std::env::temp_dir().join(format!("lumen-test-changes-{name}-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("noesys-test-changes-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let (chat, ws) = (base.join("chat"), base.join("ws"));
         std::fs::create_dir_all(&ws).unwrap();

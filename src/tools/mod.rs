@@ -409,7 +409,7 @@ pub fn render_todos(todos: &[Todo]) -> String {
 /// A context in a fresh temporary folder, with every permission granted.
 #[cfg(test)]
 pub(crate) fn test_ctx(name: &str) -> (ToolCtx, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("lumen-test-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("noesys-test-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let config: Config = toml::from_str("model = \"a/m\"\n[permissions]\nmode = \"bypass\"").unwrap();

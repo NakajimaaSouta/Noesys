@@ -1,11 +1,11 @@
-// Lumen web UI: vanilla JS, no build step, no network dependencies.
+// Noesys web UI: vanilla JS, no build step, no network dependencies.
 'use strict';
 
-// The app used to be called relay, then Lumen: carry saved browser settings over once.
-for (const oldName of ['relay', 'orion']) {
-  for (const k of ['token', 'theme', 'draft']) {
+// The app used to be called relay, orion, then Lumen: carry saved browser settings over once.
+for (const oldName of ['lumen', 'orion', 'relay']) {
+  for (const k of ['token', 'theme', 'draft', 'panel', 'planner']) {
     const old = localStorage.getItem(oldName + '.' + k);
-    if (old != null && localStorage.getItem('lumen.' + k) == null) localStorage.setItem('lumen.' + k, old);
+    if (old != null && localStorage.getItem('noesys.' + k) == null) localStorage.setItem('noesys.' + k, old);
     localStorage.removeItem(oldName + '.' + k);
   }
 }
@@ -108,7 +108,7 @@ const S = {
   projects: [], // project list, for names and the move-to-project dialog
   projQuery: '', projSort: 'recent', projArchived: false,
   attachments: [], // {name, text}, with `reading` while the server reads a document
-  token: localStorage.getItem('lumen.token') || '',
+  token: localStorage.getItem('noesys.token') || '',
   search: '',
   workspace: null, // active workspace card: { key, path, name, display, git_branch, exists }
   ui: {}, // Settings dialog preferences; filled from UI_DEFAULTS + /api/ui-settings at boot
@@ -146,13 +146,13 @@ function askToken() {
     const m = modal('Sign in', h('form', { onsubmit: (e) => {
       e.preventDefault();
       S.token = input.value.trim();
-      localStorage.setItem('lumen.token', S.token);
+      localStorage.setItem('noesys.token', S.token);
       m.close();
       signIn = null;
       resolve();
     } },
       h('div', { class: 'field' }, h('label', {}, 'API key'), input,
-        h('div', { class: 'help' }, 'This Lumen server requires the key from serve.api_key in its config.')),
+        h('div', { class: 'help' }, 'This Noesys server requires the key from serve.api_key in its config.')),
       h('div', { style: 'display:flex;justify-content:flex-end' },
         h('button', { type: 'submit', class: 'btn primary' }, 'Continue'))
     ), { small: true, closable: false });
@@ -317,7 +317,7 @@ function inline(s) {
   });
   s = esc(s); // `text` and `url` below are escaped already
   s = s.replace(/(!?)\[((?:[^[\]]|\[[^[\]]*\])*)\]\(((?:[^\s()]|\([^\s()]*\))+)(?:\s+(?:&quot;[^\n]*?&quot;|&#39;[^\n]*?&#39;))?\s*\)/g, (_, bang, text, url) => {
-    // Generated images are served by Lumen; src is filled in by hydrateImages (auth-aware).
+    // Generated images are served by Noesys; src is filled in by hydrateImages (auth-aware).
     if (bang && /^\/api\/images\/img_[\w-]+\.(png|jpg|gif|webp)$/.test(url)) {
       const alt = text.replace(/\u0000\d+\u0000/g, '');
       return hold(`<img class="gen-img" data-src="${url}" alt="${alt}" title="${alt}">`);
@@ -692,7 +692,7 @@ function showPanel(on, remember = true) {
   const sc = $('#messages');
   const atBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 120;
   document.body.classList.toggle('panel-open', on);
-  if (remember && PANEL_WIDE.matches) localStorage.setItem('lumen.panel', on ? '1' : '0');
+  if (remember && PANEL_WIDE.matches) localStorage.setItem('noesys.panel', on ? '1' : '0');
   renderPanel();
   if (on) { loadConnectors(); loadDiff(); }
   if (atBottom && !isPage(S.view)) scrollBottom();
@@ -752,13 +752,13 @@ function renderPanel() {
   const project = S.chat ? S.chat.project : S.draft.project;
   const own = w.instructions || [];
   const env = part('Environment',
-    row('local', 'laptop', 'Local', { title: 'Lumen works on this computer' }),
+    row('local', 'laptop', 'Local', { title: 'Noesys works on this computer' }),
     project ? row('project', 'book', projectName(project), { title: 'Open the project', run: () => { location.hash = '#/p/' + project; } }) : null,
     agent ? row('folder', 'folder', name || 'Working folder', { sub: parent, title: `${path}\nClick to change the working folder`, run: chooseWorkspace }) : null,
     agent && w.git_branch ? row('branch', 'branch', w.git_branch, { title: 'Git branch' }) : null,
     agent ? row('instructions', 'note', 'Instructions', { right: own.length ? (own.length === 1 ? baseName(own[0]) : plural(own.length, 'file')) : 'Add',
       title: own.length ? 'The agent follows:\n' + own.join('\n') : 'Tell the agent what to know and follow in this folder', run: editFolderInstructions }) : null,
-    row('memory', 'brain', 'Memory', { title: 'What Lumen remembers about you', run: () => openSettings('personalization') }));
+    row('memory', 'brain', 'Memory', { title: 'What Noesys remembers about you', run: () => openSettings('personalization') }));
 
   // Context
   const ctx = S.context;
@@ -858,7 +858,7 @@ function activeProvider() {
   const m = S.models.find((x) => x.id === id);
   if (m && m.provider) return m.provider;
   const slash = id.indexOf('/');
-  return slash > 0 ? id.slice(0, slash) : 'Lumen';
+  return slash > 0 ? id.slice(0, slash) : 'Noesys';
 }
 
 function renderStatus() {
@@ -896,7 +896,7 @@ function renderHeader() {
   $('#usage').title = [contextText(), u && u.cache_read_tokens ? `${fmtN(u.cache_read_tokens)} of the input read from the provider's cache` : ''].filter(Boolean).join('\n');
   $('#chat-menu').hidden = !S.chat;
   $('#input').placeholder = S.imageMode ? 'Describe the image to generate…'
-    : c.mode === 'chat' ? 'Send a Message' : 'Ask Lumen to read, change or run code…';
+    : c.mode === 'chat' ? 'Send a Message' : 'Ask Noesys to read, change or run code…';
   const pid = S.view === 'chat' && S.chat ? S.chat.project : null;
   $('#crumb').hidden = !pid;
   if (pid) { $('#crumb').href = '#/p/' + pid; $('#crumb-label').textContent = projectName(pid); }
@@ -904,10 +904,10 @@ function renderHeader() {
   $('#nav-planner').classList.toggle('active', S.view === 'planner');
   $('#new-chat').classList.toggle('active', S.view === 'chat' && !S.chat);
   renderPanel();
-  document.title = S.view === 'projects' ? 'Projects · Lumen'
-    : S.view === 'planner' ? 'Planner · Lumen'
-    : S.view === 'project' && S.project ? `${S.project.project.name} · Lumen`
-    : S.chat ? `${S.chat.title} · Lumen` : 'Lumen';
+  document.title = S.view === 'projects' ? 'Projects · Noesys'
+    : S.view === 'planner' ? 'Planner · Noesys'
+    : S.view === 'project' && S.project ? `${S.project.project.name} · Noesys`
+    : S.chat ? `${S.chat.title} · Noesys` : 'Noesys';
 }
 
 /// Searchable model list, like Open WebUI's selector. Typing a spec that isn't
@@ -994,7 +994,7 @@ const fmtN = (n) => (n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3
 /// The mode and model last picked for a new chat. How much the agent may do
 /// without asking is not remembered: that always starts from the setting.
 function savedDraft() {
-  try { return JSON.parse(localStorage.getItem('lumen.draft')) || {}; } catch { return {}; }
+  try { return JSON.parse(localStorage.getItem('noesys.draft')) || {}; } catch { return {}; }
 }
 
 /// Settings of the open chat are sent one at a time, in the order they were
@@ -1013,7 +1013,7 @@ async function setField(field, value) {
   } else {
     S.draft[field] = value;
     // Project pages fill the draft from the project; keep those out of the saved defaults.
-    if (!S.draft.project) localStorage.setItem('lumen.draft', JSON.stringify({ model: S.draft.model, mode: S.draft.mode }));
+    if (!S.draft.project) localStorage.setItem('noesys.draft', JSON.stringify({ model: S.draft.model, mode: S.draft.mode }));
     renderHeader();
   }
   if (!S.items.length && (field === 'mode' || field === 'model' || field === 'cwd')) renderThread();
@@ -1021,7 +1021,7 @@ async function setField(field, value) {
 
 /// The default model was changed: new chats start with it, also in this tab.
 function useDefaultModel() {
-  localStorage.setItem('lumen.draft', JSON.stringify({ ...savedDraft(), model: undefined }));
+  localStorage.setItem('noesys.draft', JSON.stringify({ ...savedDraft(), model: undefined }));
   if (!S.draft.project) S.draft.model = S.info.default_model;
 }
 
@@ -1271,7 +1271,7 @@ function renderPermission(p) {
     return h('div', { class: 'perm done' }, `${p.state === 'denied' ? '✗ Denied' : '✓ Allowed'}: ${p.summary}`);
   }
   const fb = h('input', {
-    placeholder: 'Or tell Lumen what to do instead…',
+    placeholder: 'Or tell Noesys what to do instead…',
     value: p.feedback || '',
     'data-perm': p.id,
     oninput: (e) => { p.feedback = e.target.value; },
@@ -1296,7 +1296,7 @@ function renderPermission(p) {
     h('code', {}, p.detail || p.summary),
     h('div', { class: 'row' },
       button('btn primary', 'Allow', 'y', 'allowed'),
-      p.scope ? button('btn', `Always allow ${toolLabel(p.scope)}`, 'a', 'allowed', 'Don\'t ask for this again in this chat, until Lumen restarts') : null,
+      p.scope ? button('btn', `Always allow ${toolLabel(p.scope)}`, 'a', 'allowed', 'Don\'t ask for this again in this chat, until Noesys restarts') : null,
       button('btn', 'Deny', 'n', 'denied'),
       fb));
 }
@@ -1391,7 +1391,7 @@ async function proveDialog(c) {
     m.close();
     prove(c, url, input.value.trim());
   } },
-    h('p', {}, 'Lumen copies the folder and runs this command there. Then it takes this reply\'s code changes out of the copy, keeps its tests, and runs it again. Tests that fail only without the change prove that it works.'),
+    h('p', {}, 'Noesys copies the folder and runs this command there. Then it takes this reply\'s code changes out of the copy, keeps its tests, and runs it again. Tests that fail only without the change prove that it works.'),
     h('div', { class: 'field' }, h('label', {}, 'Test command'), input),
     h('p', { class: 'muted' }, 'Your files are not changed. The command itself runs for real: tests that use a database or the network reach the same ones as always.'),
     h('div', { class: 'modal-actions' }, h('button', { class: 'btn', type: 'button', onclick: () => m.close() }, 'Cancel'), go)), { small: true });
@@ -2077,7 +2077,7 @@ async function send(text, rewindTo, keepImages, typed) {
   S.streamItem = null;
   if (S.ui.notifications && document.hidden && 'Notification' in window && Notification.permission === 'granted') {
     const text = item.parts.filter((p) => p.type === 'text').map((p) => p.text).join(' ').trim();
-    try { new Notification((S.chat && S.chat.title) || 'Lumen', { body: text.slice(0, 160) || 'Reply finished', icon: '/assets/icon.png' }); } catch { /* unsupported */ }
+    try { new Notification((S.chat && S.chat.title) || 'Noesys', { body: text.slice(0, 160) || 'Reply finished', icon: '/assets/icon.png' }); } catch { /* unsupported */ }
   }
   if (S.chat && S.chat.id === chat.id) {
     await openChat(chat.id, { after: item }); // authoritative transcript (with edit indices)
@@ -2358,7 +2358,7 @@ function rerenderAll() {
 }
 
 function setTheme(t) {
-  localStorage.setItem('lumen.theme', t);
+  localStorage.setItem('noesys.theme', t);
   const actual = t === 'system' ? (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark') : t;
   const resolved = ['dark', 'light', 'oled'].includes(actual) ? actual : 'dark';
   document.documentElement.dataset.theme = resolved;
@@ -2447,7 +2447,7 @@ function showWelcome() {
     restore.onchange = async () => { if (restore.files[0] && (await restoreBackup(restore.files[0]))) location.reload(); restore.value = ''; };
     back.append(h('div', { class: 'welcome-card' },
       h('img', { class: 'welcome-logo', src: '/assets/icon.png', alt: '' }),
-      h('h1', {}, 'Welcome to Lumen'),
+      h('h1', {}, 'Welcome to Noesys'),
       h('p', { class: 'muted' }, 'No account needed. Your profile, chats and settings stay on this computer, and you can change your name any time in Settings.'),
       picBox, name,
       h('button', { class: 'btn primary welcome-go', onclick: finish }, 'Get started'),
@@ -2467,7 +2467,7 @@ async function downloadBackup(withSecrets, btn) {
     const res = await fetch('/api/backup' + (withSecrets ? '?secrets=1' : ''), { headers: S.token ? { Authorization: 'Bearer ' + S.token } : {} });
     if (!res.ok) { let m = res.statusText; try { m = (await res.json()).error.message; } catch { /* */ } throw new Error(m); }
     const blob = await res.blob();
-    const name = (/filename="([^"]+)"/.exec(res.headers.get('content-disposition') || '') || [])[1] || 'lumen-backup.zip';
+    const name = (/filename="([^"]+)"/.exec(res.headers.get('content-disposition') || '') || [])[1] || 'noesys-backup.zip';
     saveAs(blob, name);
     toast(`Backup saved: ${name} (${fmtBytes(blob.size)})`);
   } catch (e) { toast('Backup failed: ' + e.message, true); }
@@ -2478,7 +2478,7 @@ const fmtBytes = (n) => (n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(
 
 /// Upload a backup .zip; true when it was restored.
 async function restoreBackup(file) {
-  if (!(await confirm2('Restore this backup?', `Chats, images, projects, settings, memory, skills and MCP servers from “${file.name}” replace the ones with the same name here. Your current data is saved first in ~/.lumen/backups, so you can go back.`, 'Restore'))) return false;
+  if (!(await confirm2('Restore this backup?', `Chats, images, projects, settings, memory, skills and MCP servers from “${file.name}” replace the ones with the same name here. If it includes the planner, that replaces your whole planner: tasks and events added since the backup are removed. Your current data is saved first in ~/.noesys/backups, so you can go back.`, 'Restore'))) return false;
   toast('Restoring…');
   try {
     const res = await fetch('/api/restore', { method: 'POST', body: file, headers: { 'Content-Type': 'application/zip', ...(S.token ? { Authorization: 'Bearer ' + S.token } : {}) } });
@@ -2495,7 +2495,7 @@ function userMenu(anchor) {
     { label: 'Archived Chats', icon: ICON.archive, run: () => openArchived() },
     { label: 'Keyboard shortcuts', icon: ICON.info, run: () => openSettings('about') },
   ];
-  if (S.token) entries.push({ sep: true }, { label: 'Sign out', icon: ICON.logout, run: () => { localStorage.removeItem('lumen.token'); S.token = ''; location.reload(); } });
+  if (S.token) entries.push({ sep: true }, { label: 'Sign out', icon: ICON.logout, run: () => { localStorage.removeItem('noesys.token'); S.token = ''; location.reload(); } });
   menu(anchor, entries, { cls: 'user-menu', above: true });
 }
 
@@ -2665,7 +2665,7 @@ function generalTab(el, m) {
       }), 'Notify me when a reply finishes while this tab is in the background.')),
     hr(),
     section('System Prompt', sys,
-      h('div', { class: 'st-help' }, 'Added to every chat. In Agent mode it is appended to Lumen\'s own instructions.')),
+      h('div', { class: 'st-help' }, 'Added to every chat. In Agent mode it is appended to Noesys\'s own instructions.')),
     hr(),
     h('div', { class: 'st-row' }, h('div', { class: 'st-title', style: 'margin:0' }, 'Advanced Parameters'), advBtn),
     adv,
@@ -2742,7 +2742,7 @@ async function connectionsTab(el) {
     group('anthropic', 'Anthropic API', 'Claude models through the Anthropic Messages API, with thinking and streamed tool calls.'),
     hr(),
     h('div', { class: 'st-help' }, 'Pick a model as connection/model, e.g. ', h('code', {}, 'openrouter/meta-llama/llama-3.3-70b-instruct'),
-      '. Connections from config.toml can be turned off or edited here; your changes are saved in ~/.lumen/webui.toml.'));
+      '. Connections from config.toml can be turned off or edited here; your changes are saved in ~/.noesys/webui.toml.'));
 }
 
 const PRESETS = {
@@ -2808,7 +2808,7 @@ function editConnection(c, kind, done, taken = []) {
   const sub = modal(c ? 'Edit Connection' : 'Add Connection', h('div', {},
     c ? null : field('Preset', preset),
     field('URL', h('div', { class: 'input-row' }, url, h('button', { type: 'button', class: 'icon-btn sm', title: 'Verify Connection', 'aria-label': 'Verify Connection', html: ICON.refresh, onclick: verify })), status),
-    field('Key', h('div', { class: 'input-row' }, key, eye), h('div', { class: 'help' }, 'Stored in plain text in ~/.lumen/webui.toml. On a shared computer use api_key_env in config.toml instead.')),
+    field('Key', h('div', { class: 'input-row' }, key, eye), h('div', { class: 'help' }, 'Stored in plain text in ~/.noesys/webui.toml. On a shared computer use api_key_env in config.toml instead.')),
     h('div', { class: 'row-2' }, field('Name', name, h('div', { class: 'help' }, 'Prefix for its models: name/model')), field('Type', type)),
     field('Model IDs', chips, h('div', { class: 'input-row', style: 'margin-top:6px' }, addModel, h('button', { type: 'button', class: 'icon-btn sm', title: 'Add', 'aria-label': 'Add model ID', html: ICON.plus, onclick: add }))),
     h('div', { class: 'st-save', style: 'justify-content:space-between' },
@@ -2917,7 +2917,7 @@ async function modelsTab(el, m) {
 
   el.append(
     section('Climb',
-      h('div', { class: 'st-help', style: 'margin-bottom:6px' }, 'List models from cheap to strong, then choose Climb in the model selector. Every message starts with the first one. When its code changes fail the tests, Lumen undoes them and the next model tries. The two numbers are dollars per million input and output tokens.'),
+      h('div', { class: 'st-help', style: 'margin-bottom:6px' }, 'List models from cheap to strong, then choose Climb in the model selector. Every message starts with the first one. When its code changes fail the tests, Noesys undoes them and the next model tries. The two numbers are dollars per million input and output tokens.'),
       ladder,
       h('div', { class: 'climb-add' }, add, h('button', { class: 'btn', type: 'button', onclick: addModel }, 'Add'))),
     hr(),
@@ -2925,7 +2925,7 @@ async function modelsTab(el, m) {
       h('div', { class: 'field' }, h('label', {}, 'Default Model'), def, h('div', { class: 'help' }, 'Used for new chats.')),
       h('div', { class: 'field' }, h('label', {}, 'Task Model'), fast, h('div', { class: 'help' }, 'Used for chat titles, sub-agents and summarising long conversations. A fast, cheap model works well.'))),
     hr(),
-    section('Models', h('div', { class: 'st-help', style: 'margin-bottom:6px' }, 'Turn a model off to hide it from the model selector. The number is its context size in tokens: Lumen summarises a long conversation before it gets there. Set it for models with a small context, such as local ones (8192, 32k).'), q, list),
+    section('Models', h('div', { class: 'st-help', style: 'margin-bottom:6px' }, 'Turn a model off to hide it from the model selector. The number is its context size in tokens: Noesys summarises a long conversation before it gets there. Set it for models with a small context, such as local ones (8192, 32k).'), q, list),
     saveBar(async () => {
       // Only what was edited: the rest may have been changed elsewhere since, and writing an
       // unchanged task model would pin it, so that it no longer follows the default one.
@@ -3014,8 +3014,8 @@ async function webSearchTab(el, m) {
       webSearchTab(el, m);
     } }, 'Remove') : null;
     forms[id] = { values: () => ({ api_key: key.value || null, api_key_env: env.value }), el: h('div', {},
-      field('Key', h('div', { class: 'input-row' }, key, remove), 'Stored in plain text in ~/.lumen/webui.toml.'),
-      field('Or an environment variable', env, 'Used when no key is saved here. Lumen reads it when it starts.')) };
+      field('Key', h('div', { class: 'input-row' }, key, remove), 'Stored in plain text in ~/.noesys/webui.toml.'),
+      field('Or an environment variable', env, 'Used when no key is saved here. Noesys reads it when it starts.')) };
   }
   const chosen = h('div');
   const pick = (id) => { chosen.replaceChildren(forms[id].el); say(''); };
@@ -3059,7 +3059,7 @@ const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
 async function exportAllChats() {
   try {
     const data = await api('/api/chats-export');
-    saveAs(new Blob([JSON.stringify(data, null, 1)], { type: 'application/json' }), `lumen-chats-${new Date().toISOString().slice(0, 10)}.json`);
+    saveAs(new Blob([JSON.stringify(data, null, 1)], { type: 'application/json' }), `noesys-chats-${new Date().toISOString().slice(0, 10)}.json`);
   } catch (e) { toast(e.message, true); }
 }
 
@@ -3105,7 +3105,7 @@ function chatsTab(el, m) {
       action('archive', 'Archived Chats', () => openArchived(m)),
       confirmed('archive', 'Archive All Chats', 'Are you sure?', async () => { const n = await bulkChats('archive_all'); if (n != null) toast(`Archived ${plural(n, 'chat')}`); }),
       confirmed('trash', 'Delete All Chats', 'Are you sure? This cannot be undone.', async () => { const n = await bulkChats('delete_all'); if (n != null) toast(`Deleted ${plural(n, 'chat')}`); })),
-    h('div', { class: 'st-help', style: 'margin-top:10px' }, 'Exports are a single JSON file that Import Chats reads back, including tool calls and attached images. Generated images are not part of this export; for everything, use Settings → Account → Backup. Chats are stored in ~/.lumen/webui/chats.'));
+    h('div', { class: 'st-help', style: 'margin-top:10px' }, 'Exports are a single JSON file that Import Chats reads back, including tool calls and attached images. Generated images are not part of this export; for everything, use Settings → Account → Backup. Chats are stored in ~/.noesys/webui/chats.'));
 }
 
 /// `under`: the dialog it was opened from, which a picked chat closes too.
@@ -3163,7 +3163,7 @@ function accountTab(el, m) {
       h('div', { class: 'st-help', style: 'margin-top:8px' }, 'A local profile: no account or password, and nothing leaves this computer. Change your name whenever you like.')),
     hr(),
     section('Backup',
-      h('div', { class: 'st-help', style: 'margin-bottom:10px' }, 'One .zip file with everything of yours: chats with their images, generated images, projects, profile and settings, memory, skills, MCP servers, connections and spending. Use it to keep a copy or to move Lumen to another computer.'),
+      h('div', { class: 'st-help', style: 'margin-bottom:10px' }, 'One .zip file with everything of yours: chats with their images, generated images, projects, the planner, profile and settings, memory, skills, MCP servers, connections and spending. Use it to keep a copy or to move Noesys to another computer.'),
       h('label', { class: 'check-row' }, withKeys, h('span', {}, 'Include API keys and tokens')),
       h('div', { class: 'st-help', style: 'margin:2px 0 0 24px' }, 'Only for a file you keep safe. Without them, a restore keeps the keys already on that computer.'),
       h('div', { style: 'display:flex;gap:8px;margin-top:10px;flex-wrap:wrap' }, backupBtn,
@@ -3173,8 +3173,8 @@ function accountTab(el, m) {
       row('OpenAI-compatible endpoint', h('div', { class: 'input-row' }, h('code', { class: 'st-code' }, endpoint),
         h('button', { class: 'icon-btn sm', title: 'Copy', 'aria-label': 'Copy endpoint', html: ICON.copy, onclick: (e) => copyText(endpoint, e.currentTarget) }))),
       row('Authentication', h('span', { class: 'muted small' }, S.info && S.info.auth_required ? 'API key required (serve.api_key)' : 'No key: only this computer can connect'),
-        'Other apps, including Open WebUI, can use Lumen as one OpenAI connection with the same routing.'),
-      S.token ? row('Signed in with an API key', h('button', { class: 'btn', onclick: () => { localStorage.removeItem('lumen.token'); location.reload(); } }, 'Sign out')) : null),
+        'Other apps, including Open WebUI, can use Noesys as one OpenAI connection with the same routing.'),
+      S.token ? row('Signed in with an API key', h('button', { class: 'btn', onclick: () => { localStorage.removeItem('noesys.token'); location.reload(); } }, 'Sign out')) : null),
     saveBar(async () => {
       if (await saveUi({ name: name.value.trim() || 'User', avatar, profile_done: true })) { renderUserButton(); renderThread(); m.close(); toast('Settings saved successfully!'); }
     }));
@@ -3186,19 +3186,19 @@ function aboutTab(el) {
   const kv = (k, val) => h('div', { class: 'st-row' }, h('div', { class: 'st-label' }, k), h('code', { class: 'st-code' }, val));
   el.append(
     h('div', { class: 'about-head' }, h('img', { src: '/assets/icon.png', alt: '' }),
-      h('div', {}, h('div', { class: 'about-name' }, 'Lumen'), h('div', { class: 'st-help' }, `Version ${v}`))),
+      h('div', {}, h('div', { class: 'about-name' }, 'Noesys'), h('div', { class: 'st-help' }, `Version ${v}`))),
     h('p', { class: 'muted', style: 'font-size:13.5px' }, 'A coding agent and chat interface that routes to any model provider. Everything runs on this computer.'),
     hr(),
     section('Files',
-      kv('Configuration', '~/.lumen/config.toml'),
-      kv('Settings from this UI', '~/.lumen/webui.toml · ~/.lumen/webui/settings.json'),
-      kv('Chats', '~/.lumen/webui/chats'),
+      kv('Configuration', '~/.noesys/config.toml'),
+      kv('Settings from this UI', '~/.noesys/webui.toml · ~/.noesys/webui/settings.json'),
+      kv('Chats', '~/.noesys/webui/chats'),
       kv('Default folder', S.info ? S.info.cwd : '')),
     hr(),
     section('Keyboard shortcuts',
       kv('Send', S.ui.ctrl_enter ? 'Ctrl+Enter' : 'Enter'),
       kv('New line', S.ui.ctrl_enter ? 'Enter' : 'Shift+Enter'),
-      kv('New chat', window.__LUMEN_DESKTOP__ ? 'Ctrl+N' : 'Ctrl+N or Ctrl+Shift+O (browsers keep Ctrl+N)'),
+      kv('New chat', window.__NOESYS_DESKTOP__ ? 'Ctrl+N' : 'Ctrl+N or Ctrl+Shift+O (browsers keep Ctrl+N)'),
       kv('Search chats', 'Ctrl+K'),
       kv('Projects', 'Ctrl+Shift+P'),
       kv('Toggle sidebar', 'Ctrl+Shift+S'),
@@ -3471,7 +3471,7 @@ function renderProjectPanel() {
     card('Instructions', h('button', { class: 'icon-btn sm', html: p.instructions ? ICON.edit : ICON.plus, title: 'Edit instructions', 'aria-label': 'Edit instructions', onclick: editInstructions }),
       p.instructions
         ? h('button', { class: 'pp-instr', onclick: editInstructions }, p.instructions)
-        : h('button', { class: 'pp-hint', onclick: editInstructions }, 'Add instructions to tailor Lumen\'s responses in every chat of this project.')),
+        : h('button', { class: 'pp-hint', onclick: editInstructions }, 'Add instructions to tailor Noesys\'s responses in every chat of this project.')),
     card('Knowledge', h('button', { class: 'icon-btn sm', html: ICON.plus, title: 'Add files', 'aria-label': 'Add knowledge files', onclick: () => fileInput.click() }),
       fileInput,
       h('div', { class: 'cap' }, h('div', { class: 'cap-bar' }, h('i', { style: `width:${pct}%`, class: pct > 85 ? 'hi' : '' })),
@@ -3481,7 +3481,7 @@ function renderProjectPanel() {
           h('button', { class: 'kf-main', onclick: () => viewKnowledge(f), title: 'View ' + f.name },
             h('span', { class: 'kf-icon', html: ICON.file }), h('span', { class: 'kf-txt' }, h('span', { class: 'kf-name' }, f.name), h('span', { class: 'kf-size' }, fmtChars(f.chars)))),
           h('button', { class: 'icon-btn sm kf-x', html: ICON.x, title: 'Remove ' + f.name, 'aria-label': 'Remove ' + f.name, onclick: () => removeKnowledge(f) }))))
-        : h('button', { class: 'pp-hint', onclick: () => fileInput.click() }, 'Add files (text, code, PDF, Word). Lumen reads them in every chat of this project. You can also drop files here.')),
+        : h('button', { class: 'pp-hint', onclick: () => fileInput.click() }, 'Add files (text, code, PDF, Word). Noesys reads them in every chat of this project. You can also drop files here.')),
     card('Defaults for new chats', h('button', { class: 'icon-btn sm', html: ICON.edit, title: 'Edit defaults', 'aria-label': 'Edit defaults', onclick: editProjectDefaults }),
       h('div', { class: 'pp-kv' },
         h('span', {}, 'Mode'), h('b', {}, modeLabel),
@@ -3496,7 +3496,7 @@ function editInstructions() {
   const p = S.project.project;
   const ta = h('textarea', { class: 'st-textarea', rows: '12', placeholder: 'e.g. "Answer in Indonesian. Use the company style guide. Prefer TypeScript examples."' }, p.instructions);
   const m = modal(`Set project instructions`, h('div', {},
-    h('p', { class: 'small', style: 'margin:0 0 10px' }, 'Provide Lumen with relevant instructions and information for chats within ' + p.name + '. They are sent with every message, together with the knowledge files.'),
+    h('p', { class: 'small', style: 'margin:0 0 10px' }, 'Provide Noesys with relevant instructions and information for chats within ' + p.name + '. They are sent with every message, together with the knowledge files.'),
     ta,
     h('div', { class: 'modal-actions' },
       h('button', { class: 'btn', onclick: () => m.close() }, 'Cancel'),
@@ -3610,7 +3610,7 @@ async function loadSkills(force = false) {
     // Keep the last list (if any), but remember the failure so the UI does
     // not claim "No skills yet" when the request itself failed.
     skillCache.at = 0;
-    skillCache.error = (e && e.message) || 'Could not reach the Lumen server';
+    skillCache.error = (e && e.message) || 'Could not reach the Noesys server';
   }
   return skillCache.list;
 }
@@ -3696,7 +3696,7 @@ async function plannerAccess(el) {
     select.value = access;
   });
   select.setAttribute('aria-label', 'Planner access');
-  el.append(row('Planner', select, 'What Lumen may do with your tasks and events in chats. What it reads goes to the model you chat with.'), hr());
+  el.append(row('Planner', select, 'What Noesys may do with your tasks and events in chats. What it reads goes to the model you chat with.'), hr());
   if (can_remind) plannerReminders(el, reminders);
 }
 
@@ -3716,7 +3716,7 @@ function plannerReminders(el, now) {
     try { await api('/api/planner/reminders/test', { method: 'POST' }); toast('Sent. If nothing appears, check Do not disturb in Windows.'); } catch (e) { toast(e.message, true); }
   } }, 'Send a test');
   const details = h('div', { hidden: !now.on }, row('Tasks and events with a time', before), row('Tasks and events for a whole day', at, 'One notification with what is due that day and what is overdue.'), row('Try it', test));
-  el.append(row('Reminders', toggle(now.on, (on) => save({ on })), 'Windows notifications about your tasks and events. They come while Lumen is open, also when it is minimized.'), details, hr());
+  el.append(row('Reminders', toggle(now.on, (on) => save({ on })), 'Windows notifications about your tasks and events. They come while Noesys is open, also when it is minimized.'), details, hr());
 }
 
 async function personalizationTab(el) {
@@ -3748,9 +3748,9 @@ async function personalizationTab(el) {
     const pct = Math.min(100, Math.round((v.used / v.max) * 100));
     box.append(
       row('Memory', toggle(v.enabled, (on) => call('/api/memory/settings', { method: 'PUT', body: { enabled: on } })),
-        'Lumen remembers useful things about you and uses them in every chat.'),
-      row('Let Lumen save memories', toggle(v.auto, (on) => call('/api/memory/settings', { method: 'PUT', body: { auto: on } })),
-        'Lumen saves a memory when you ask it to remember something or share a lasting preference, and tells you when it did.'),
+        'Noesys remembers useful things about you and uses them in every chat.'),
+      row('Let Noesys save memories', toggle(v.auto, (on) => call('/api/memory/settings', { method: 'PUT', body: { auto: on } })),
+        'Noesys saves a memory when you ask it to remember something or share a lasting preference, and tells you when it did.'),
       hr(),
       h('div', { class: 'mem-head' },
         h('div', { class: 'st-title', style: 'margin:0' }, `Memories (${v.items.length})`),
@@ -3759,20 +3759,20 @@ async function personalizationTab(el) {
       h('div', { class: 'mem-add' }, input, addBtn));
     const list = h('div', { class: 'mem-list' });
     if (!v.items.length) list.append(h('div', { class: 'skill-empty' }, h('div', { class: 'proj-empty-icon', html: ICON.brain }), h('b', {}, 'No memories yet'),
-      h('span', {}, 'Tell Lumen something to remember in any chat ("Remember that I use Windows"), or add it here.')));
+      h('span', {}, 'Tell Noesys something to remember in any chat ("Remember that I use Windows"), or add it here.')));
     for (const m of [...v.items].reverse()) {
       const r = h('div', { class: 'mem-row' },
         h('div', { class: 'mem-body' }, h('div', { class: 'mem-t' }, m.text),
-          h('div', { class: 'mem-meta' }, (m.source === 'lumen' ? 'Saved by Lumen · ' : 'Added by you · ') + relTime(m.updated))),
+          h('div', { class: 'mem-meta' }, (m.source === 'noesys' ? 'Saved by Noesys · ' : 'Added by you · ') + relTime(m.updated))),
         h('button', { class: 'icon-btn sm', html: ICON.edit, title: 'Edit', 'aria-label': 'Edit memory', onclick: () => editRow(m, r) }),
         h('button', { class: 'icon-btn sm', html: ICON.trash, title: 'Delete', 'aria-label': 'Delete memory', onclick: () => call('/api/memory/' + m.id, { method: 'DELETE' }) }));
       list.append(r);
     }
     box.append(list);
     if (v.items.length) box.append(h('div', { style: 'margin-top:12px' }, h('button', { class: 'btn danger', onclick: async () => {
-      if (await confirm2('Clear all memories?', `Lumen will forget all ${v.items.length} memories. This cannot be undone.`, 'Clear all')) call('/api/memory', { method: 'DELETE' });
+      if (await confirm2('Clear all memories?', `Noesys will forget all ${v.items.length} memories. This cannot be undone.`, 'Clear all')) call('/api/memory', { method: 'DELETE' });
     } }, 'Clear all memories')));
-    box.append(h('div', { class: 'st-help', style: 'margin-top:10px' }, 'Memories are sent with every message, so they are kept short (500 characters each, 8,000 in total). Stored in ~/.lumen/memory.json. In the terminal: /memory and /remember.'));
+    box.append(h('div', { class: 'st-help', style: 'margin-top:10px' }, 'Memories are sent with every message, so they are kept short (500 characters each, 8,000 in total). Stored in ~/.noesys/memory.json. In the terminal: /memory and /remember.'));
   };
   draw();
   el.append(box);
@@ -3805,7 +3805,7 @@ function skillsTab(el) {
     listBox.innerHTML = '';
     if (all.length && skillCache.python_available === false && all.some((s) => s.uses_python)) {
       warnBox.append(h('div', { class: 'st-help', style: 'margin:8px 0;padding:8px 10px;border:1px solid rgba(229,165,10,.45);border-radius:8px' },
-        'Python 3 was not found on PATH. Skills that bundle Python scripts are still listed and their Markdown instructions work, but their scripts will not run until Python is installed and Lumen is restarted.'));
+        'Python 3 was not found on PATH. Skills that bundle Python scripts are still listed and their Markdown instructions work, but their scripts will not run until Python is installed and Noesys is restarted.'));
     }
     if (!all.length && skillCache.error) {
       listBox.append(h('div', { class: 'skill-empty' },
@@ -3820,7 +3820,7 @@ function skillsTab(el) {
       listBox.append(h('div', { class: 'skill-empty' },
         h('div', { class: 'proj-empty-icon', html: ICON.bolt }),
         h('b', {}, 'No skills yet'),
-        h('span', {}, 'A skill teaches Lumen how to do one kind of task: your review checklist, a release procedure, a writing style.')));
+        h('span', {}, 'A skill teaches Noesys how to do one kind of task: your review checklist, a release procedure, a writing style.')));
       return;
     }
     for (const s of list) {
@@ -3846,24 +3846,24 @@ function skillsTab(el) {
     h('div', { class: 'skill-intro' },
       h('div', {},
         h('div', { class: 'st-title' }, 'Skills'),
-        h('div', { class: 'st-help' }, 'Packaged instructions for particular tasks. Lumen loads a skill by itself when your request matches its description, and you can run one by typing / in the message box.')),
+        h('div', { class: 'st-help' }, 'Packaged instructions for particular tasks. Noesys loads a skill by itself when your request matches its description, and you can run one by typing / in the message box.')),
       h('button', { class: 'btn primary', onclick: () => editSkill(null, draw) }, h('span', { html: ICON.plus }), 'New skill')),
     row('Use skills from ~/.claude/skills', claudeToggle, 'Skills you installed for Claude Code work here too. Their descriptions are sent with every agent message, so many skills use more tokens.'),
     hr(),
     warnBox,
     h('div', { class: 'skill-search' }, q),
     listBox,
-    h('div', { class: 'st-help', style: 'margin-top:10px' }, `Skills are folders with a SKILL.md. Yours live in ${skillCache.user_dir || '~/.lumen/skills'}; skills in ~/.claude/skills are loaded too (switch off above if unwanted); a project can have its own in .lumen/skills (or .claude/skills) in its folder.`));
+    h('div', { class: 'st-help', style: 'margin-top:10px' }, `Skills are folders with a SKILL.md. Yours live in ${skillCache.user_dir || '~/.noesys/skills'}; skills in ~/.claude/skills are loaded too (switch off above if unwanted); a project can have its own in .noesys/skills (or .claude/skills) in its folder.`));
   draw().then(() => { /* the Claude toggle reflects the loaded setting */ });
 }
 
 function skillForm(s, body = '') {
   const name = h('input', { value: s ? s.name : '', placeholder: 'e.g. code-review', spellcheck: 'false', maxlength: '64', disabled: !!s });
-  const desc = h('textarea', { rows: '3', placeholder: 'When should Lumen use it? e.g. "Review a diff for bugs, missing tests and unclear names. Use when the user asks for a review."', maxlength: '1024' }, s ? s.description : '');
+  const desc = h('textarea', { rows: '3', placeholder: 'When should Noesys use it? e.g. "Review a diff for bugs, missing tests and unclear names. Use when the user asks for a review."', maxlength: '1024' }, s ? s.description : '');
   const ins = h('textarea', { class: 'st-textarea mono', rows: '14', placeholder: '# Code review\n\n1. Read the changed files…\n2. …\n\nUse $ARGUMENTS for what the user types after /name.' }, body);
   return { name, desc, ins, fields: [
     h('div', { class: 'field' }, h('label', {}, 'Name'), name, h('div', { class: 'help' }, 'You run it as /name. Letters, digits, - _ and . only.')),
-    h('div', { class: 'field' }, h('label', {}, 'Description'), desc, h('div', { class: 'help' }, 'Lumen reads this to decide when to use the skill, so say what it does and when.')),
+    h('div', { class: 'field' }, h('label', {}, 'Description'), desc, h('div', { class: 'help' }, 'Noesys reads this to decide when to use the skill, so say what it does and when.')),
     h('div', { class: 'field' }, h('label', {}, 'Instructions'), ins)] };
 }
 
@@ -3897,7 +3897,7 @@ async function viewSkill(s) {
     h('p', { class: 'small', style: 'margin-top:0' }, s.description),
     h('div', { class: 'muted small', style: 'margin-bottom:8px' }, `${SKILL_SOURCE[s.source] || s.source} · ${s.dir}` + (v.files.length ? ` · also has ${v.files.join(', ')}` : '')),
     h('pre', { class: 'box kview' }, v.body),
-    h('div', { class: 'st-help', style: 'margin-top:8px' }, 'Edit this skill in its folder; skills made here (in ~/.lumen/skills) can be edited in Lumen.')));
+    h('div', { class: 'st-help', style: 'margin-top:8px' }, 'Edit this skill in its folder; skills made here (in ~/.noesys/skills) can be edited in Noesys.')));
 }
 
 // --- Settings → MCP
@@ -3906,7 +3906,7 @@ const MCP_STATUS = { ready: 'Connected', connecting: 'Connecting…', error: 'Er
 
 function mcpTab(el) {
   el.innerHTML = '';
-  let v = { servers: [], path: '~/.lumen/mcp.json' };
+  let v = { servers: [], path: '~/.noesys/mcp.json' };
   let poll = null;
   const open = new Set();
   const listBox = h('div', { class: 'mcp-list' }, h('div', { class: 'st-help' }, 'Loading…'));
@@ -3924,7 +3924,7 @@ function mcpTab(el) {
     listBox.innerHTML = '';
     if (!v.servers.length) {
       listBox.append(h('div', { class: 'skill-empty' }, h('div', { class: 'proj-empty-icon', html: ICON.plug }), h('b', {}, 'No MCP servers yet'),
-        h('span', {}, 'MCP servers give Lumen new tools: GitHub, databases, browsers, your own APIs. Add one, or paste a config from Claude Desktop.')));
+        h('span', {}, 'MCP servers give Noesys new tools: GitHub, databases, browsers, your own APIs. Add one, or paste a config from Claude Desktop.')));
     }
     for (const s of v.servers) {
       const c = s.config;
@@ -3943,7 +3943,7 @@ function mcpTab(el) {
         h('button', { class: 'icon-btn sm', html: ICON.redo, title: 'Reconnect', 'aria-label': 'Reconnect ' + s.name, disabled: !on, onclick: () => call(`/api/mcp/servers/${enc(s.name)}/restart`, { method: 'POST' }).then(schedule) }),
         h('button', { class: 'icon-btn sm', html: ICON.edit, title: 'Edit', 'aria-label': 'Edit ' + s.name, onclick: () => editMcp(s, (nv) => { v = nv; paint(); schedule(); }) }),
         h('button', { class: 'icon-btn sm', html: ICON.trash, title: 'Delete', 'aria-label': 'Delete ' + s.name, onclick: async () => {
-          if (await confirm2('Remove MCP server?', `Lumen stops “${s.name}” and removes it from ${v.path}.`, 'Remove')) call(`/api/mcp/servers/${enc(s.name)}`, { method: 'DELETE' });
+          if (await confirm2('Remove MCP server?', `Noesys stops “${s.name}” and removes it from ${v.path}.`, 'Remove')) call(`/api/mcp/servers/${enc(s.name)}`, { method: 'DELETE' });
         } }),
         toggle(on, async (x) => {
           const ok = await call(`/api/mcp/servers/${enc(s.name)}`, { method: 'PUT', body: { config: { ...c, disabled: !x } } });
@@ -3976,7 +3976,7 @@ function mcpTab(el) {
     h('div', { class: 'skill-intro' },
       h('div', {},
         h('div', { class: 'st-title' }, 'MCP servers'),
-        h('div', { class: 'st-help' }, 'Connect Model Context Protocol servers to give Lumen more tools. Local servers run as programs on this computer; remote ones are reached by URL.')),
+        h('div', { class: 'st-help' }, 'Connect Model Context Protocol servers to give Noesys more tools. Local servers run as programs on this computer; remote ones are reached by URL.')),
       h('div', { style: 'display:flex;gap:8px;flex:none' },
         h('button', { class: 'btn', onclick: () => importMcp((nv) => { v = nv; paint(); schedule(); }) }, 'Paste JSON'),
         h('button', { class: 'btn primary', onclick: () => editMcp(null, (nv) => { v = nv; paint(); schedule(); }) }, h('span', { html: ICON.plus }), 'Add server'))),
@@ -4114,11 +4114,11 @@ function route() {
   if (!PANEL_WIDE.matches) showPanel(false);
 }
 
-// Desktop app (lumen app on Windows): the OS title bar is off, so the header
+// Desktop app (noesys app on Windows): the OS title bar is off, so the header
 // carries the Minimize / Maximize / Close buttons and doubles as the drag
 // handle. Messages go to the Rust side through `window.ipc.postMessage`.
 function initDesktopWindow() {
-  if (!window.__LUMEN_DESKTOP__) return;
+  if (!window.__NOESYS_DESKTOP__) return;
   document.documentElement.classList.add('desktop');
   const ipc = (msg) => { if (window.ipc) window.ipc.postMessage(msg); };
 
@@ -4134,8 +4134,8 @@ function initDesktopWindow() {
     b.setAttribute('aria-label', label);
   };
   // Called by the Rust side when the OS maximizes or restores the window.
-  window.__lumenWindowState = setMaximized;
-  setMaximized(!!window.__LUMEN_WINDOW_MAXIMIZED__);
+  window.__noesysWindowState = setMaximized;
+  setMaximized(!!window.__NOESYS_WINDOW_MAXIMIZED__);
 
   $('#win-min').onclick = () => ipc('minimize');
   $('#win-max').onclick = () => ipc('toggle-maximize');
@@ -4170,7 +4170,7 @@ function bind() {
   $('#collapse').onclick = () => document.body.classList.add('sb-closed');
   $('#expand').onclick = () => document.body.classList.remove('sb-closed');
   $('#panel-btn').onclick = () => showPanel(!panelOpen());
-  PANEL_WIDE.addEventListener('change', () => showPanel(PANEL_WIDE.matches && localStorage.getItem('lumen.panel') !== '0', false));
+  PANEL_WIDE.addEventListener('change', () => showPanel(PANEL_WIDE.matches && localStorage.getItem('noesys.panel') !== '0', false));
   $('#scrim').onclick = () => document.body.classList.add('sb-closed');
   $('#user-btn').onclick = (e) => userMenu(e.currentTarget);
   $('#theme-btn').onclick = cycleTheme;
@@ -4243,7 +4243,7 @@ function bind() {
     $('#composer').classList.remove('drag');
     if (!isPage(S.view)) addFiles([...e.dataTransfer.files]); // no composer there
   });
-  // Anywhere else the browser would open the file in place of Lumen.
+  // Anywhere else the browser would open the file in place of Noesys.
   for (const type of ['dragover', 'drop']) window.addEventListener(type, (e) => { if (isFiles(e)) e.preventDefault(); });
 
   document.addEventListener('click', (e) => {
@@ -4391,17 +4391,17 @@ async function spendingTab(el, m, month = '') {
     hr(),
     section('By Model', models.length ? h('div', {}, models.map(modelRow)) : h('div', { class: 'st-help' }, 'No model calls this month.')),
     hr(),
-    h('div', { class: 'st-help' }, 'All amounts are estimates: the tokens the provider reported, at the list price or the price you set, when the call was made. Your provider\'s bill is what counts. Generated images are not included: Lumen can\'t price them. '
-      + 'Counts chats, Climb, sub-agents, summaries, titles, the terminal and the API. Deleting chats doesn\'t change it. Kept in ~/.lumen/usage, without any message text.'));
+    h('div', { class: 'st-help' }, 'All amounts are estimates: the tokens the provider reported, at the list price or the price you set, when the call was made. Your provider\'s bill is what counts. Generated images are not included: Noesys can\'t price them. '
+      + 'Counts chats, Climb, sub-agents, summaries, titles, the terminal and the API. Deleting chats doesn\'t change it. Kept in ~/.noesys/usage, without any message text.'));
 }
 
 async function boot() {
   if (innerWidth <= 860) document.body.classList.add('sb-closed');
-  S.ui = { ...UI_DEFAULTS, theme: localStorage.getItem('lumen.theme') || 'dark' };
+  S.ui = { ...UI_DEFAULTS, theme: localStorage.getItem('noesys.theme') || 'dark' };
   setTheme(S.ui.theme);
   bind();
   initDesktopWindow();
-  try { S.info = await api('/api/info'); } catch (e) { toast('Cannot reach Lumen: ' + e.message, true); return; }
+  try { S.info = await api('/api/info'); } catch (e) { toast('Cannot reach Noesys: ' + e.message, true); return; }
   if (S.info.auth_required && !S.token) await askToken();
   try { S.ui = { ...S.ui, ...(await api('/api/ui-settings')) }; } catch { /* keep defaults */ }
   applyUi();
@@ -4413,7 +4413,7 @@ async function boot() {
   renderHeader();
   // Open a linked chat or project right away instead of flashing the new-chat screen first.
   if (!/^#\/(c|p|projects|planner)/.test(location.hash)) renderThread();
-  if (PANEL_WIDE.matches) showPanel(localStorage.getItem('lumen.panel') !== '0', false);
+  if (PANEL_WIDE.matches) showPanel(localStorage.getItem('noesys.panel') !== '0', false);
   const lists = Promise.all([loadChats(), refreshModels(), loadProjects()]);
   route();
   await lists;

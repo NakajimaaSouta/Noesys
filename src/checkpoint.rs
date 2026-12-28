@@ -1,11 +1,11 @@
 //! Checkpoints: what a folder looked like before a command or an MCP tool ran, so
 //! that changes.rs can record what it changed.
 //!
-//! Nothing announces what a command will write. So Lumen copies the folder's files
+//! Nothing announces what a command will write. So Noesys copies the folder's files
 //! before the first one, and before each later one only those that look different
 //! (size or time). Afterwards it looks again and compares. Files that Git ignores,
 //! installed packages and caches are left out. The copies are in
-//! ~/.lumen/checkpoints and last until Lumen closes.
+//! ~/.noesys/checkpoints and last until Noesys closes.
 //!
 //! What someone else changes in the folder while a command runs can't be told
 //! apart from the command's own changes.
@@ -42,7 +42,7 @@ const SKIP: [&str; 10] =
 /// The folder that holds a store's copies; it goes with the last of them.
 struct Dir {
     path: PathBuf,
-    /// Held while in use, so that another Lumen doesn't clean it up.
+    /// Held while in use, so that another Noesys doesn't clean it up.
     lock: Option<File>,
 }
 
@@ -255,7 +255,7 @@ pub fn forget_all() {
     drop(all);
 }
 
-/// Delete the copies of a Lumen that has closed.
+/// Delete the copies of a Noesys that has closed.
 pub fn prune() {
     prune_in(&home(), Duration::from_secs(60));
 }
@@ -371,7 +371,7 @@ mod tests {
 
     /// A store for a workspace in a fresh temporary folder.
     fn setup(name: &str) -> (PathBuf, PathBuf, Store) {
-        let base = std::env::temp_dir().join(format!("lumen-test-checkpoint-{name}-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("noesys-test-checkpoint-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("ws")).unwrap();
         let ws = real_path(&base.join("ws"));
@@ -501,9 +501,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "a measurement: LUMEN_BENCH=<folder> cargo test --release bench -- --ignored --nocapture"]
+    #[ignore = "a measurement: NOESYS_BENCH=<folder> cargo test --release bench -- --ignored --nocapture"]
     fn bench() {
-        let Ok(dir) = std::env::var("LUMEN_BENCH") else { return };
+        let Ok(dir) = std::env::var("NOESYS_BENCH") else { return };
         let (base, _, _) = setup("bench");
         let mut store = Store::new(&base.join("copies"), &real_path(Path::new(&dir))).unwrap();
         for what in ["first", "second"] {

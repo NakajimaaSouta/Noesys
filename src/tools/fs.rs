@@ -319,7 +319,7 @@ pub fn edit(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
 }
 
 fn walker(root: &Path) -> ignore::Walk {
-    // Lumen's own folder holds API keys: skip it when searching a folder above it.
+    // Noesys's own folder holds API keys: skip it when searching a folder above it.
     let canon = |p: &Path| std::fs::canonicalize(p).ok();
     let own = crate::config::home_dir();
     let own = canon(&own).filter(|o| !canon(root).is_some_and(|r| r.starts_with(o)));

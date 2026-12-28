@@ -178,7 +178,7 @@ function drawBody(el) {
 }
 
 const plEmpty = (title, text) => h('div', { class: 'proj-empty' }, h('div', { class: 'proj-empty-icon', html: ICON.calendar }), h('b', {}, title), h('span', {}, text));
-const plNoTasks = () => (plFiltered() ? plEmpty('No tasks match', 'Change the search or the filters.') : plEmpty('No tasks yet', 'Add one above, or ask Lumen in any chat: "Add a task to pay the rent by Friday".'));
+const plNoTasks = () => (plFiltered() ? plEmpty('No tasks match', 'Change the search or the filters.') : plEmpty('No tasks yet', 'Add one above, or ask Noesys in any chat: "Add a task to pay the rent by Friday".'));
 
 // ---- the trash
 

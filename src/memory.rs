@@ -1,8 +1,8 @@
 //! Memory, like ChatGPT's and Claude's: short facts about the user (preferences,
-//! background, ongoing work) that Lumen keeps across chats. They are added to the
+//! background, ongoing work) that Noesys keeps across chats. They are added to the
 //! system prompt of every chat; the model saves, updates and forgets them with the
 //! Memory tool, and the user manages them in Settings → Personalization or with
-//! /memory and /remember. Stored in ~/.lumen/memory.json.
+//! /memory and /remember. Stored in ~/.noesys/memory.json.
 
 use crate::tools::ToolOutput;
 use crate::types::ToolSpec;
@@ -25,9 +25,15 @@ pub struct Item {
     pub text: String,
     pub created: i64,
     pub updated: i64,
-    /// "user" (added by hand) or "lumen" (saved by the model).
-    #[serde(default = "user_source")]
+    /// "user" (added by hand) or "noesys" (saved by the model).
+    #[serde(default = "user_source", deserialize_with = "read_source")]
     pub source: String,
+}
+
+/// Files from when the app was called Lumen have "lumen" for the model.
+pub fn read_source<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let s = String::deserialize(d)?;
+    Ok(if s == "lumen" { "noesys".into() } else { s })
 }
 
 fn user_source() -> String {
@@ -202,7 +208,7 @@ pub fn run_tool(input: &Value) -> Result<ToolOutput> {
     let id = input["id"].as_str().unwrap_or("");
     match input["action"].as_str().unwrap_or("") {
         "add" => {
-            let i = add(text, "lumen")?;
+            let i = add(text, "noesys")?;
             Ok(ToolOutput::ok(format!("Saved memory [{}]: {}", i.id, i.text)))
         }
         "update" => {
@@ -226,5 +232,12 @@ mod tests {
         assert_eq!(clean("  likes   Rust \n").unwrap(), "likes Rust");
         assert!(clean("   ").is_err());
         assert!(clean(&"x".repeat(MAX_ITEM_CHARS + 1)).is_err());
+    }
+
+    #[test]
+    fn who_saved_it_is_known_from_before_the_rename() {
+        let items = r#"{"items":[{"id":"1","text":"a","created":1,"updated":1,"source":"lumen"},{"id":"2","text":"b","created":1,"updated":1}]}"#;
+        let s: Store = serde_json::from_str(items).unwrap();
+        assert_eq!(s.items.iter().map(|i| i.source.as_str()).collect::<Vec<_>>(), ["noesys", "user"]);
     }
 }

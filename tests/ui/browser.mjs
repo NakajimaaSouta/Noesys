@@ -7,14 +7,14 @@ import path from 'node:path';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export function findBrowser() {
-  const { LUMEN_TEST_BROWSER, ProgramFiles, LOCALAPPDATA } = process.env;
+  const { NOESYS_TEST_BROWSER, ProgramFiles, LOCALAPPDATA } = process.env;
   const roots = [ProgramFiles, process.env['ProgramFiles(x86)'], LOCALAPPDATA].filter(Boolean);
   const found = [
-    LUMEN_TEST_BROWSER,
+    NOESYS_TEST_BROWSER,
     ...roots.map((r) => path.join(r, 'Google/Chrome/Application/chrome.exe')),
     ...roots.map((r) => path.join(r, 'Microsoft/Edge/Application/msedge.exe')),
   ].find((p) => p && fs.existsSync(p));
-  if (!found) throw new Error('Chrome or Edge not found. Set LUMEN_TEST_BROWSER to the full path of one.');
+  if (!found) throw new Error('Chrome or Edge not found. Set NOESYS_TEST_BROWSER to the full path of one.');
   return found;
 }
 

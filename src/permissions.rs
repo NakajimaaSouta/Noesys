@@ -283,9 +283,9 @@ pub fn real_path(p: &Path) -> PathBuf {
 /// Why a path needs approval of its own, if it does.
 #[derive(Debug, PartialEq, Eq)]
 enum Guarded {
-    /// Not in the workspace, or in Lumen's own data folder (keys, MCP servers).
+    /// Not in the workspace, or in Noesys's own data folder (keys, MCP servers).
     Outside(PathBuf),
-    /// The project's Lumen settings, which hold the permission rules.
+    /// The project's Noesys settings, which hold the permission rules.
     Settings,
 }
 
@@ -301,7 +301,7 @@ fn guarded(path: &Path, cwd: &Path, edit: bool) -> Option<Guarded> {
         return Some(Guarded::Outside(real));
     }
     let is = |p: Option<&Path>, names: &[&str]| p.and_then(|p| p.file_name()).and_then(|n| n.to_str()).is_some_and(|n| names.iter().any(|x| n.eq_ignore_ascii_case(x)));
-    if edit && is(Some(&real), &["config.toml"]) && is(real.parent(), &[".lumen", ".orion"]) {
+    if edit && is(Some(&real), &["config.toml"]) && is(real.parent(), &[".noesys", ".lumen", ".orion"]) {
         return Some(Guarded::Settings);
     }
     None
@@ -436,7 +436,7 @@ impl Permissions {
         let note = match &guard {
             None => None,
             Some(Guarded::Outside(real)) => Some(format!("Outside the workspace: {}", plain_path(real).display())),
-            Some(Guarded::Settings) => Some("This file holds Lumen's permission settings for the project.".to_string()),
+            Some(Guarded::Settings) => Some("This file holds Noesys's permission settings for the project.".to_string()),
         };
         let scope = match &guard {
             None => Some(tool.to_string()),
@@ -445,7 +445,7 @@ impl Permissions {
         };
         match &self.approver {
             Approver::Deny => Decision::Deny(format!(
-                "{tool} needs approval but lumen is running non-interactively{}; \
+                "{tool} needs approval but noesys is running non-interactively{}; \
                  allow it with --permission-mode or a permissions.allow rule",
                 note.map(|n| format!(" ({n})")).unwrap_or_default()
             )),
@@ -519,7 +519,7 @@ mod tests {
 
     /// A fresh folder with `ws/src` and `other` in it.
     fn dirs(name: &str) -> (PathBuf, PathBuf) {
-        let base = std::env::temp_dir().join(format!("lumen-perm-{name}-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("noesys-perm-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("ws").join("src")).unwrap();
         std::fs::create_dir_all(base.join("other")).unwrap();
@@ -639,7 +639,7 @@ mod tests {
         let edits = perms(PermissionMode::AcceptEdits, &[], &[]);
         assert!(decide(&edits, "Write", "src/a", &ws));
         assert!(!decide(&edits, "Write", &out, &ws));
-        assert!(!decide(&edits, "Write", ".lumen/config.toml", &ws));
+        assert!(!decide(&edits, "Write", ".noesys/config.toml", &ws) && !decide(&edits, "Write", ".lumen/config.toml", &ws));
         assert!(!decide(&edits, "Bash", "echo hi", &ws));
 
         let rule = format!("Read({}/*)", other.display());
@@ -693,7 +693,7 @@ mod tests {
         assert!(decide(&p, "Write", "src/a", &ws));
         assert!(!decide(&p, "Edit", "src/a", &ws));
         assert!(!decide(&p, "Write", "../other/x.txt", &ws));
-        assert!(!decide(&p, "Write", ".lumen/config.toml", &ws));
+        assert!(!decide(&p, "Write", ".noesys/config.toml", &ws));
         assert!(matches!(p.apply("Write", &outside, Answer::Always), Decision::Allow));
         assert!(decide(&p, "Write", "../other/y.txt", &ws));
         assert!(!decide(&p, "Write", "../other/deep/y.txt", &ws));

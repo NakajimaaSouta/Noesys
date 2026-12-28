@@ -83,7 +83,7 @@ async fn probe(host: &str, ips: &[IpAddr], port: u16, timeout: Duration) -> Opti
         let url = format!("{scheme}://{host}:{port}/");
         let client = reqwest::Client::builder()
             .timeout(timeout)
-            .user_agent(concat!("lumen/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("noesys/", env!("CARGO_PKG_VERSION")))
             // What this port says, not another host or port.
             .redirect(reqwest::redirect::Policy::custom(|a| {
                 let here = a.previous().first().is_some_and(|first| first.origin() == a.url().origin());

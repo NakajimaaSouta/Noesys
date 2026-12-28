@@ -4,7 +4,7 @@
 //! These files come from anywhere, and a broken or hostile one can make a parser
 //! crash, never end or fill the memory. A crash of that kind can't be caught, and
 //! a thread can't be stopped, so the work happens in a process of its own:
-//! `lumen extract-text` reads the file from stdin and prints a line of JSON.
+//! `noesys extract-text` reads the file from stdin and prints a line of JSON.
 
 use xml::{attr, Xml, XmlReader};
 use pdf_extract::{Document, Object, PlainTextOutput};
@@ -30,7 +30,7 @@ const MAX_MEMORY: usize = 1024 * 1024 * 1024;
 const DAMAGED_PDF: &str = "this PDF can't be read, it may be damaged. Try to open it and print it to a new PDF";
 const DAMAGED_WORD: &str = "this Word file can't be read, it may be damaged. Try to open it in Word and save it again";
 const LOCKED: &str = "this file is protected by a password. Save a copy without one and use that";
-const PROTECTED: &str = "this PDF is protected in a way Lumen can't open. Save a copy without protection and use that";
+const PROTECTED: &str = "this PDF is protected in a way Noesys can't open. Save a copy without protection and use that";
 const OLD_WORD: &str = "this is an old Word file (.doc). Open it in Word, save it as .docx and use that";
 const NO_PDF_TEXT: &str = "there is no text in this PDF. It is probably a scan: the pages are pictures. Attach them as images, or use a copy with recognised text (OCR)";
 const TOO_BIG_INSIDE: &str = "this file is too large once unpacked";
@@ -86,7 +86,7 @@ pub async fn extract(bytes: Vec<u8>) -> Result<Extracted, String> {
     let _turn = TURNS.acquire().await.map_err(|e| e.to_string())?;
     match tokio::time::timeout(TIME_LIMIT, extract_apart(bytes)).await {
         Ok(r) => r,
-        Err(_) => Err(format!("reading this file took more than {} seconds, so Lumen stopped. Try a part of it", TIME_LIMIT.as_secs())),
+        Err(_) => Err(format!("reading this file took more than {} seconds, so Noesys stopped. Try a part of it", TIME_LIMIT.as_secs())),
     }
 }
 
@@ -94,7 +94,7 @@ pub fn too_large() -> String {
     format!("this file is larger than {} MB", MAX_BYTES / 1024 / 1024)
 }
 
-/// In unit tests the running program isn't Lumen. The UI tests cover the real one.
+/// In unit tests the running program isn't Noesys. The UI tests cover the real one.
 #[cfg(test)]
 async fn extract_apart(bytes: Vec<u8>) -> Result<Extracted, String> {
     tokio::task::spawn_blocking(move || extract_here(&bytes)).await.map_err(|e| e.to_string())?
@@ -131,9 +131,9 @@ async fn extract_apart(bytes: Vec<u8>) -> Result<Extracted, String> {
         .unwrap_or_else(|_| Err("this file can't be read: it is damaged, or needs too much memory".into()))
 }
 
-/// `lumen extract-text`: the process that `extract` starts.
+/// `noesys extract-text`: the process that `extract` starts.
 pub fn run_child() {
-    // In case Lumen is gone and nobody ends this process.
+    // In case Noesys is gone and nobody ends this process.
     std::thread::spawn(|| {
         std::thread::sleep(TIME_LIMIT + Duration::from_secs(5));
         std::process::exit(1);

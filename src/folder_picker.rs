@@ -34,7 +34,7 @@ pub fn pick(start: &std::path::Path) -> anyhow::Result<Option<std::path::PathBuf
         CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()?;
         let _com = Com;
 
-        // In the desktop app the picker belongs to Lumen's window. For a page in a
+        // In the desktop app the picker belongs to Noesys's window. For a page in a
         // browser, an invisible topmost window keeps it from opening behind that.
         let front = GetForegroundWindow();
         let mut process = 0;
@@ -43,7 +43,7 @@ pub fn pick(start: &std::path::Path) -> anyhow::Result<Option<std::path::PathBuf
             None
         } else {
             let style: WINDOW_EX_STYLE = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
-            Some(Helper(CreateWindowExW(style, w!("STATIC"), w!("Lumen"), WS_POPUP, 0, 0, 0, 0, None, None, None, None)?))
+            Some(Helper(CreateWindowExW(style, w!("STATIC"), w!("Noesys"), WS_POPUP, 0, 0, 0, 0, None, None, None, None)?))
         };
 
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;

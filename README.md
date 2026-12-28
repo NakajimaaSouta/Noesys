@@ -1,10 +1,10 @@
-# Lumen
+# Noesys
 
 A terminal coding agent written in Rust. It reads, searches and edits code, runs
 shell commands, keeps a task list, delegates research to sub-agents, and talks to
 **any** model through a router: Anthropic, OpenAI, OpenRouter, Groq, vLLM, LM Studio,
 Ollama, or a local llama.cpp server, with aliases, retries and fallback chains.
-`lumen serve` adds a **web UI** in the style of Open WebUI (chat history, model
+`noesys serve` adds a **web UI** in the style of Open WebUI (chat history, model
 picker, Markdown, connections and settings) with an Agent mode that does the coding
 work in the browser, plus an **OpenAI-compatible gateway** so Open WebUI (or
 anything else) can use the same routing table as one connection.
@@ -15,25 +15,25 @@ anything else) can use the same routing table as one connection.
 folder; `open-webui-x64-setup.exe` is the packaged build of the same app). Reading
 it shows Desktop is an Electron launcher, not the chat app itself:
 
-| Open WebUI Desktop (Electron/TS) | Lumen (Rust) |
+| Open WebUI Desktop (Electron/TS) | Noesys (Rust) |
 |---|---|
 | `utils/index.ts` installs Python + `uv`, `pip install open-webui`, runs `open-webui serve` | no Python: one static binary |
 | `utils/llamacpp.ts` runs `llama-server` on port 18881 (OpenAI-compatible) | `llamacpp` provider preset pointing at the same port |
 | `huggingface.ts` downloads GGUF models | use llama.cpp / Ollama for local models |
 | Connections UI: OpenAI-compatible endpoints + keys | `[providers.*]` in `config.toml` |
-| `AppConfig` JSON (port, env vars, llama.cpp options) | layered TOML config (`~/.lumen` + project `.lumen`) |
+| `AppConfig` JSON (port, env vars, llama.cpp options) | layered TOML config (`~/.noesys` + project `.noesys`) |
 | `ManagedService` (start/stop/readiness of child processes) | `Bash` tool with timeouts and kill-on-drop |
 | Chat UI (Open WebUI, Svelte + Python) | built-in web UI served by the same binary, plus a terminal REPL |
-| — | `lumen serve`: routing gateway Open WebUI can connect to |
+| — | `noesys serve`: routing gateway Open WebUI can connect to |
 
-Nothing is copied from Open WebUI's AGPL code; Lumen is a new implementation.
+Nothing is copied from Open WebUI's AGPL code; Noesys is a new implementation.
 
 ## Build (Windows)
 
 Requires Rust (`rustup`, GNU toolchain) and MinGW-w64 at `~/winlibs` (WinLibs):
 
 ```powershell
-.\build.ps1 -Release        # -> .\bin\lumen.exe
+.\build.ps1 -Release        # -> .\bin\noesys.exe
 .\build.ps1 -Test           # unit tests + debug build
 ```
 
@@ -47,9 +47,9 @@ plain `cargo build --release`. On macOS/Linux: `cargo build --release`.
 .\test-ui.ps1 -Only approval  # only tests whose name contains "approval"
 ```
 
-Needs Node.js 22 or newer and Chrome or Edge (`LUMEN_TEST_BROWSER` can name another
+Needs Node.js 22 or newer and Chrome or Edge (`NOESYS_TEST_BROWSER` can name another
 Chromium). The tests click through the real page in a headless browser and call the
-API behind it, against a pretend model provider and a temporary `LUMEN_HOME`: your
+API behind it, against a pretend model provider and a temporary `NOESYS_HOME`: your
 chats, settings and keys are not used. They are in [tests/ui](tests/ui): add page
 checks to `page-checks.mjs` and API checks to `server-checks.mjs`.
 
@@ -57,20 +57,29 @@ checks to `page-checks.mjs` and API checks to `server-checks.mjs`.
 
 ```powershell
 winget install JRSoftware.InnoSetup      # once
-.\installer.ps1                          # -> .\dist\Lumen-0.1.8-Setup.exe
+.\installer.ps1                          # -> .\dist\Noesys-0.1.9-Setup.exe
 ```
 
 `installer.ps1` runs the release build and then compiles
-[installer/lumen.iss](installer/lumen.iss) with Inno Setup. The setup installs per
-user into `%LOCALAPPDATA%\Programs\Lumen` (no admin prompt; an all-users install is
+[installer/noesys.iss](installer/noesys.iss) with Inno Setup. The setup installs per
+user into `%LOCALAPPDATA%\Programs\Noesys` (no admin prompt; an all-users install is
 offered in the dialog), adds Start Menu and optional desktop shortcuts, and
-registers an uninstaller that can also delete `~/.lumen`. It warns when the
-WebView2 Runtime is missing. The current packaged build is version 0.1.8.
+registers an uninstaller that can also delete `~/.noesys`. It warns when the
+WebView2 Runtime is missing. The current packaged build is version 0.1.9.
+
+### Coming from Lumen
+
+Noesys used to be called Lumen. The setup uninstalls Lumen 0.1.9 and leaves your data alone
+(uninstall an older Lumen yourself, and keep the data if it asks). The first time Noesys
+starts, it renames the data folder `~/.lumen` to `~/.noesys`, with your chats, settings and
+keys in it. If Lumen is open at that moment, Noesys may have to work in the old folder and
+rename it another time. Backups made by Lumen, a project's `.lumen` folder, `LUMEN.md`
+files and the `LUMEN_HOME` variable keep working.
 
 ## Configure
 
 ```powershell
-.\bin\lumen.exe init          # writes ~/.lumen/config.toml
+.\bin\noesys.exe init          # writes ~/.noesys/config.toml
 $env:ANTHROPIC_API_KEY = "..." # or OPENROUTER_API_KEY / OPENAI_API_KEY
 ```
 
@@ -114,12 +123,12 @@ api_key_env = "BRAVE_API_KEY"   # or api_key
 base_url = "http://127.0.0.1:8888"
 ```
 
-**Project settings.** A project can have its own `.lumen/config.toml`, read when Lumen is
+**Project settings.** A project can have its own `.noesys/config.toml`, read when Noesys is
 started in its folder. Projects come from other people too, so only the harmless settings
 count there: models, aliases, fallbacks, Climb, sizes and limits, and `deny` rules, which add
 to yours. Connections, web search, `allow` rules, the approval mode, prices, `[serve]` and
 `[env]` are ignored (the terminal says so) unless you list the folder, or one above it, in your own
-`~/.lumen/config.toml`:
+`~/.noesys/config.toml`:
 
 ```toml
 trusted_folders = ["C:/work/my-project"]
@@ -131,7 +140,7 @@ by the gateway), `max_tokens_field`, `timeout_secs` (the longest silence before
 giving up, default 600; a reply may take longer); Anthropic only: `thinking`,
 `effort`, `api_version`, `server_fallbacks`.
 
-**Context size.** Before a conversation fills 85% of the model's context, Lumen
+**Context size.** Before a conversation fills 85% of the model's context, Noesys
 replaces it with a summary. `context_window` is the size for every model;
 `[context_windows]` sets it for one `provider/model` or alias, which also limits
 `max_tokens` to a quarter of it. Set it for local models, to the size the server was
@@ -143,25 +152,25 @@ and the conversation so far for caching, so a long chat or a task with many step
 the much lower cache price for what the model has read before. The cache lasts about
 five minutes between requests. Other providers cache by themselves or not at all.
 
-Put project-specific instructions in `LUMEN.md` or `AGENTS.md` (also reads
-`CLAUDE.md`, and the older `ORION.md` name) at the repo root; they are added to
-the system prompt.
+Put project-specific instructions in `NOESYS.md` or `AGENTS.md` (also reads
+`CLAUDE.md`, and the older names `LUMEN.md` and `ORION.md`) at the repo root; they are
+added to the system prompt.
 
 ## Use
 
 ```powershell
-lumen                                   # interactive
-lumen -m local                          # pick a model / alias
-lumen -p "why does the build fail?"     # one-shot, prints the answer
-lumen -c                                # continue the last session here
-lumen --permission-mode accept-edits    # ask only for shell / network
-lumen models                            # providers, routes, live model lists
-lumen serve                             # web UI + gateway on http://127.0.0.1:4141
+noesys                                   # interactive
+noesys -m local                          # pick a model / alias
+noesys -p "why does the build fail?"     # one-shot, prints the answer
+noesys -c                                # continue the last session here
+noesys --permission-mode accept-edits    # ask only for shell / network
+noesys models                            # providers, routes, live model lists
+noesys serve                             # web UI + gateway on http://127.0.0.1:4141
 ```
 
 ### Web UI
 
-`lumen serve` (optionally `-C <folder>` for the default working folder, `--port`,
+`noesys serve` (optionally `-C <folder>` for the default working folder, `--port`,
 `--host`) and open http://127.0.0.1:4141/.
 
 - **Sidebar**: new chat, search, chats grouped by date with pinned chats first;
@@ -176,7 +185,7 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
 - **Side panel** (the button at the top right, or Ctrl+Shift+E), as in Claude Desktop:
   - *Environment*: the working folder (click to choose another in Windows' folder picker;
     from another computer you type the path), its Git branch, the instructions the agent follows
-    there (click to write the folder's `LUMEN.md`), and memory.
+    there (click to write the folder's `NOESYS.md`), and memory.
   - *Context*: how full the model's context is; open it for the tokens and Compact.
   - *Connectors*: the MCP servers, each with a switch.
   - *Outputs* and *Changes*: the files this chat made, and a diff of everything
@@ -187,21 +196,21 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
   chats, and default mode, model and folder for its new chats. The list page has
   search, sort, pin, archive and delete (deleting removes the project's chats
   too). A chat's ⋯ menu adds it to a project or moves it out; chats in a project
-  show its name in the header. Stored in `~/.lumen/webui/projects/<id>/`.
-- **Local profile, no account**: on first start Lumen asks only for a name (and an
+  show its name in the header. Stored in `~/.noesys/webui/projects/<id>/`.
+- **Local profile, no account**: on first start Noesys asks only for a name (and an
   optional photo); change both any time in *Settings → Account*. Nothing leaves this computer.
 - **Backup & restore** (*Settings → Account → Backup*): one `.zip` with chats and their
   images, generated images, projects, profile and settings, memory, the planner, skills, MCP servers,
   connections, terminal sessions and spending. API keys and tokens are left out unless you tick
   *Include API keys and tokens*; restoring such a backup keeps the keys already on the
   computer. Restore replaces files with the same name (calls in the spending ledger are added, not replaced) and first saves the current data
-  to `~/.lumen/backups/before-restore-<time>.zip`. The welcome screen can restore too.
-- **Desktop app** (like Claude Desktop): `lumen app`, or `bin\lumen-desktop.exe` without a
-  console, opens Lumen in its own window (WebView2, built into Windows 11) with the
+  to `~/.noesys/backups/before-restore-<time>.zip`. The welcome screen can restore too.
+- **Desktop app** (like Claude Desktop): `noesys app`, or `bin\noesys-desktop.exe` without a
+  console, opens Noesys in its own window (WebView2, built into Windows 11) with the
   server running inside the app on 127.0.0.1:4142. Closing the window quits it; size
   and position are remembered; links to other sites open in your browser.
-  `lumen app --install` adds Lumen to the Start Menu and the desktop. Keep
-  `WebView2Loader.dll` next to `lumen.exe` (`build.ps1` copies it to `bin`).
+  `noesys app --install` adds Noesys to the Start Menu and the desktop. Keep
+  `WebView2Loader.dll` next to `noesys.exe` (`build.ps1` copies it to `bin`).
 - **MCP servers** (Model Context Protocol, as in Claude Desktop and Claude Code):
   connect local servers (stdio: a command such as `npx -y @modelcontextprotocol/server-github`)
   or remote ones (Streamable HTTP, with headers such as `Authorization`), and their
@@ -209,16 +218,16 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
   reconnects, turns off and removes servers, shows each server's status, error and
   tools, turns single tools off, and takes a pasted `mcpServers` JSON from Claude
   Desktop, Cursor or a README. MCP tools ask before running (they can do anything)
-  unless the server marks them read-only. Stored in `~/.lumen/mcp.json`; in the
+  unless the server marks them read-only. Stored in `~/.noesys/mcp.json`; in the
   terminal, `/mcp` lists servers and `/mcp reload` re-reads the file. Agent mode only.
-- **Memory** (as in ChatGPT and Claude): Lumen remembers short facts about you
+- **Memory** (as in ChatGPT and Claude): Noesys remembers short facts about you
   (preferences, background, ongoing work) across chats. Say *remember that…* in a
   chat and it saves one with its `Memory` tool (a small *Memory updated* line shows
   it); it also updates or forgets them when you ask. Memories go into the system
   prompt of every chat, so they are capped (500 characters each, 8,000 in total).
   *Settings → Personalization* turns memory or self-saving off and lists, adds,
   edits and deletes memories. In Chat mode a model without tool support still gets
-  the memories, just not the tool. Stored in `~/.lumen/memory.json`.
+  the memories, just not the tool. Stored in `~/.noesys/memory.json`.
 - **Planner** (sidebar → Planner): your tasks and events in one place.
   - *Ask in any chat*, in both modes: *what's on tomorrow?*, *add a task to pay the rent by
     Friday*, *move the dentist to 3 pm*, *what is left in the Garden project?* The model looks
@@ -240,11 +249,11 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
   - *Projects*: a project's page lists its open tasks and coming events. Deleting a project keeps
     its tasks.
   - *Reminders*: a Windows notification 15 minutes before a task or an event with a time, and one at
-    9:00 with what is due that day and what is overdue. A click opens it. They come while Lumen is
-    open, also minimized (or while `lumen serve` runs); what came due while it was closed is made up
+    9:00 with what is due that day and what is overdue. A click opens it. They come while Noesys is
+    open, also minimized (or while `noesys serve` runs); what came due while it was closed is made up
     for at the next start. Change the times, try one or turn them off in *Settings → Personalization*.
-  - Events can't repeat yet. Stored in `~/.lumen/planner/planner.json`; it is
-    part of a backup, and two running Lumens can change it at the same time.
+  - Events can't repeat yet. Stored in `~/.noesys/planner/planner.json`; it is
+    part of a backup, and two running copies of Noesys can change it at the same time.
 - **Skills** (as in Claude): a skill is a folder with a `SKILL.md` (front matter with
   `name` and `description`, then instructions; the folder may hold scripts and
   references). Type `/` in the message box to pick one, or `/name arguments` to run
@@ -252,22 +261,22 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
   skill's name and description and loads one with the `Skill` tool when your request
   matches; `disable-model-invocation: true` leaves a skill to you alone.
   *Settings → Skills* creates, edits, turns off and deletes skills, and also loads
-  the ones in `~/.claude/skills` (on by default; turn it off in that tab). Yours live in `~/.lumen/skills/<name>/`; a project
-  can add its own in `.lumen/skills` (or `.claude/skills`) in its folder.
+  the ones in `~/.claude/skills` (on by default; turn it off in that tab). Yours live in `~/.noesys/skills/<name>/`; a project
+  can add its own in `.noesys/skills` (or `.claude/skills`) in its folder.
 - **Agent mode** runs the full tool loop in the chosen folder. Tool calls stream in
   as collapsible cards (Edit shows a diff); actions that need approval show an
   inline card: Allow, Always allow (for this chat), or Deny with an instruction
   for the model. The task list appears above the composer.
 - **Chat mode** is a plain conversation with no tools.
 - **Proof**: a reply that changed files ends with a card that says what really shows
-  the change works. Lumen writes it from what it saw, not the model:
+  the change works. Noesys writes it from what it saw, not the model:
   - the test, build and lint commands that ran, their results, and whether files were
     changed afterwards;
   - a warning when tests were removed, skipped or had their assertions changed;
   - a warning when the reply says that tests pass or that it builds, but nothing that
     ran shows it (recognised in English only).
 
-  **Prove it** goes further: Lumen copies the folder, runs the tests there, takes the
+  **Prove it** goes further: Noesys copies the folder, runs the tests there, takes the
   reply's code changes out of the copy, keeps its tests, and runs them again. Tests that
   fail only without the change prove that it works; tests that pass either way say
   nothing about it. Your files are only read, but the tests run for real, so a database
@@ -280,14 +289,14 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
 - **Climb**: use a cheap model, and pay for a strong one only when the work needs it.
   List your models from cheap to strong in Settings → Models → Climb, then choose
   **Climb** in the model selector. Every message starts with the first model:
-  - When its reply changed code, the tests decide. Lumen runs them itself if the model
+  - When its reply changed code, the tests decide. Noesys runs them itself if the model
     didn't (with the usual permission): the command the reply used, or the project's
     own (`cargo test`, `npm test`, `go test ./...`, `python -m pytest`).
-  - When the tests or the build fail, Lumen puts the files back to how the reply found
+  - When the tests or the build fail, Noesys puts the files back to how the reply found
     them, and the next model starts over, told what failed. A model that can't be
     reached is skipped the same way. The last model's work stays, whatever the tests say.
   - The reply says which models tried, about what it cost, and how much less that was
-    than using the strongest model. Lumen knows the list prices of Claude models and counts
+    than using the strongest model. Noesys knows the list prices of Claude models and counts
     models on this computer as free; type other prices next to the model. Sub-agents
     aren't counted here (*Spending* has them), and the saving assumes the strongest model would use as many tokens.
 
@@ -313,27 +322,27 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
     terminal and the API. It can be passed by the calls that were already running, and calls
     without a known price don't count towards it.
 
-  Stored in `~/.lumen/usage`: one file per month with a line per call (time, model, chat id,
+  Stored in `~/.noesys/usage`: one file per month with a line per call (time, model, chat id,
   tokens, dollars), no message text. Deleting chats, also all of them, leaves it alone: the
   money is spent all the same. To clear it, delete the files.
 - **Revert** a reply's file changes: a reply that changed files lists them, and
   *Revert* puts them back (files it created are deleted) after showing what happens
   to each. A file changed since is left as it is, so revert the latest reply first.
   *Undo revert* brings the changes back. Covers the file tools, commands and MCP
-  tools, also of sub-agents. Reverting a regenerated reply also reverts the one it replaced. Lumen keeps the copies in `~/.lumen/changes` for
+  tools, also of sub-agents. Reverting a regenerated reply also reverts the one it replaced. Noesys keeps the copies in `~/.noesys/changes` for
   30 days; they are not part of backups.
 
-  To see what a command or an MCP tool changes, Lumen compares the chat's folder before and
-  after it. For that it copies the folder's files to `~/.lumen/checkpoints` before the first
-  command, and later only those that changed; the copies go when Lumen closes or next starts.
+  To see what a command or an MCP tool changes, Noesys compares the chat's folder before and
+  after it. For that it copies the folder's files to `~/.noesys/checkpoints` before the first
+  command, and later only those that changed; the copies go when Noesys closes or next starts.
   Not covered:
   - files outside the chat's folder, files that Git ignores, `.git` itself (a commit or a
     switched branch stays), `node_modules`, `venv` and caches;
   - files over 10 MB, what goes beyond 300 MB in all, and folders with more than 30,000 files:
-    Lumen says so when it matters;
+    Noesys says so when it matters;
   - what a program left running in the background writes after its command has ended.
 
-  Lumen can't tell who changed a file while a command ran: if you, or another chat, save a
+  Noesys can't tell who changed a file while a command ran: if you, or another chat, save a
   file in the same folder at that moment, it counts as the reply's change. *Revert* lists the
   files first; Climb undoes a failed attempt without asking.
 - **Write while a reply runs**: Send (or Enter) adds your message to the running reply.
@@ -341,7 +350,7 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
   has no more steps ends first and your message is answered next. Until then it waits
   above the message box, where you can edit or remove it. After a Stop or an error,
   waiting messages are not sent by themselves: choose *Send now*, edit or remove them.
-  They are lost if Lumen is closed.
+  They are lost if Noesys is closed.
 - **Compact** (⋯ menu of the open chat) replaces the conversation with a summary to free
   up context; the menu shows how much is in use. This can't be undone, and earlier file
   changes can no longer be reverted from the chat, so export it first if you want to
@@ -355,15 +364,15 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
   "always". Only the messages are copied: files stay as they are now, both chats work on
   the same ones, and *Revert* stays with the chat that made the changes. A chat branched
   at your own message waits for you to edit it or write more.
-- **PDF and Word files**: attach or drop a `.pdf` or `.docx` (up to 20 MB) and Lumen sends
+- **PDF and Word files**: attach or drop a `.pdf` or `.docx` (up to 20 MB) and Noesys sends
   its text, like that of a text file; project knowledge takes them too, and the agent's
   `Read` tool opens them. The text is read on this computer. Word headings, lists, tables
   and footnotes keep their shape; PDF pages are numbered, but tables come out as plain lines.
-  Pictures, comments, headers and footers of Word files are left out. Lumen says so when a
+  Pictures, comments, headers and footers of Word files are left out. Noesys says so when a
   file is damaged, has a password or is a scan without text (it has no OCR), and when it kept
   only the first 500k characters. Old `.doc` files must be saved as `.docx` first.
   Each file is read in a process of its own that may take 20 seconds and 1 GB of memory, so a
-  broken one can't stop Lumen.
+  broken one can't stop Noesys.
 - **Images in**: attach, paste or drop PNG, JPEG, GIF or WebP images (up to 10 per
   message) for vision models (Claude, GPT-4o and later, Gemini, Llama 3.2 Vision,
   Qwen-VL…). Images larger than 2048 px or 4.5 MB are scaled down in the browser
@@ -373,7 +382,7 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
   them. A long chat keeps only the newest ones; the agent can open a file again.
 - **Images out**: with image generation set up (*Settings → Images*), the **Image**
   button in the composer turns the next message into a prompt. The picture appears
-  in the chat and is saved in `~/.lumen/webui/images/`. In Agent mode the agent
+  in the chat and is saved in `~/.noesys/webui/images/`. In Agent mode the agent
   also gets a `GenerateImage` tool that saves an image into the project, such as
   an icon or placeholder art; it asks first, like a file write.
 - **Web search**: with a search service set up (*Settings → Web Search*), the agent and its
@@ -408,7 +417,7 @@ lumen serve                             # web UI + gateway on http://127.0.0.1:4
   - *Web Search*: on or off, the service, its key or URL, how many results the agent gets,
     and **Test**, which makes one real search. Each service keeps its own key.
   - *Chats*: import and export all chats (one JSON file, including attached
-    images; generated images stay in `~/.lumen/webui/images/`), archived chats,
+    images; generated images stay in `~/.noesys/webui/images/`), archived chats,
     archive all, delete all. An imported chat asks at least as often as your default
     approval mode does; if its folder is missing or on a network share, it starts in
     the default folder.
@@ -420,18 +429,18 @@ Advanced Parameters go to OpenAI-compatible servers as given. Anthropic connecti
 receive only reasoning effort, stop sequences and max tokens, because current Claude
 models reject temperature, top_p and top_k.
 
-Model and connection settings made in the UI are written to `~/.lumen/webui.toml`,
-which sits above `~/.lumen/config.toml` and below a project's `.lumen/config.toml`
+Model and connection settings made in the UI are written to `~/.noesys/webui.toml`,
+which sits above `~/.noesys/config.toml` and below a project's `.noesys/config.toml`
 (turning off a connection from `config.toml` writes only `enabled = false` there).
-Everything else from the Settings dialog is in `~/.lumen/webui/settings.json`. API
+Everything else from the Settings dialog is in `~/.noesys/webui/settings.json`. API
 keys entered in the UI are stored in plain text on this computer; `api_key_env` in
 `config.toml` keeps them out of files. A saved key is only used for the server it was
 saved for: after changing a connection's address to another server you type it again.
-Chats are saved in `~/.lumen/webui/chats/`.
+Chats are saved in `~/.noesys/webui/chats/`.
 
 The server listens on 127.0.0.1 by default and rejects requests whose `Host` is not
-local (blocks DNS rebinding) and requests sent by pages of other sites. `LUMEN_HOME`
-moves the data folder (`~/.lumen`) elsewhere. If you bind it to another interface, set
+local (blocks DNS rebinding) and requests sent by pages of other sites. `NOESYS_HOME`
+moves the data folder (`~/.noesys`) elsewhere. If you bind it to another interface, set
 `serve.api_key`: the UI then asks for it once and every `/api` and `/v1` request
 must carry it. Anyone who can reach the UI can run commands in Agent mode.
 
@@ -466,20 +475,20 @@ always block.
   path, after `..` and links are resolved, with `/` or `\`.
 - The workspace is the chat's folder. File tools ask before touching anything
   outside it, also with `accept-edits`, unless a rule names that path; so do the
-  folder with Lumen's own settings and keys, and edits to a project's
-  `.lumen/config.toml`. Skills that are turned on can be read.
-- *Always allow* counts for that one chat until Lumen restarts; for a path outside
+  folder with Noesys's own settings and keys, and edits to a project's
+  `.noesys/config.toml`. Skills that are turned on can be read.
+- *Always allow* counts for that one chat until Noesys restarts; for a path outside
   the workspace it covers that folder only.
 - A shell command can reach any file, so `Bash` can't be held to the workspace: it
   asks every time unless a rule, *Always allow* or bypass mode covers it.
 
-### Open WebUI + Lumen
+### Open WebUI + Noesys
 
-Run `lumen serve`, then in Open WebUI: **Settings → Connections → OpenAI API**, URL
+Run `noesys serve`, then in Open WebUI: **Settings → Connections → OpenAI API**, URL
 `http://127.0.0.1:4141/v1` (key = `serve.api_key` if you set one). Aliases and each
 provider's `models` list show up as models; requests follow the same fallback chains.
 The gateway serves chat (text, streaming, and images sent as `image_url` data URLs);
-for tool use, use Lumen's own UI or REPL.
+for tool use, use Noesys's own UI or REPL.
 
 ## Layout
 
@@ -504,6 +513,6 @@ src/
   server.rs          HTTP server, auth/host guard, OpenAI-compatible gateway
   webui.rs           web UI API: chats, streaming turns, approvals, connections
   webui/             index.html, app.js, planner/ (one file per view), their .css, icon.svg (embedded in the binary)
-  session.rs         ~/.lumen/sessions persistence
+  session.rs         ~/.noesys/sessions persistence
 tests/ui/            web UI tests (run with test-ui.ps1)
 ```

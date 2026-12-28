@@ -1,6 +1,6 @@
 //! Projects, like Claude's: a named group of chats that share instructions,
 //! knowledge files and defaults for new chats (working folder, model, mode).
-//! Stored in ~/.lumen/webui/projects/<id>/project.json, with the knowledge
+//! Stored in ~/.noesys/webui/projects/<id>/project.json, with the knowledge
 //! files next to it in files/.
 
 use super::*;

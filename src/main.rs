@@ -1,4 +1,4 @@
-//! lumen - a terminal coding agent with multi-provider model routing.
+//! noesys - a terminal coding agent with multi-provider model routing.
 
 mod agent;
 mod backup;
@@ -44,7 +44,7 @@ enum ModeArg {
 }
 
 #[derive(Parser)]
-#[command(name = "lumen", version, about = "Terminal coding agent with multi-provider model routing")]
+#[command(name = "noesys", version, about = "Terminal coding agent with multi-provider model routing")]
 struct Cli {
     /// Run one prompt non-interactively and print the final answer ("-" reads stdin).
     #[arg(short = 'p', long = "print")]
@@ -73,7 +73,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Write a starter ~/.lumen/config.toml (if missing) and print its path.
+    /// Write a starter ~/.noesys/config.toml (if missing) and print its path.
     Init,
     /// Run the web UI (http://127.0.0.1:4141) and the OpenAI-compatible gateway (/v1).
     Serve {
@@ -82,9 +82,9 @@ enum Cmd {
         #[arg(long)]
         host: Option<String>,
     },
-    /// Open Lumen as a desktop app (its own window, like Claude Desktop).
+    /// Open Noesys as a desktop app (its own window, like Claude Desktop).
     App {
-        /// Add Lumen to the Start Menu and the desktop instead.
+        /// Add Noesys to the Start Menu and the desktop instead.
         #[arg(long)]
         install: bool,
     },
@@ -92,7 +92,7 @@ enum Cmd {
     Models,
     /// List saved sessions.
     Sessions,
-    /// Lumen starts this itself: the text of the PDF or Word file on stdin, as JSON.
+    /// Noesys starts this itself: the text of the PDF or Word file on stdin, as JSON.
     #[command(hide = true)]
     ExtractText,
 }
@@ -129,7 +129,7 @@ async fn run() -> Result<()> {
         let path = config::init_config()?;
         println!("config: {}", path.display());
         println!("Set an API key, e.g.  $env:ANTHROPIC_API_KEY=\"...\"  or OPENROUTER_API_KEY / OPENAI_API_KEY,");
-        println!("or point a provider at a local llama.cpp / Ollama server. Then run `lumen`.");
+        println!("or point a provider at a local llama.cpp / Ollama server. Then run `noesys`.");
         return Ok(());
     }
     if let Some(Cmd::App { install: true }) = cli.command {
@@ -206,7 +206,7 @@ async fn run() -> Result<()> {
         router.canonical(&cfg.model)?;
     }
     if !matches!(cli.command, Some(Cmd::Models)) {
-        // Start the MCP servers in ~/.lumen/mcp.json in the background.
+        // Start the MCP servers in ~/.noesys/mcp.json in the background.
         mcp::sync(&cfg.env);
     }
 

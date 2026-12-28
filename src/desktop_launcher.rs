@@ -1,4 +1,4 @@
-//! lumen-desktop.exe: opens the Lumen desktop app (`lumen app`) without a
+//! noesys-desktop.exe: opens the Noesys desktop app (`noesys app`) without a
 //! console window. Point Start Menu and desktop shortcuts at this file.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -6,8 +6,8 @@ use std::process::Command;
 
 fn main() {
     let me = std::env::current_exe().expect("current_exe");
-    let lumen = me.with_file_name(if cfg!(windows) { "lumen.exe" } else { "lumen" });
-    let mut cmd = Command::new(&lumen);
+    let noesys = me.with_file_name(if cfg!(windows) { "noesys.exe" } else { "noesys" });
+    let mut cmd = Command::new(&noesys);
     cmd.arg("app").args(std::env::args_os().skip(1));
     // Chats choose their own folders; start in the home folder, not System32.
     if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
@@ -19,7 +19,7 @@ fn main() {
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     if let Err(e) = cmd.spawn() {
-        fail(&format!("Could not start {}: {e}", lumen.display()));
+        fail(&format!("Could not start {}: {e}", noesys.display()));
     }
 }
 
@@ -30,7 +30,7 @@ fn fail(msg: &str) {
         fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, kind: u32) -> i32;
     }
     let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    unsafe { MessageBoxW(0, w(msg).as_ptr(), w("Lumen").as_ptr(), 0x10) };
+    unsafe { MessageBoxW(0, w(msg).as_ptr(), w("Noesys").as_ptr(), 0x10) };
 }
 
 #[cfg(not(windows))]

@@ -63,7 +63,7 @@ impl Provider {
             // Of silence, not for the whole reply: a long one from a slow local model
             // takes more than that, and would be thrown away and started again.
             .read_timeout(Duration::from_secs(cfg.timeout_secs.unwrap_or(600)))
-            .user_agent(concat!("lumen/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("noesys/", env!("CARGO_PKG_VERSION")))
             .build()?;
         Ok(Provider { name: name.to_string(), cfg, http })
     }

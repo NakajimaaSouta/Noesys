@@ -165,7 +165,7 @@ pub async fn search(cfg: &SearchConfig, query: &str) -> Result<Found> {
     let (service, base) = (cfg.provider, cfg.base_url());
     let count = cfg.results.clamp(1, MAX_RESULTS);
     let key = cfg.account(service).key().unwrap_or_default();
-    let mut client = reqwest::Client::builder().timeout(Duration::from_secs(cfg.timeout_secs)).user_agent(concat!("lumen/", env!("CARGO_PKG_VERSION")));
+    let mut client = reqwest::Client::builder().timeout(Duration::from_secs(cfg.timeout_secs)).user_agent(concat!("noesys/", env!("CARGO_PKG_VERSION")));
     if service.needs_key() {
         // A redirect to another host would take Brave's key header along.
         client = client.redirect(reqwest::redirect::Policy::none());
@@ -412,9 +412,9 @@ mod tests {
 
     #[test]
     fn needs_a_key_or_a_server() {
-        let mut cfg: SearchConfig = toml::from_str("enabled = true\nprovider = \"tavily\"\n[tavily]\napi_key_env = \"LUMEN_TEST_SEARCH_VAR\"\n[brave]\napi_key = \"k\"").unwrap();
-        assert!(!cfg.ready() && cfg.usable().unwrap_err().to_string().contains("LUMEN_TEST_SEARCH_VAR"));
-        std::env::set_var("LUMEN_TEST_SEARCH_VAR", "from-env");
+        let mut cfg: SearchConfig = toml::from_str("enabled = true\nprovider = \"tavily\"\n[tavily]\napi_key_env = \"NOESYS_TEST_SEARCH_VAR\"\n[brave]\napi_key = \"k\"").unwrap();
+        assert!(!cfg.ready() && cfg.usable().unwrap_err().to_string().contains("NOESYS_TEST_SEARCH_VAR"));
+        std::env::set_var("NOESYS_TEST_SEARCH_VAR", "from-env");
         assert!(cfg.ready());
         cfg.tavily.api_key = Some("typed".into());
         assert_eq!(cfg.tavily.key().unwrap(), "typed");

@@ -1,4 +1,4 @@
-//! The planner: the user's tasks and events, kept in ~/.lumen/planner/planner.json.
+//! The planner: the user's tasks and events, kept in ~/.noesys/planner/planner.json.
 //! The model looks things up and changes them with the Planner tool, so nothing of
 //! it is sent along with every message. What it deletes goes to a trash.
 //!
@@ -83,7 +83,8 @@ pub struct Comment {
     pub id: String,
     pub text: String,
     pub created: i64,
-    /// "user" or "lumen", as in `Item`.
+    /// "user" or "noesys", as in `Item`.
+    #[serde(deserialize_with = "crate::memory::read_source")]
     pub source: String,
 }
 
@@ -127,7 +128,8 @@ pub struct Item {
     pub comments: Vec<Comment>,
     pub created: i64,
     pub updated: i64,
-    /// "user" or "lumen" (added by the model).
+    /// "user" or "noesys" (added by the model).
+    #[serde(deserialize_with = "crate::memory::read_source")]
     pub source: String,
     /// When it was put in the trash.
     #[serde(default)]
@@ -219,7 +221,7 @@ pub fn read() -> Result<Store> {
     Ok(s)
 }
 
-/// Wait until no other Lumen, such as the one in a terminal, is changing the planner.
+/// Wait until no other Noesys, such as the one in a terminal, is changing the planner.
 /// The lock ends with the file. It isn't in the planner's folder: a backup reads all
 /// files there, and Windows refuses to read a locked one.
 fn lock_file(wait: Duration) -> Result<std::fs::File> {
@@ -231,7 +233,7 @@ fn lock_file(wait: Duration) -> Result<std::fs::File> {
         match file.try_lock() {
             Ok(()) => return Ok(file),
             Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < wait => std::thread::sleep(Duration::from_millis(10)),
-            Err(std::fs::TryLockError::WouldBlock) => bail!("another Lumen is changing the planner; try again"),
+            Err(std::fs::TryLockError::WouldBlock) => bail!("another Noesys is changing the planner; try again"),
             Err(std::fs::TryLockError::Error(e)) => return Err(e).context("could not lock the planner"),
         }
     }
@@ -805,10 +807,10 @@ mod tests {
         assert_eq!(s.items[0].subtasks.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["s2", "s3"]);
         let ticked = fields(json!({"set_subtasks": [{"id": "s2", "done": true}], "add_subtasks": ["Clean"], "delete_subtasks": ["s3"]}));
         edit_in(&mut s, "p1", &ticked, "user").unwrap();
-        edit_in(&mut s, "p1", &fields(json!({"comment": "Booked", "set_comments": [{"id": "c4", "text": "Budi can't"}]})), "lumen").unwrap();
+        edit_in(&mut s, "p1", &fields(json!({"comment": "Booked", "set_comments": [{"id": "c4", "text": "Budi can't"}]})), "noesys").unwrap();
         let i = &s.items[0];
         assert_eq!(i.subtasks.iter().map(|x| (x.title.as_str(), x.done)).collect::<Vec<_>>(), [("Pack", true), ("Clean", false)]);
-        assert_eq!(i.comments.iter().map(|c| (c.text.as_str(), c.source.as_str())).collect::<Vec<_>>(), [("Budi can't", "user"), ("Booked", "lumen")]);
+        assert_eq!(i.comments.iter().map(|c| (c.text.as_str(), c.source.as_str())).collect::<Vec<_>>(), [("Budi can't", "user"), ("Booked", "noesys")]);
         // One wrong id, and nothing changes.
         assert!(edit_in(&mut s, "p1", &fields(json!({"title": "x", "delete_subtasks": ["s3"]})), "user").is_err());
         assert_eq!(s.items[0].title, "Move");
@@ -838,8 +840,10 @@ mod tests {
     #[test]
     fn a_file_from_before_the_new_fields_is_read() {
         let old = r#"{"access":"read","last_id":7,"items":[{"id":"p7","kind":"task","title":"Old","notes":"n","when":"2026-12-30","end":null,
-            "status":"doing","priority":"high","tags":["Work"],"project":"","created":1,"updated":2,"source":"user","deleted":null}]}"#;
+            "status":"doing","priority":"high","tags":["Work"],"project":"","created":1,"updated":2,"source":"lumen","deleted":null,
+            "comments":[{"id":"c1","text":"Booked","created":1,"source":"lumen"},{"id":"c2","text":"Thanks","created":1,"source":"user"}]}]}"#;
         let mut s: Store = serde_json::from_str(old).unwrap();
+        assert_eq!((s.items[0].source.as_str(), s.items[0].comments[0].source.as_str(), s.items[0].comments[1].source.as_str()), ("noesys", "noesys", "user"));
         s.list_used_tags();
         assert_eq!((s.access, s.tags[0].name.as_str(), s.items[0].priority, s.items[0].start.clone()), (Access::Read, "Work", Priority::High, None));
         assert_eq!(add_to(&mut s, &fields(json!({"title": "New"})), "user").unwrap().after.id, "p8");
@@ -848,7 +852,7 @@ mod tests {
     #[test]
     fn undo_removes_the_tags_that_came_along() {
         let mut s = store(&[json!({"title": "a", "tags": ["old"]})]);
-        let changes = vec![add_to(&mut s, &fields(json!({"title": "b", "tags": ["old", "new"]})), "lumen").unwrap()];
+        let changes = vec![add_to(&mut s, &fields(json!({"title": "b", "tags": ["old", "new"]})), "noesys").unwrap()];
         assert_eq!(s.tags.len(), 2);
         assert!(undo_in(&mut s, changes).is_empty());
         assert_eq!(s.tags.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["old"]);
@@ -860,7 +864,7 @@ mod tests {
         let changes = vec![
             edit_in(&mut s, "p1", &fields(json!({"title": "a2"})), "user").unwrap(),
             trash_in(&mut s, "p1", true).unwrap(),
-            add_to(&mut s, &fields(json!({"title": "new"})), "lumen").unwrap(),
+            add_to(&mut s, &fields(json!({"title": "new"})), "noesys").unwrap(),
             edit_in(&mut s, "p2", &fields(json!({"title": "b2"})), "user").unwrap(),
         ];
         s.items[1].title = "mine".into();

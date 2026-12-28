@@ -1,17 +1,17 @@
 [package]
-name = "lumen"
-version = "0.1.8"
+name = "noesys"
+version = "0.1.9"
 edition = "2021"
 description = "A terminal coding agent with multi-provider model routing (OpenAI-compatible + Anthropic)"
 license = "MIT"
 
 [[bin]]
-name = "lumen"
+name = "noesys"
 path = "src/main.rs"
 
-# Windows: starts `lumen app` without a console window (Start Menu / desktop shortcut target).
+# Windows: starts `noesys app` without a console window (Start Menu / desktop shortcut target).
 [[bin]]
-name = "lumen-desktop"
+name = "noesys-desktop"
 path = "src/desktop_launcher.rs"
 
 [dependencies]
@@ -38,7 +38,7 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 # The text of PDF files: pure Rust, no C compiler needed.
 pdf-extract = "0.12"
 
-# The desktop app (`lumen app`): a native window around the web UI, on WebView2.
+# The desktop app (`noesys app`): a native window around the web UI, on WebView2.
 [target.'cfg(windows)'.dependencies]
 tao = "0.34"
 wry = "0.53"
