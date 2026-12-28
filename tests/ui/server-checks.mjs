@@ -1274,7 +1274,69 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     for (let i = 0; i < 30 && !mock.cancelled.has(prompt); i++) await sleep(100);
     ok(mock.cancelled.has(prompt), 'the provider is still generating');
   },
+
+  async 'Only a Noesys opened as an app can be ended from its page'({ api }) {
+    equal((await api.call('/api/info')).value.can_quit, false);
+    equal((await api.call('/api/quit', 'POST')).status, 403);
+    equal((await api.call('/api/info')).status, 200);
+  },
 };
+
+// On Windows `noesys app` opens a window. Elsewhere a browser shows it, so it can be tested.
+if (process.platform !== 'win32') {
+  serverChecks['Opened from the menu: the settings of the shell, Quit, errors'] = async ({ exe, env, home, root }) => {
+    const dir = path.join(root, 'app'), user = path.join(dir, 'user'), data = path.join(dir, 'data'), bin = path.join(dir, 'bin');
+    const opened = path.join(dir, 'opened.txt'), pidFile = path.join(user, 'pid.txt');
+    for (const d of [user, data, bin]) fs.mkdirSync(d, { recursive: true });
+    fs.copyFileSync(path.join(home, 'config.toml'), path.join(data, 'config.toml'));
+    fs.writeFileSync(path.join(user, '.profile'), 'export PATH="$HOME/tools:$PATH" FROM_PROFILE=yes\n');
+    const program = path.join(bin, 'noesys');
+    fs.copyFileSync(exe, program);
+    fs.writeFileSync(path.join(bin, 'xdg-open'), `#!/bin/sh\necho "$1" >> '${opened}'\n`, { mode: 0o755 });
+    const start = () => {
+      const proc = spawn(program, ['app'], { cwd: user, stdio: 'ignore', env: { ...env, HOME: user, SHELL: '/bin/sh', NOESYS_HOME: data, PATH: `${bin}:${process.env.PATH}` } });
+      return { proc, ended: new Promise((r) => proc.once('exit', r)) };
+    };
+    const soon = async (what, f) => { for (let i = 0; i < 100; i++) { const v = f(); if (v) return v; await sleep(100); } throw new Error('waited too long for ' + what); };
+    /// What was opened as number n, in the browser or in the text editor.
+    const open = (n) => soon('something to open', () => fs.existsSync(opened) && fs.readFileSync(opened, 'utf8').split('\n').slice(0, -1)[n - 1]);
+
+    const app = start();
+    try {
+      const url = await open(1);
+      match(url, /^http:\/\/127\.0\.0\.1:\d+\/$/);
+      const api = client(url.slice(0, -1), user);
+      equal((await api.call('/api/info')).value.can_quit, true);
+      const id = await api.chat({ permission_mode: 'bypass' });
+      const said = result(await api.turn(id, tool('Bash', { command: 'echo "$FROM_PROFILE $PATH"' })));
+      ok(said.startsWith(`yes ${user}/tools:`), said);
+
+      equal(await start().ended, 0, 'a second one ends');
+      equal(await open(2), url, 'and shows the first');
+
+      // An update puts another file in the program's place while it runs.
+      fs.rmSync(program);
+      fs.copyFileSync(exe, program);
+      fs.writeFileSync(path.join(user, 'doc.pdf'), pdf([page('Still readable')]));
+      match(result(await api.turn(id, tool('Read', { file_path: 'doc.pdf' }))), /Still readable/);
+
+      // Quit ends a reply that is running, with its command, and saves it.
+      const turn = api.turn(id, tool('Bash', { command: 'echo $$ > pid.txt; sleep 40; true' })).catch(() => {});
+      const pid = Number(await soon('the command', () => fs.existsSync(pidFile) && fs.readFileSync(pidFile, 'utf8').trim()));
+      equal((await api.call('/api/quit', 'POST')).status, 200);
+      equal(await Promise.race([app.ended, sleep(5000)]), 0);
+      assert.throws(() => process.kill(pid, 0), 'its command is still running');
+      await turn;
+      match(fs.readFileSync(path.join(data, 'webui', 'chats', id + '.json'), 'utf8'), /sleep 40/);
+    } finally {
+      app.proc.kill('SIGKILL');
+    }
+
+    fs.writeFileSync(path.join(data, 'config.toml'), 'model = ');
+    equal(await start().ended, 1);
+    match(fs.readFileSync(await open(3), 'utf8'), /config\.toml/);
+  };
+}
 
 /// Put `text` in a file of the test home while `check` runs.
 async function damaged(home, name, text, check) {
