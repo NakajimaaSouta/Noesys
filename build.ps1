@@ -64,7 +64,6 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
 $env:Path = "$cargoBin;$mingwBin;$env:Path"
 $targetDirectory = Get-TargetDirectory
 $profile = if ($Release) { 'release' } else { 'debug' }
-$releaseFlag = if ($Release) { '--release' } else { $null }
 
 Push-Location $PSScriptRoot
 try {
