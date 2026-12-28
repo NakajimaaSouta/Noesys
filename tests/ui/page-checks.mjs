@@ -1882,4 +1882,25 @@ export const pageChecks = {
     ok(r.menuOffset <= 2, `the menu is ${r.menuOffset} px off`);
     deepEqual([r.app, r.settings], [true, true]);
   },
+
+  async 'Quit Noesys, where the page is all there is to see of it'({ page }) {
+    const r = await page.run(async () => {
+      const entry = () => { closeMenu(); $('#user-btn').click(); return T.button('.user-menu', 'Quit Noesys'); };
+      const quit = async () => {
+        entry().click();
+        await T.until(() => T.button('.modal', 'Quit'), 'the question');
+        T.button('.modal', 'Quit').click();
+      };
+      const usually = !!entry(); // this one was started with `noesys serve`
+      S.info.can_quit = true;
+      await quit();
+      await T.until(() => /opened as an app/.test($('#toast').textContent), 'the refusal');
+      const stays = !!$('#input');
+      T.rules.push([/POST \/api\/quit/, { status: 200 }]);
+      await quit();
+      await T.until(() => !$('#input'), 'the end');
+      return { usually, stays, page: document.body.innerText.trim() };
+    });
+    deepEqual(r, { usually: false, stays: true, page: 'Noesys has quit\nYou can close this tab.' });
+  },
 };
