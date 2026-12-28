@@ -37,7 +37,7 @@ Requires Rust (`rustup`, GNU toolchain) and MinGW-w64 at `~/winlibs` (WinLibs):
 ```
 
 With Visual Studio Build Tools installed you can instead use the MSVC toolchain and
-plain `cargo build --release`. On macOS/Linux: `cargo build --release`.
+plain `cargo build --release`. For Linux, see [below](#linux).
 
 ### Test the web UI
 
@@ -50,7 +50,8 @@ Needs Node.js 22 or newer and Chrome or Edge (`NOESYS_TEST_BROWSER` can name ano
 Chromium). The tests click through the real page in a headless browser and call the
 API behind it, against a pretend model provider and a temporary `NOESYS_HOME`: your
 chats, settings and keys are not used. They are in [tests/ui](tests/ui): add page
-checks to `page-checks.mjs` and API checks to `server-checks.mjs`.
+checks to `page-checks.mjs` and API checks to `server-checks.mjs`. On Linux, run
+`node tests/ui/run.mjs target/debug/noesys`.
 
 ## Installer (Windows)
 
@@ -75,12 +76,38 @@ keys in it. If Lumen is open at that moment, Noesys may have to work in the old 
 rename it another time. Backups made by Lumen, a project's `.lumen` folder, `LUMEN.md`
 files and the `LUMEN_HOME` variable keep working.
 
+## Linux
+
+`Noesys-0.1.0-linux-x86_64.tar.gz` from the [releases](../../releases) holds one program
+that needs nothing else and runs on any x86-64 distribution:
+
+```sh
+tar -xzf Noesys-0.1.0-linux-x86_64.tar.gz
+install -Dm755 Noesys-0.1.0-linux-x86_64/noesys ~/.local/bin/noesys
+noesys app     # the web UI, in your browser
+noesys         # the agent in the terminal, for the folder you are in
+```
+
+If the shell doesn't find `noesys`, add `~/.local/bin` to your `PATH`. A minimal container may
+also need the `ca-certificates` package. Three things are only there on Windows so far: a window
+of its own, the folder picker (type the path instead) and the planner's reminders.
+
+Do other people log in to the same computer? Then set `api_key` under `[serve]` in
+`~/.noesys/config.toml` first. They can reach `127.0.0.1` too, and without a key whoever opens the
+web UI can run commands as you.
+
+`.\linux.ps1` builds the `.tar.gz` on a Windows PC. To build on Linux itself, install Rust, a C
+compiler, `pkg-config` and OpenSSL's headers (`libssl-dev` on Debian and Ubuntu), then run
+`cargo build --release`.
+
 ## Configure
 
 ```powershell
 .\bin\noesys.exe init          # writes ~/.noesys/config.toml
 $env:ANTHROPIC_API_KEY = "..." # or OPENROUTER_API_KEY / OPENAI_API_KEY
 ```
+
+On Linux: `noesys init` and `export ANTHROPIC_API_KEY="..."`.
 
 Model specs are `provider/model` (everything after the first `/` goes to the
 provider unchanged, so `openrouter/anthropic/claude-opus-5.5` works) or an alias.
@@ -210,6 +237,7 @@ noesys serve                             # web UI + gateway on http://127.0.0.1:
   and position are remembered; links to other sites open in your browser.
   `noesys app --install` adds Noesys to the Start Menu and the desktop. Keep
   `WebView2Loader.dll` next to `noesys.exe` (`build.ps1` copies it to `bin`).
+  On Linux `noesys app` opens it in your browser, and Ctrl+C in the terminal quits it.
 - **MCP servers** (Model Context Protocol, as in Claude Desktop and Claude Code):
   connect local servers (stdio: a command such as `npx -y @modelcontextprotocol/server-github`)
   or remote ones (Streamable HTTP, with headers such as `Authorization`), and their
@@ -454,7 +482,7 @@ multi-line input; Ctrl+C interrupts a running turn.
 | Read | numbered lines, offset/limit; the text of PDF and Word files; shows the model PNG, JPEG, GIF and WebP images | only outside the workspace |
 | Write / Edit | create, overwrite (after Read), exact-string replace (CRLF-aware) | yes (or `accept-edits`) |
 | Glob / Grep / LS | `.gitignore`-aware search | only outside the workspace |
-| Bash | PowerShell on Windows, bash elsewhere; timeout, output capped | yes |
+| Bash | PowerShell on Windows, bash (or sh) elsewhere; timeout, output capped | yes |
 | WebFetch | GET + HTML to text; at most 5 MB, follows redirects only within the site | yes |
 | PortScan | open TCP ports of a host, with banners | yes |
 | WebAudit | headers, common files and simple injection checks of your own site | yes |
@@ -514,6 +542,7 @@ src/
   webui/             index.html, app.js, planner/ (one file per view), their .css, icon.svg (embedded in the binary)
   session.rs         ~/.noesys/sessions persistence
 tests/ui/            web UI tests (run with test-ui.ps1)
+linux.ps1            the Linux build, made on Windows
 ```
 
 ## License
