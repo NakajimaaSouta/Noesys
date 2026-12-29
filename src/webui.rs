@@ -75,6 +75,7 @@ mod backup;
 mod search;
 mod spending;
 mod documents;
+mod files;
 mod unfinished;
 pub use unfinished::recover;
 
@@ -422,6 +423,7 @@ pub fn routes() -> axum::Router<Shared> {
         .merge(backup::routes())
         .merge(spending::routes())
         .merge(documents::routes())
+        .merge(files::routes())
 }
 
 // ---------------------------------------------------------------- UI settings
@@ -1450,7 +1452,7 @@ async fn patch_chat(State(st): State<Shared>, UrlPath(id): UrlPath<String>, Json
     };
     if let Some(p) = &b.permission_mode {
         if permissions::parse_mode(p).is_none() {
-            return err(StatusCode::BAD_REQUEST, "permission_mode must be ask, accept-edits or bypass");
+            return err(StatusCode::BAD_REQUEST, "permission_mode must be plan, ask, accept-edits or bypass");
         }
     }
     if let Some(p) = b.project.as_deref().filter(|p| !p.is_empty()) {
@@ -2503,7 +2505,7 @@ async fn put_settings(State(st): State<Shared>, Json(b): Json<SettingsBody>) -> 
     }
     if let Some(p) = &b.permission_mode {
         if permissions::parse_mode(p).is_none() {
-            return err(StatusCode::BAD_REQUEST, "permission_mode must be ask, accept-edits or bypass");
+            return err(StatusCode::BAD_REQUEST, "permission_mode must be plan, ask, accept-edits or bypass");
         }
         let perms = t.entry("permissions").or_insert_with(|| toml::Value::Table(toml::Table::new()));
         if let Some(perms) = perms.as_table_mut() {
@@ -2703,11 +2705,9 @@ async fn export_all() -> Response {
 /// An imported file can come from anyone: it can make its chat ask more often than
 /// the user's other chats do, not less.
 fn imported_mode(mode: &str, cfg: &config::Config) -> String {
-    use config::PermissionMode::*;
     let own = &cfg.permissions.mode;
     match permissions::parse_mode(mode) {
-        Some(Ask) => mode.to_string(),
-        Some(AcceptEdits) if *own != Ask => mode.to_string(),
+        Some(m) if m <= *own => mode.to_string(),
         _ => permissions::mode_name(own).to_string(),
     }
 }
@@ -2880,11 +2880,12 @@ mod tests {
         let mut cfg: config::Config = toml::from_str(config::SAMPLE_CONFIG).unwrap();
         let mut modes = |own: &str| {
             cfg.permissions.mode = permissions::parse_mode(own).unwrap();
-            ["ask", "accept-edits", "bypass", "?"].map(|m| imported_mode(m, &cfg))
+            ["plan", "ask", "accept-edits", "bypass", "?"].map(|m| imported_mode(m, &cfg))
         };
-        assert_eq!(modes("ask"), ["ask", "ask", "ask", "ask"]);
-        assert_eq!(modes("accept-edits"), ["ask", "accept-edits", "accept-edits", "accept-edits"]);
-        assert_eq!(modes("bypass"), ["ask", "accept-edits", "bypass", "bypass"]);
+        assert_eq!(modes("plan"), ["plan"; 5]);
+        assert_eq!(modes("ask"), ["plan", "ask", "ask", "ask", "ask"]);
+        assert_eq!(modes("accept-edits"), ["plan", "ask", "accept-edits", "accept-edits", "accept-edits"]);
+        assert_eq!(modes("bypass"), ["plan", "ask", "accept-edits", "bypass", "bypass"]);
     }
 
     #[test]

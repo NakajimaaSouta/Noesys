@@ -1,6 +1,6 @@
 //! OpenAI-compatible Chat Completions adapter (streaming + function tools).
 
-use super::{check, cut_off, merge_extra, new_id, parse_tool_input, refusal, sse, usable, Provider, ProviderError};
+use super::{check, cut_off, merge_extra, new_id, parse_tool_input, refusal, sse, usable, written, Provider, ProviderError};
 use crate::types::{Block, Completion, Event, Message, OnEvent, Request, Role, StopReason, Usage};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -179,6 +179,7 @@ pub async fn complete(
     let resp = check(send(p, p.http.post(&url).json(&body)).await?).await?;
 
     let mut text = String::new();
+    let mut held = written::Held::default();
     let mut reasoning = String::new();
     let mut calls: BTreeMap<u64, PartialCall> = BTreeMap::new();
     let mut finish: Option<String> = None;
@@ -218,7 +219,10 @@ pub async fn complete(
         if let Some(t) = delta["content"].as_str() {
             if !t.is_empty() {
                 text.push_str(t);
-                on(Event::Text(t));
+                match if req.tools.is_empty() { t } else { held.more(&text, req.tools) } {
+                    "" => {}
+                    t => on(Event::Text(t)),
+                }
             }
         }
         if let Some(tcs) = delta["tool_calls"].as_array() {
@@ -252,6 +256,18 @@ pub async fn complete(
     .await?;
     if finish.is_none() && !done {
         return Err(cut_off());
+    }
+
+    if !req.tools.is_empty() {
+        let found = if calls.is_empty() { written::calls(&text, req.tools, req.messages) } else { None };
+        if let Some((at, found)) = found {
+            text.truncate(text[..at].trim_end().len());
+            calls = (0..).zip(found.into_iter().map(|(name, input)| PartialCall { name, args: input.to_string(), ..Default::default() })).collect();
+        }
+        match held.rest(&text) {
+            "" => {}
+            rest => on(Event::Text(rest)),
+        }
     }
 
     let mut blocks = Vec::new();
@@ -421,6 +437,36 @@ mod tests {
         assert_ne!(m[1]["tool_calls"][0]["id"], m[3]["tool_calls"][0]["id"], "each call has an id of its own");
         let other = to_wire_messages("other", "", &chat);
         assert!(!json!(other).to_string().contains("signature") && !json!(other).to_string().contains("hmm"));
+    }
+
+    #[tokio::test]
+    async fn a_call_that_comes_as_text_is_one() {
+        use crate::providers::testing::*;
+        let say = |t: &str| json!({"choices": [{"delta": {"content": t}}]}).to_string();
+        let end = r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#;
+        let pieces = ["I'll look.\n\n<tool", "_call>\n{\"name\": \"LS\", \"argu", "ments\": {\"path\": \"src\"}}\n</tool_call>"];
+        let events: Vec<String> = pieces.iter().map(|p| say(p)).chain([end.to_string()]).collect();
+        let reply = stream(&events.iter().map(String::as_str).collect::<Vec<_>>());
+        let (url, _) = serve(vec![reply.clone(), reply]).await;
+        let p = provider("openai", &url, "");
+        let messages = [Message::user_text("hi")];
+        let tools = crate::tools::specs(true, &Default::default());
+        for tools in [&tools[..], &[]] {
+            let mut seen = String::new();
+            let req = Request { system: "", messages: &messages, tools, max_tokens: 16, params: None, cache: false };
+            let mut on = |e: Event<'_>| if let Event::Text(t) = e { seen.push_str(t) };
+            let c = p.complete("m", &req, &mut on, &AtomicBool::new(false)).await.unwrap();
+            let m = Message { role: Role::Assistant, content: c.blocks };
+            if tools.is_empty() {
+                // Nothing to call: it stays what it is.
+                assert_eq!((seen.as_str(), m.text().as_str(), c.stop), (pieces.concat().as_str(), pieces.concat().as_str(), StopReason::EndTurn));
+                continue;
+            }
+            assert_eq!((seen.trim_end(), m.text().as_str(), c.stop), ("I'll look.", "I'll look.", StopReason::ToolUse));
+            let calls = m.tool_uses();
+            assert_eq!((calls.len(), calls[0].1.as_str(), &calls[0].2), (1, "LS", &json!({"path": "src"})));
+            assert!(!calls[0].0.is_empty());
+        }
     }
 
     #[test]

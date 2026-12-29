@@ -82,6 +82,11 @@ pub fn repair(tools: &[ToolSpec], name: &mut String, input: &mut Value) {
     }
 }
 
+/// Is there a tool that this name means?
+pub fn knows(tools: &[ToolSpec], name: &str) -> bool {
+    tools.iter().any(|t| t.name == name) || meant(tools, name).is_some()
+}
+
 /// An item of the task list. A "done" that isn't understood would stay open for good.
 fn task(item: &mut Value) {
     if item.is_string() {

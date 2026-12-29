@@ -205,10 +205,13 @@ pub async fn check(ctx: &Arc<ToolCtx>, sink: &Sink, running: impl Fn(&str)) -> V
         }
         running(&command);
         let input = serde_json::json!({"command": command, "timeout_ms": 600_000});
+        let before = ctx.background.last();
         let out = tokio::select! {
             out = tools::execute(ctx, "Bash", &input, sink) => out,
             _ = wait_cancel(&ctx.cancel) => return Verdict::new(Ended::Stopped, ""),
         };
+        // Tests that hang went on there, but nobody waits for them any more.
+        ctx.background.end_after(before).await;
         (p, output) = evidence().unwrap_or((p, output));
         if !tested(&p) {
             let why = if could_not_start(&out.content) { "could not start" } else { "gave no result" };

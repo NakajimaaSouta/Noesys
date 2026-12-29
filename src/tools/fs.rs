@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 const MAX_LINE: usize = 2000;
 const DEFAULT_LIMIT: usize = 2000;
@@ -407,6 +407,20 @@ fn walker(root: &Path, named: &str) -> (ignore::Walk, Arc<Mutex<BTreeSet<String>
         })
         .build();
     (walk, left_out)
+}
+
+/// The files and folders below `root` the way a user names them, folders with a `/` at the
+/// end. Where there are very many it isn't all of them: somebody waits for the list.
+pub fn listing(root: &Path) -> Vec<String> {
+    let begun = Instant::now();
+    let there = walker(root, "").0.flatten().filter(|e| e.depth() > 0).take(50_000).take_while(|_| begun.elapsed() < Duration::from_secs(2));
+    there
+        .filter_map(|e| {
+            let path = e.path().strip_prefix(root).ok()?.to_string_lossy();
+            let end = if e.file_type().is_some_and(|t| t.is_dir()) { "/" } else { "" };
+            Some(if cfg!(windows) { path.replace('\\', "/") } else { path.into_owned() } + end)
+        })
+        .collect()
 }
 
 /// "No files found", and where nobody looked.

@@ -472,6 +472,76 @@ export const serverChecks = {
     ok(ms < 10000, `took ${ms} ms`);
   },
 
+  async 'A command that needs longer than its time goes on in the background'({ api, ws }) {
+    const cwd = path.join(ws, 'slow-command');
+    fs.mkdirSync(cwd);
+    fs.writeFileSync(path.join(cwd, 'slow.mjs'), "console.log('first');\nsetTimeout(() => { console.log('last'); process.exitCode = 3; }, 4000);\n");
+    const id = await api.chat({ cwd, permission_mode: 'bypass' });
+    match(result(await api.turn(id, tool('Bash', { command: 'node slow.mjs', timeout_ms: 2000 }))), /^first\s[\s\S]*goes on in the background as number 1/);
+    match(result(await api.turn(id, tool('BashOutput', { id: 1, wait_ms: 20000 }))), /^last\s+\[ended after .* with exit code [13]\]/);
+  },
+
+  async 'A tool call that the model writes as text is made'({ api, ws }) {
+    const cwd = path.join(ws, 'written-call');
+    fs.mkdirSync(cwd);
+    fs.writeFileSync(path.join(cwd, 'a.txt'), 'number 4711');
+    const id = await api.chat({ cwd });
+    const call = JSON.stringify({ name: 'Read', arguments: { file_path: 'a.txt' } });
+    const events = await api.turn(id, `#md I will look.\n<tool_call>\n${call}\n</tool_call>`);
+    match(result(events), /number 4711/);
+    match(saidBy(events), /^I will look\.\s*TOOLSAID/);
+    // An example in an answer is text.
+    const shown = await api.turn(id, `#md Like this:\n\`\`\`json\n${call}\n\`\`\`\nThen it reads the file.`);
+    ok(!shown.some((e) => e.type === 'tool_result'));
+    ok(saidBy(shown).includes(call) && saidBy(shown).endsWith('Then it reads the file.'), saidBy(shown));
+  },
+
+  async 'An edit that breaks a file says so at once'({ api, ws }) {
+    const cwd = path.join(ws, 'broken-edit');
+    fs.mkdirSync(cwd);
+    const id = await api.chat({ cwd, permission_mode: 'accept-edits' });
+    const write = async (file_path, content) => result(await api.turn(id, tool('Write', { file_path, content })));
+    match(await write('a.json', '{"a": 1'), /This file has a syntax error\./);
+    ok(!/syntax/.test(await write('a.json', '{"a": 1}')));
+    match(await write('a.json', '{"a": 1'), /This file has a syntax error now, which it didn't have before/);
+    match(await write('b.mjs', 'export const b = { c: 1;\n'), /This file has a syntax error[\s\S]*SyntaxError/);
+    ok(!/syntax/.test(await write('b.mjs', 'export const b = { c: 1 };\n')));
+  },
+
+  async 'The files of a chat\'s folder are found by name'({ api, ws }) {
+    const cwd = path.join(ws, 'many files');
+    for (const f of ['src/main.rs', 'src/webui/app.js', 'notes about app.md', 'node_modules/app/index.js', '.git/app', 'ignored/app.txt']) {
+      fs.mkdirSync(path.join(cwd, path.dirname(f)), { recursive: true });
+      fs.writeFileSync(path.join(cwd, f), '');
+    }
+    fs.writeFileSync(path.join(cwd, '.gitignore'), 'ignored/\n');
+    const find = async (folder, q) => (await api.call(`/api/files?path=${encodeURIComponent(folder)}&q=${encodeURIComponent(q)}`)).value.files;
+    deepEqual(await find(cwd, 'app'), ['src/webui/app.js', 'notes about app.md']);
+    deepEqual(await find(cwd, 'SRC/'), ['src/webui/', 'src/main.rs', 'src/webui/app.js']);
+    deepEqual(await find(cwd, 'nothing like it'), []);
+    deepEqual(await find(path.join(cwd, 'gone'), ''), []);
+  },
+
+  async 'Plan first: nothing changes until the user starts the work'({ api, ws, mock }) {
+    const cwd = path.join(ws, 'plan-first');
+    fs.mkdirSync(cwd);
+    fs.writeFileSync(path.join(cwd, 'a.txt'), 'before');
+    const id = await api.chat({ cwd, permission_mode: 'plan' });
+    const write = tool('Write', { file_path: 'b.txt', content: 'after' });
+    match(result(await api.turn(id, tool('Read', { file_path: 'a.txt' }))), /before/);
+    for (const change of [write, tool('Bash', { command: 'echo x > b.txt' })]) {
+      const events = await api.turn(id, change, { answer: 'y' });
+      ok(!asked(events), 'there is nothing to approve');
+      match(result(events), /wants to see a plan first/);
+      match(mock.systems.get(change), /# Plan first/);
+    }
+    deepEqual(fs.readdirSync(cwd), ['a.txt']);
+    equal((await api.call('/api/chats/' + id, 'PATCH', { permission_mode: 'accept-edits' })).status, 200);
+    await api.turn(id, write);
+    equal(fs.readFileSync(path.join(cwd, 'b.txt'), 'utf8'), 'after');
+    ok(!/# Plan first/.test(mock.systems.get(write)));
+  },
+
   async 'A background command runs on until it is stopped'({ api, ws }) {
     const cwd = path.join(ws, 'background');
     fs.mkdirSync(cwd);

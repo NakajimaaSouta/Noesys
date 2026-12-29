@@ -1,7 +1,6 @@
 //! Interactive REPL with slash commands.
 
 use crate::agent::Agent;
-use crate::config::PermissionMode;
 use crate::permissions::{Approver, Permissions};
 use crate::session::{self, Session};
 use crate::team;
@@ -23,7 +22,7 @@ const HELP: &str = "Commands:
   /cost                 token usage this session
   /todos                show the task list
   /background [stop <n>] list the commands running in the background, or stop one
-  /permissions [mode]   show or set: ask | accept-edits | bypass
+  /permissions [mode]   show or set: plan | ask | accept-edits | bypass
   /init                 have the agent write a NOESYS.md for this project
   /sessions             list saved sessions (resume with: noesys --resume <id>)
   /skills               list skills; run one with /<name> [arguments]
@@ -288,16 +287,11 @@ pub async fn repl(mut agent: Agent, mut session_id: String) -> Result<()> {
                     }
                 }
                 "permissions" => {
-                    let mode = match arg {
-                        "ask" => Some(PermissionMode::Ask),
-                        "accept-edits" => Some(PermissionMode::AcceptEdits),
-                        "bypass" => Some(PermissionMode::Bypass),
-                        "" => None,
-                        other => {
-                            println!("unknown mode `{other}` (ask | accept-edits | bypass)");
-                            continue;
-                        }
-                    };
+                    let mode = crate::permissions::parse_mode(arg);
+                    if mode.is_none() && !arg.is_empty() {
+                        println!("unknown mode `{arg}` (plan | ask | accept-edits | bypass)");
+                        continue;
+                    }
                     if let Some(m) = mode {
                         agent.ctx.perms.set_mode(m);
                     }

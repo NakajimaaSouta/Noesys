@@ -59,15 +59,18 @@ Noesys doesn't look for updates by itself. To update, quit it and install the ne
 
 **So that the work goes on when your model is out of credit or at its limit,** add a backup from another provider: open the side panel (top right), then **Agents → Backup models**.
 
-For models on your own computer, Ollama works without a key as soon as it runs. llama.cpp is expected on port 18881; change the address if yours uses another.
+For models on your own computer, Ollama works without a key as soon as it runs. llama.cpp is expected on port 18881; change the address if yours uses another. Many small models write their tool calls into the text of the answer. Noesys recognizes the usual forms and runs them.
 
 Next to the folder you choose when the agent has to ask you:
 
 | | Changing files | Commands and network |
 |---|---|---|
+| **Plan first** | never | only reads web pages, after asking |
 | **Ask before changes** (default) | asks | asks |
 | **Auto-accept edits** | doesn't ask | asks |
 | **Never ask** (only for a sandbox) | doesn't ask | doesn't ask |
+
+With **Plan first** the agent only reads your project and answers with a plan. When you like it, click **Carry out the plan** below it.
 
 ## What it can do
 
@@ -77,7 +80,9 @@ In **Agent** mode the model works in your folder. Each step is a line you can op
 
 - Write while a reply is running: the agent reads it before its next step. Esc stops the reply.
 - If Noesys is closed or the computer stops in the middle of a reply, the chat still has everything up to the last step, and you can tell the agent to go on.
-- Servers, watchers and long builds can run in the background while the agent works on. The side panel lists them, with their output and a **Stop**. They run on after the reply, and end when you delete the chat or close Noesys.
+- Type `@` in the message box to name a file or folder of your project. The agent looks at it first.
+- After every edit, Noesys checks JSON, TOML, JavaScript and Python files for syntax errors and tells the model at once when it broke one. JavaScript needs Node, Python needs Python.
+- Servers, watchers and long builds can run in the background while the agent works on. A command that takes longer than expected goes on there, too, instead of being stopped. The side panel lists them, with their output and a **Stop**. They run on after the reply, and end when you delete the chat or close Noesys.
 - Small models often get details wrong. Noesys corrects a tool call that is almost right, such as another name for a field, a different indentation in an edit, or `&&` in Windows PowerShell. When a model goes in circles or stops before the work is done, Noesys tells it so, and you see a note in the reply.
 - Edit an earlier message, regenerate a reply, or choose **Branch from here** to try another direction in a new chat.
 - The side panel (top right) also shows the Git branch, the agents and their models, how full the model's context is, and a diff of everything the chat changed.
@@ -194,7 +199,7 @@ noesys app                              # opens the app
 noesys serve                            # web UI and API on http://127.0.0.1:4141
 ```
 
-The terminal uses the same connections as the app. Type `/help` to see the commands; `/agent` lists the agents and lets one of them answer, and `/background` lists the commands in the background and stops them. Ctrl+C interrupts a reply, and `\` at the end of a line lets you go on in the next one.
+The terminal uses the same connections as the app. Type `/help` to see the commands; `/agent` lists the agents and lets one of them answer, `/permissions plan` lets it only read and write a plan (then `/permissions ask` and a message like *go* start the work), and `/background` lists the commands in the background and stops them. Ctrl+C interrupts a reply, and `\` at the end of a line lets you go on in the next one.
 
 - With `-p` Noesys can't ask you anything. What needs your approval is refused, unless a rule or `--permission-mode` allows it.
 - Proof, Revert and moving up in Climb are only in the app.
@@ -245,7 +250,7 @@ base_url = "https://api.groq.com/openai/v1"
 api_key_env = "GROQ_API_KEY"   # the environment variable that holds the key
 
 [permissions]
-mode = "ask"   # ask | accept-edits | bypass
+mode = "ask"   # plan | ask | accept-edits | bypass
 allow = ["Bash(git status*)", "Bash(cargo *)"]
 deny = ["Bash(git push*)"]
 
@@ -300,7 +305,7 @@ Requests are marked for prompt caching, so long chats pay the lower cache price 
 | Glob, Grep, LS | find files and search in them | only outside the folder |
 | Write, Edit | create and change files | yes, unless edits are auto-accepted |
 | GenerateImage | makes an image file, when **Settings → Images** is on | like Write |
-| Bash | runs a command: PowerShell on Windows, bash or sh on Linux; also in the background | yes |
+| Bash | runs a command: PowerShell on Windows, bash or sh on Linux; also in the background, where it goes on when it takes long | yes |
 | BashOutput | reads what a command in the background prints, or stops it | no |
 | WebFetch, WebSearch | read a web page; search the web, when that is set up | yes |
 | PortScan, WebAudit | look for open ports and simple security problems; only for systems you may test | yes |

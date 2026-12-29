@@ -76,9 +76,12 @@ impl ProviderConfig {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Default, PartialEq, Eq)]
+/// The strictest first.
+#[derive(Clone, Debug, Deserialize, Default, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "kebab-case")]
 pub enum PermissionMode {
+    /// Only read, and write a plan that the user can start.
+    Plan,
     /// Ask before edits, shell commands and network fetches.
     #[default]
     Ask,
@@ -266,7 +269,7 @@ kind = "openai"
 base_url = "http://127.0.0.1:11434/v1"
 
 [permissions]
-mode = "ask"            # ask | accept-edits | bypass
+mode = "ask"            # plan | ask | accept-edits | bypass
 allow = ["Bash(git status*)", "Bash(git diff*)", "Bash(git log*)"]  # see "Tools" in the README
 deny = []
 

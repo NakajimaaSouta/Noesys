@@ -1,5 +1,6 @@
 //! Bash tool: runs a command in the platform shell with a timeout.
 
+use super::background::{self, Begun, Log};
 use super::{clip, ToolCtx, ToolOutput};
 use anyhow::{anyhow, Result};
 use regex::Regex;
@@ -174,10 +175,15 @@ struct Capture {
     head: Vec<u8>,
     tail: VecDeque<u8>,
     dropped: usize,
+    /// The command went to the background: the rest goes there.
+    onward: Option<Arc<Mutex<Log>>>,
 }
 
 impl Capture {
     fn push(&mut self, mut data: &[u8]) {
+        if let Some(log) = &self.onward {
+            return background::lock(log).push(data);
+        }
         let room = (KEEP - self.head.len()).min(data.len());
         self.head.extend_from_slice(&data[..room]);
         data = &data[room..];
@@ -289,58 +295,91 @@ pub(super) fn spawn(cmd: &str, cwd: &Path, env: &BTreeMap<String, String>) -> Re
 }
 
 async fn run(cmd: &str, cwd: &Path, env: &BTreeMap<String, String>, timeout: Duration) -> Result<Ran> {
-    let mut child = spawn(cmd, cwd, env)?;
-    let mut tree = ProcessTree::new(child.id());
-    // Read the pipes on their own so a killed command still reports what it
-    // printed before it was stopped.
-    let (stdout, out_task) = capture(child.stdout.take().ok_or_else(|| anyhow!("no stdout pipe"))?);
-    let (stderr, err_task) = capture(child.stderr.take().ok_or_else(|| anyhow!("no stderr pipe"))?);
-    let code = match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(r) => {
-            tree.finished();
-            Some(r?.code().unwrap_or(-1))
-        }
-        Err(_) => {
-            tree.kill();
-            let _ = child.start_kill();
-            child.wait().await?;
-            None
-        }
-    };
-    // A process the command left behind can hold the pipes open forever.
-    let left_open = tokio::time::timeout(DRAIN, async {
-        let _ = out_task.await;
-        let _ = err_task.await;
-    })
-    .await
-    .is_err();
-    let (stdout, stderr) = (tidy(&stdout.lock().unwrap().text()), tidy(&stderr.lock().unwrap().text()));
-    let mut s = String::new();
-    if !stdout.trim().is_empty() {
-        s.push_str(stdout.trim_end());
+    let mut running = Running::start(cmd, cwd, env)?;
+    match running.over(timeout).await? {
+        Some(code) => Ok(running.ran(Some(code)).await),
+        None => running.killed().await,
     }
-    if !stderr.trim().is_empty() {
-        if !s.is_empty() {
-            s.push('\n');
-        }
-        s.push_str("[stderr]\n");
-        s.push_str(stderr.trim_end());
-    }
-    Ok(Ran { code, text: s, left_open })
 }
 
-pub async fn bash(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
+/// A command, and what reads its output.
+pub(super) struct Running {
+    /// Dropped before the child, which keeps the pid from being reused.
+    pub tree: ProcessTree,
+    pub child: Child,
+    /// stdout and stderr
+    captures: [Arc<Mutex<Capture>>; 2],
+    pub pipes: [tokio::task::JoinHandle<()>; 2],
+}
+
+impl Running {
+    fn start(cmd: &str, cwd: &Path, env: &BTreeMap<String, String>) -> Result<Running> {
+        let mut child = spawn(cmd, cwd, env)?;
+        let tree = ProcessTree::new(child.id());
+        // Read the pipes on their own so a killed command still reports what it
+        // printed before it was stopped.
+        let (stdout, out_task) = capture(child.stdout.take().ok_or_else(|| anyhow!("no stdout pipe"))?);
+        let (stderr, err_task) = capture(child.stderr.take().ok_or_else(|| anyhow!("no stderr pipe"))?);
+        Ok(Running { tree, child, captures: [stdout, stderr], pipes: [out_task, err_task] })
+    }
+
+    /// Its exit code once it has ended. None when that takes longer than this.
+    async fn over(&mut self, most: Duration) -> Result<Option<i32>> {
+        let Ok(ended) = tokio::time::timeout(most, self.child.wait()).await else { return Ok(None) };
+        self.tree.finished();
+        Ok(Some(ended?.code().unwrap_or(-1)))
+    }
+
+    async fn killed(mut self) -> Result<Ran> {
+        self.tree.kill();
+        let _ = self.child.start_kill();
+        self.child.wait().await?;
+        Ok(self.ran(None).await)
+    }
+
+    /// What came of it, now that it has ended.
+    async fn ran(self, code: Option<i32>) -> Ran {
+        // A process the command left behind can hold the pipes open forever.
+        let left_open = tokio::time::timeout(DRAIN, futures_util::future::join_all(self.pipes)).await.is_err();
+        let [stdout, stderr] = self.captures.map(|c| tidy(&c.lock().unwrap().text()));
+        let mut s = String::new();
+        if !stdout.trim().is_empty() {
+            s.push_str(stdout.trim_end());
+        }
+        if !stderr.trim().is_empty() {
+            if !s.is_empty() {
+                s.push('\n');
+            }
+            s.push_str("[stderr]\n");
+            s.push_str(stderr.trim_end());
+        }
+        Ran { code, text: s, left_open }
+    }
+
+    /// Give what it printed to `log`, and what it will print too.
+    pub fn onward(&self, log: &Arc<Mutex<Log>>) {
+        for capture in &self.captures {
+            let mut capture = capture.lock().unwrap();
+            background::lock(log).push(capture.text().as_bytes());
+            *capture = Capture { onward: Some(log.clone()), ..Default::default() };
+        }
+    }
+}
+
+pub async fn bash(ctx: &Arc<ToolCtx>, input: &Value) -> Result<ToolOutput> {
     let cmd = input["command"].as_str().ok_or_else(|| anyhow!("missing `command`"))?;
     let timeout_ms = input["timeout_ms"].as_u64().unwrap_or(120_000).clamp(1_000, 600_000);
-    let folder = ctx.before_command().await;
-    let before = match crate::proof::is_check(cmd) {
-        true => ctx.changes.lock().unwrap().as_ref().map(|r| r.state()),
-        false => None,
+    let mut begun = Begun::now(ctx, cmd).await;
+    let mut running = Running::start(&real_result(&fitted(cmd)), &ctx.cwd, &ctx.config.env)?;
+    let ran = match running.over(Duration::from_millis(timeout_ms)).await? {
+        Some(code) => running.ran(Some(code)).await,
+        // Killed, it would only be started again from the beginning.
+        None if background::has_room(ctx) => return Ok(background::adopt(ctx, begun, running).await),
+        None => running.killed().await?,
     };
-    let ran = run(&real_result(&fitted(cmd)), &ctx.cwd, &ctx.config.env, Duration::from_millis(timeout_ms)).await;
     // First, so that what a check changed itself doesn't make it look outdated.
-    ctx.after_command(folder).await;
-    let ran = ran?;
+    ctx.after_command(begun.folder.take()).await;
+    let before = begun.reply.filter(|_| crate::proof::is_check(cmd)).map(|(_, state)| state);
     if let (Some(before), Some(r)) = (before, ctx.changes.lock().unwrap().as_mut()) {
         r.add_runs(crate::proof::runs(cmd, ran.code, &ran.text), before, &ran.text);
     }
@@ -355,8 +394,8 @@ pub async fn bash(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
     let s = clip(&s, 30_000);
     Ok(match ran.code {
         None => ToolOutput::err(format!(
-            "Command timed out after {timeout_ms} ms and was killed. If it needs longer, set timeout_ms (at most 600000). \
-             If it doesn't end by itself, like a server or a watcher, start it with background: true.\n{s}"
+            "Command timed out after {timeout_ms} ms and was killed, because too many run in the background already to let it go on \
+             there. If it needs longer, set timeout_ms (at most 600000), or stop some of them.\n{s}"
         )),
         Some(0) => ToolOutput::ok(s),
         Some(_) => ToolOutput::err(s),
@@ -369,6 +408,11 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::time::Instant;
+
+    fn ctx(name: &str) -> (Arc<ToolCtx>, std::path::PathBuf) {
+        let (ctx, dir) = test_ctx(name);
+        (Arc::new(ctx), dir)
+    }
 
     #[test]
     fn capture_keeps_both_ends() {
@@ -404,7 +448,7 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn a_command_too_long_for_windows_says_so() {
-        let (ctx, dir) = test_ctx("toolong");
+        let (ctx, dir) = ctx("toolong");
         let input = json!({"command": format!("'{}'", "x".repeat(40_000))});
         let e = bash(&ctx, &input).await.err().expect("an error").to_string();
         assert!(e.contains("too long"), "{e}");
@@ -413,7 +457,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_background_process_does_not_hold_the_turn() {
-        let (ctx, dir) = test_ctx("background");
+        let (ctx, dir) = ctx("background");
         let t0 = Instant::now();
         let cmd = if cfg!(windows) { "$p = Start-Process -NoNewWindow -PassThru ping -ArgumentList '-n','25','127.0.0.1'; \"started=$($p.Id)\"" } else { "sleep 25 & echo started=$!" };
         let out = bash(&ctx, &json!({"command": cmd})).await.unwrap();
@@ -442,7 +486,7 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn commands_for_bash_run_in_windows_powershell() {
-        let (ctx, dir) = test_ctx("bashisms");
+        let (ctx, dir) = ctx("bashisms");
         let run = |cmd: &'static str| {
             let (ctx, input) = (&ctx, json!({"command": cmd}));
             async move { (cmd, bash(ctx, &input).await.unwrap()) }
@@ -477,7 +521,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_a_command_kills_what_it_started() {
-        let (ctx, dir) = test_ctx("drop");
+        let (ctx, dir) = ctx("drop");
         let mark = dir.join("mark.txt");
         // The grandchild writes the file only if it outlives the drop.
         let cmd = if cfg!(windows) {
@@ -499,7 +543,7 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn exit_codes_and_pipes_of_powershell() {
-        let (ctx, dir) = test_ctx("powershell");
+        let (ctx, dir) = ctx("powershell");
         let run = |cmd: &str| {
             let (ctx, input) = (&ctx, json!({"command": cmd}));
             async move { bash(ctx, &input).await.unwrap() }

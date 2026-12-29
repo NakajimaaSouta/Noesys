@@ -43,6 +43,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 #[derive(Clone, Copy, ValueEnum)]
 enum ModeArg {
+    Plan,
     Ask,
     AcceptEdits,
     Bypass,
@@ -166,6 +167,7 @@ async fn run() -> Result<()> {
     }
     if let Some(m) = cli.permission_mode {
         cfg.permissions.mode = match m {
+            ModeArg::Plan => PermissionMode::Plan,
             ModeArg::Ask => PermissionMode::Ask,
             ModeArg::AcceptEdits => PermissionMode::AcceptEdits,
             ModeArg::Bypass => PermissionMode::Bypass,

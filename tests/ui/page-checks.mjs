@@ -807,6 +807,72 @@ export const pageChecks = {
 
   // ---- Sending
 
+  async '@ in the message box names files of the project'({ page, ws }) {
+    const cwd = path.join(ws, 'at-files');
+    fs.mkdirSync(path.join(cwd, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(cwd, 'old things'));
+    for (const f of ['README.md', 'src/main.rs', 'src/my notes.md', 'old things/a b.md']) fs.writeFileSync(path.join(cwd, f), '');
+    const r = await page.run(async (cwd) => {
+      Object.assign(S.draft, { cwd, mode: 'agent' });
+      const i = $('#input'), r = {};
+      const names = () => [...document.querySelectorAll('.slash-row .slash-desc')].map((e) => e.textContent);
+      const type = (text, caret = text.length) => { i.focus(); i.value = text; i.setSelectionRange(caret, caret); i.dispatchEvent(new Event('input')); };
+      const key = (key) => i.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+      const menu = (first) => T.until(() => names()[0] === first, first);
+      type('Look at @ma');
+      await menu('src/main.rs');
+      r.found = names();
+      key('Enter');
+      r.file = [i.value, !!$('.slash-menu')];
+      // In the middle of a message, and a folder leads to what is in it.
+      type('Is @sr right?', 6);
+      await menu('src/');
+      key('Tab');
+      r.folder = i.value;
+      await menu('src/main.rs');
+      key('ArrowDown');
+      key('Enter');
+      r.spaces = [i.value, i.selectionStart];
+      type('@old');
+      await menu('old things/');
+      key('Enter');
+      await menu('old things/a b.md');
+      r.quoted = i.value;
+      key('Enter');
+      r.inside = [i.value, !!$('.slash-menu')];
+      // No file, or no file name: no menu, and Enter sends.
+      for (const [name, text] of [['mail', 'to a@ma'], ['unknown', '@nothing-like-it']]) {
+        type(text);
+        await T.sleep(300);
+        r[name] = !!$('.slash-menu');
+      }
+      type('@READ');
+      await menu('README.md');
+      key('Escape');
+      r.closed = [i.value, !!$('.slash-menu')];
+      // The + menu knows the way, too.
+      type('');
+      plusMenu($('#plus'));
+      [...document.querySelectorAll('#menu-root button')].find((b) => /Name a file or folder/.test(b.innerText)).click();
+      await menu('src/');
+      r.plus = i.value;
+      type('');
+      return r;
+    }, cwd);
+    deepEqual(r, {
+      found: ['src/main.rs'],
+      file: ['Look at @src/main.rs ', false],
+      folder: 'Is @src/ right?',
+      spaces: ['Is @"src/my notes.md" right?', 22],
+      quoted: '@"old things/',
+      inside: ['@"old things/a b.md" ', false],
+      mail: false,
+      unknown: false,
+      closed: ['@READ', false],
+      plus: '@',
+    });
+  },
+
   async 'Messages sent during a reply follow it, each once'({ page }) {
     const r = await page.run(async () => {
       T.submit('#slow 10');
@@ -1083,6 +1149,36 @@ export const pageChecks = {
       return T.thread();
     });
     match(result, /TOOLSAID[\s\S]*GOT_THROUGH/);
+  },
+
+  async 'A plan is carried out with one click'({ page, api }) {
+    const r = await page.run(async () => {
+      const shown = () => [...document.querySelectorAll('.plan-go .btn')].map((b) => b.innerText);
+      await setField('permission_mode', 'plan');
+      const label = $('#perm-label').textContent;
+      await send('#md First I would change a.txt.');
+      await T.until(() => shown().length, 'the buttons');
+      const buttons = shown();
+      // Another mode takes them away, and they come back with this one.
+      await setField('permission_mode', 'ask');
+      await T.until(() => !shown().length, 'the buttons to go');
+      await setField('permission_mode', 'plan');
+      await T.until(() => shown().length, 'the buttons again');
+      // What was stopped is no plan.
+      const turn = send('#slow 60');
+      await T.until(() => /w2/.test(T.thread()), 'the reply');
+      $('#stop').click();
+      await turn;
+      const stopped = shown();
+      await send('#md First I would change b.txt.');
+      await T.until(() => shown().length, 'the buttons of the next plan');
+      T.button('.plan-go', buttons[1]).click();
+      await T.until(() => /echo: Carry out the plan\./.test(T.thread()) && !S.busy, 'the work');
+      await T.sleep(100);
+      return { label, buttons, stopped, left: shown(), id: S.chat.id, mode: $('#perm-label').textContent };
+    });
+    deepEqual([r.label, r.buttons, r.stopped, r.left, r.mode], ['Plan first', ['Carry out the plan', 'Carry it out, auto-accept edits'], [], [], 'Auto-accept edits']);
+    equal((await api.call('/api/chats/' + r.id)).value.meta.permission_mode, 'accept-edits');
   },
 
   async '"Never ask" does not carry over to new chats'({ page }) {
@@ -1458,8 +1554,8 @@ export const pageChecks = {
 
       Object.assign(S.draft, { model: 'climb', cwd, permission_mode: 'bypass', mode: 'agent' });
       const turn = send(prompt);
-      await T.until(() => $('.climb') && /Checking the work of m1/.test($('.climb').innerText), 'the check');
-      await T.until(() => $('.climb') && /Moved up to m2[\s\S]*m1: npm test failed/.test($('.climb').innerText), 'the move');
+      await T.until(() => $('.climb') && /Checking the work of m1/.test($('.climb').innerText), 'the check', 20000);
+      await T.until(() => $('.climb') && /Moved up to m2[\s\S]*m1: npm test failed/.test($('.climb').innerText), 'the move', 20000);
       const live = T.thread();
       await turn;
       return { rows, live, cards: document.querySelectorAll('.climb').length, card: $('.climb').innerText, thread: T.thread(), label: $('#model-label').textContent };

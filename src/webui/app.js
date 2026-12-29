@@ -588,6 +588,7 @@ function current() {
 }
 
 const PERM_MODES = [
+  ['plan', 'Plan first', 'Only reads, and writes a plan. You start the work'],
   ['ask', 'Ask before changes', 'Asks before editing files or running commands'],
   ['accept-edits', 'Auto-accept edits', 'Edits files freely, asks before commands'],
   ['bypass', 'Never ask', 'Acts without asking; use only in a sandbox'],
@@ -954,7 +955,7 @@ function renderHeader() {
   $('#cwd-btn').title = 'Working folder: ' + cwd + ' (click to change)';
   refreshWorkspace(cwd);
   renderStatus();
-  const pm = PERM_MODES.find((p) => p[0] === (c.permission_mode || 'ask')) || PERM_MODES[0];
+  const pm = PERM_MODES.find((p) => p[0] === c.permission_mode) || PERM_MODES.find((p) => p[0] === 'ask');
   $('#perm-label').textContent = pm[1];
   $('#perm-btn').title = pm[2] + ' (click to change)';
   $('#perm-btn').classList.toggle('warn', pm[0] === 'bypass');
@@ -1051,7 +1052,15 @@ function plusMenu(anchor) {
     autoGrow();
     updateSlash();
   } });
-  if (current().mode === 'agent') entries.push({ sep: true }, { label: 'Change working folder…', icon: ICON.folder, run: () => $('#cwd-btn').click() });
+  if (current().mode === 'agent') entries.push({ label: 'Name a file or folder', sub: 'Or type @ in the message box', icon: ICON.file, run: () => {
+    const i = $('#input'), before = i.value.slice(0, i.selectionStart), rest = i.value.slice(i.selectionEnd);
+    const start = before + (/(^|\s)$/.test(before) ? '@' : ' @');
+    i.value = start + rest;
+    i.focus();
+    i.setSelectionRange(start.length, start.length);
+    autoGrow();
+    updateMenu();
+  } }, { sep: true }, { label: 'Change working folder…', icon: ICON.folder, run: () => $('#cwd-btn').click() });
   menu(anchor, entries, { above: true });
 }
 
@@ -1086,6 +1095,7 @@ async function setField(field, value) {
     renderHeader();
   }
   if (!S.items.length && (field === 'mode' || field === 'model' || field === 'cwd')) renderThread();
+  else if (field === 'permission_mode' || field === 'mode') scheduleRender(true); // the button below a plan
 }
 
 /// The default model was changed: new chats start with it, also in this tab.
@@ -1595,6 +1605,8 @@ function renderAssistant(item, isLast) {
     if (item.climb && !item.climb.model) body.append(renderClimb(item.climb));
     for (const c of item.changes || []) body.append(...[renderChanges(c, item), c.proof && renderProof(c)].filter(Boolean));
     const text = item.parts.filter((p) => p.type === 'text').map((p) => p.text).join('\n\n');
+    // After "Stopped." or an error there is no plan.
+    if (isLast && !S.busy && planning() && lastPart && lastPart.type === 'text') body.append(planButtons());
     body.append(h('div', { class: 'actions' },
       text ? h('button', { title: 'Copy', html: ICON.copy, onclick: (e) => copyText(text, e.currentTarget) }) : null,
       isLast && !S.busy && canRegenerate() ? h('button', { title: 'Regenerate', html: ICON.redo, onclick: regenerate }) : null,
@@ -1602,6 +1614,21 @@ function renderAssistant(item, isLast) {
       item.tps > 0 && S.ui.show_usage !== false ? h('span', { class: 'msg-speed', title: 'Tokens per second' }, `${item.tps.toFixed(1)} tok/s`) : null));
   }
   return h('div', { class: 'msg assistant', role: 'group', 'aria-label': 'Reply' }, body);
+}
+
+const planning = () => current().permission_mode === 'plan' && current().mode === 'agent';
+
+/// Below a plan: start the work, with the approvals that the user chooses for it.
+function planButtons() {
+  const start = async (mode) => {
+    const id = S.chat && S.chat.id;
+    await setField('permission_mode', mode);
+    // It wasn't saved, or another chat was opened meanwhile.
+    if (S.chat && S.chat.id === id && S.chat.permission_mode === mode) send('Carry out the plan.');
+  };
+  return h('div', { class: 'plan-go' },
+    h('button', { type: 'button', class: 'btn primary', title: 'The agent asks before it edits files or runs commands', onclick: () => start('ask') }, 'Carry out the plan'),
+    h('button', { type: 'button', class: 'btn', title: 'The agent asks only before it runs commands', onclick: () => start('accept-edits') }, 'Carry it out, auto-accept edits'));
 }
 
 /// The pages that are no chat: they have no message box.
@@ -2740,7 +2767,7 @@ function generalTab(el, m) {
   };
   advBtn.onclick = () => { showAdv = !showAdv; drawAdv(); };
   drawAdv();
-  const perm = selectEl('ask', [['ask', 'Ask before changes'], ['accept-edits', 'Auto-accept edits'], ['bypass', 'Never ask']], () => {});
+  const perm = selectEl('ask', PERM_MODES.map(([v, label]) => [v, label]), () => {});
   perm.disabled = true; // until the real value is known, so that Save can't replace it
   api('/api/settings').then((s) => { perm.value = s.permission_mode; perm.disabled = false; }, (e) => toast(e.message, true));
 
@@ -3707,41 +3734,89 @@ async function loadSkills(force = false) {
 
 const SKILL_SOURCE = { user: 'Yours', claude: 'Claude', project: 'This folder' };
 
-// --- the / menu above the message box
+// --- the menu above the message box: skills with /, files with @
 
-const slash = { el: null, rows: [], hl: 0 };
+/// `asked` counts the questions, so that an old answer doesn't open the menu again.
+const slash = { el: null, rows: [], hl: 0, asked: 0 };
+
+function openSlash(title, hint) {
+  if (!slash.el) {
+    slash.el = h('div', { class: 'slash-menu', role: 'listbox' });
+    slash.el.onmousedown = (e) => e.preventDefault(); // keep focus in the message box
+    $('#composer').append(slash.el);
+  }
+  slash.el.setAttribute('aria-label', title);
+  slash.el.innerHTML = '';
+  slash.el.append(h('div', { class: 'slash-head' }, h('span', {}, title), h('span', { class: 'kbd-hint' }, `↑↓ to choose · Enter to ${hint} · Esc to close`)));
+}
 
 function closeSlash() {
+  slash.asked++;
   if (slash.el) slash.el.remove();
   slash.el = null;
   slash.rows = [];
 }
 
+function updateMenu() {
+  const word = fileWord();
+  if (word) updateFiles(word); else updateSlash();
+}
+
+/// The word with an @ that the caret is at the end of: where it starts, and what follows the @.
+/// A path with spaces is in quotes.
+function fileWord() {
+  const input = $('#input'), before = input.value.slice(0, input.selectionStart);
+  const m = /(?:^|[\s(])(@(?:"([^"\n]*)|([^\s@"]*)))$/.exec(before);
+  return m && current().mode === 'agent' && !S.imageMode ? { at: before.length - m[1].length, q: m[2] ?? m[3] } : null;
+}
+
+async function updateFiles(word) {
+  const asked = ++slash.asked;
+  let files = [];
+  try { ({ files } = await api(`/api/files?path=${encodeURIComponent(workspaceCwd())}&q=${encodeURIComponent(word.q)}`)); } catch { /* then there is nothing to choose */ }
+  if (asked !== slash.asked) return; // typed on meanwhile
+  if (!files.length) { closeSlash(); return; }
+  openSlash('Files', 'insert');
+  slash.rows = files.map((file) => {
+    const folder = file.endsWith('/');
+    return h('button', { type: 'button', class: 'slash-row', role: 'option', onclick: () => chooseFile(file) },
+      h('span', { class: 'slash-icon', html: folder ? ICON.folder : ICON.file }),
+      h('span', { class: 'slash-txt' }, h('span', { class: 'slash-name' }, baseName(file) + (folder ? '/' : '')), h('span', { class: 'slash-desc' }, file)));
+  });
+  slash.el.append(...slash.rows);
+  slash.hl = 0;
+  markSlash();
+}
+
+function chooseFile(file) {
+  const input = $('#input'), word = fileWord();
+  if (!word) { closeSlash(); return; }
+  const folder = file.endsWith('/'), rest = input.value.slice(input.selectionStart);
+  const quote = /\s/.test(file) ? '"' : '';
+  const before = input.value.slice(0, word.at) + '@' + quote + file + (folder ? '' : quote + ' ');
+  input.value = before + (folder ? rest : rest.replace(/^ /, ''));
+  autoGrow();
+  input.focus();
+  input.setSelectionRange(before.length, before.length);
+  if (folder) updateMenu(); else closeSlash(); // a folder: go on with what is in it
+}
+
 async function updateSlash() {
+  const asked = ++slash.asked;
   const v = $('#input').value;
   // The menu is for the first word, while the caret is in it.
   const m = /^\/([\w.\-]*)(?=\s|$)/.exec(v);
   if (!m || S.imageMode || $('#input').selectionStart > m[0].length) { closeSlash(); return; }
   const list = await loadSkills();
-  if ($('#input').value !== v) return; // typed on meanwhile
+  if (asked !== slash.asked || $('#input').value !== v) return; // typed on meanwhile
   const needle = m[1].toLowerCase();
   const shown = list.filter((s) => s.enabled && (!needle || s.name.toLowerCase().includes(needle) || s.description.toLowerCase().includes(needle)))
     .sort((a, b) => (b.name.toLowerCase().startsWith(needle) - a.name.toLowerCase().startsWith(needle)) || a.name.localeCompare(b.name));
-  if (!slash.el) {
-    slash.el = h('div', { class: 'slash-menu', role: 'listbox', 'aria-label': 'Skills' });
-    slash.el.onmousedown = (e) => e.preventDefault(); // keep focus in the message box
-    $('#composer').append(slash.el);
-  }
-  slash.el.innerHTML = '';
-  slash.el.append(h('div', { class: 'slash-head' }, h('span', {}, 'Skills'), h('span', { class: 'kbd-hint' }, '↑↓ to choose · Enter to use · Esc to close')));
-  slash.rows = shown.map((s) => {
-    const b = h('button', { type: 'button', class: 'slash-row', role: 'option', onclick: () => chooseSlash(s.name) },
-      h('span', { class: 'slash-icon', html: ICON.bolt }),
-      h('span', { class: 'slash-txt' }, h('span', { class: 'slash-name' }, '/' + s.name), h('span', { class: 'slash-desc' }, s.description || 'No description')),
-      h('span', { class: 'slash-src' }, SKILL_SOURCE[s.source] || s.source));
-    b.dataset.name = s.name;
-    return b;
-  });
+  openSlash('Skills', 'use');
+  slash.rows = shown.map((s) => h('button', { type: 'button', class: 'slash-row', role: 'option', onclick: () => chooseSlash(s.name) },
+    h('span', { class: 'slash-icon', html: ICON.bolt }),
+    h('span', { class: 'slash-txt' }, h('span', { class: 'slash-name' }, '/' + s.name), h('span', { class: 'slash-desc' }, s.description || 'No description')),
+    h('span', { class: 'slash-src' }, SKILL_SOURCE[s.source] || s.source)));
   if (slash.rows.length) slash.el.append(...slash.rows);
   else if (!list.length && skillCache.error) slash.el.append(h('div', { class: 'slash-empty' }, 'Could not load skills: ' + skillCache.error + ' ',
     h('button', { type: 'button', class: 'link-btn', onclick: () => { skillCache.at = 0; updateSlash(); } }, 'Retry')));
@@ -3764,14 +3839,14 @@ function chooseSlash(name) {
   input.setSelectionRange(input.value.length, input.value.length);
 }
 
-/// Keys for the / menu; true when the key was used.
+/// Keys for the menu; true when the key was used.
 function slashKey(e) {
   if (!slash.el) return false;
   if (e.key === 'Escape') { closeSlash(); return true; }
   if (!slash.rows.length) return false;
   if (e.key === 'ArrowDown') { slash.hl = (slash.hl + 1) % slash.rows.length; markSlash(); return true; }
   if (e.key === 'ArrowUp') { slash.hl = (slash.hl - 1 + slash.rows.length) % slash.rows.length; markSlash(); return true; }
-  if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') { chooseSlash(slash.rows[slash.hl].dataset.name); return true; }
+  if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') { slash.rows[slash.hl].click(); return true; }
   return false;
 }
 
@@ -4287,7 +4362,7 @@ function bind() {
   $('#chat-menu').onclick = (e) => S.chat && chatMenu(e.currentTarget, S.chat);
 
   const input = $('#input');
-  input.oninput = () => { autoGrow(); updateSlash(); };
+  input.oninput = () => { autoGrow(); updateMenu(); };
   input.addEventListener('blur', () => setTimeout(() => { if (document.activeElement !== input) closeSlash(); }, 150));
   input.onkeydown = (e) => {
     if (!e.isComposing && slashKey(e)) { e.preventDefault(); e.stopPropagation(); return; }

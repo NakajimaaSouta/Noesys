@@ -9,10 +9,12 @@ mod powershell;
 mod repair;
 pub mod search;
 mod shell;
+mod syntax;
 mod web;
 mod webaudit;
 
-pub use repair::{mend_json, repair};
+pub use fs::listing;
+pub use repair::{knows, mend_json, repair};
 pub use shell::{kill_all, run_exact, ProcessTree};
 
 use crate::checkpoint::Checkpoint;
@@ -227,7 +229,7 @@ pub fn specs(sub_agent: bool, search: &search::SearchConfig) -> Vec<ToolSpec> {
             "List a directory's entries (directories end with /).",
             json!({"type":"object","properties":{"path":{"type":"string"}},"additionalProperties":false})),
         spec("Bash",
-            &format!("Run a shell command in the working directory and return stdout, stderr and the exit code. {} Use for builds, tests, git and package managers - not for reading or searching files (use Read/Grep/Glob). Every call starts a new shell in the working directory: a `cd` or a variable is gone in the next one. Nothing can be typed in, so use the flags that answer questions (--yes). Default timeout 120000 ms, max 600000. Start what doesn't end by itself, like a server or a watcher, with background: true.", shell_notes()),
+            &format!("Run a shell command in the working directory and return stdout, stderr and the exit code. {} Use for builds, tests, git and package managers - not for reading or searching files (use Read/Grep/Glob). Every call starts a new shell in the working directory: a `cd` or a variable is gone in the next one. Nothing can be typed in, so use the flags that answer questions (--yes). After timeout_ms (default 120000, max 600000) it goes on in the background. Start what doesn't end by itself, like a server or a watcher, with background: true.", shell_notes()),
             json!({"type":"object","properties":{
                 "command":{"type":"string"},
                 "description":{"type":"string","description":"5-10 word summary of what the command does"},
@@ -397,6 +399,7 @@ pub async fn execute(ctx: &Arc<ToolCtx>, name: &str, input: &Value, sink: &Sink)
     if let Decision::Deny(reason) = ctx.perms.check(&action, sink, &ctx.cancel).await {
         return ToolOutput::err(reason);
     }
+    let written = path.as_deref().filter(|_| matches!(name, "Write" | "Edit")).and_then(syntax::Checked::new);
     let result = match name {
         "Read" if path.as_deref().is_some_and(crate::documents::is_document) => fs::read_document(ctx, input).await,
         "Read" => fs::read(ctx, input),
@@ -427,6 +430,9 @@ pub async fn execute(ctx: &Arc<ToolCtx>, name: &str, input: &Value, sink: &Sink)
         other => Err(anyhow::anyhow!("unknown tool `{other}`")),
     };
     let mut out = result.unwrap_or_else(|e| ToolOutput::err(format!("{e:#}")));
+    if let Some(written) = written.filter(|_| !out.is_error) {
+        out.content.push_str(&written.note().await.unwrap_or_default());
+    }
     // Read ends with a whole line, and says how to go on.
     if name != "Read" {
         out.content = clip(&out.content, ctx.at_once(usize::MAX));

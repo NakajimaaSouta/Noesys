@@ -770,6 +770,7 @@ button.pl-row:hover, .pl-head:hover { background: var(--bg-3); }
 .slash-name { font-family: var(--mono); font-size: 13px; font-weight: 600; }
 .slash-desc { font-size: 12px; color: var(--text-3); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .slash-src { flex: none; font-size: 11px; color: var(--text-3); }
+.plan-go { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 6px; }
 .slash-empty { padding: 10px; font-size: 13px; color: var(--text-3); }
 .link-btn { color: var(--accent); font: inherit; padding: 0; }
 .link-btn:hover { text-decoration: underline; }

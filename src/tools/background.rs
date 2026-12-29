@@ -1,4 +1,5 @@
-//! Commands that run on while the model works: servers, watchers, long builds.
+//! Commands that run on while the model works: servers, watchers, long builds, and what
+//! takes longer than the model meant to wait.
 //!
 //! They belong to their chat. They end when it is deleted, when Noesys closes, or when the
 //! model or the user stops them. A Stop of the reply leaves them alone: the user may be
@@ -6,6 +7,8 @@
 
 use super::shell::{self, ProcessTree};
 use super::{clip, ToolCtx, ToolOutput};
+use crate::changes;
+use crate::checkpoint::Checkpoint;
 use anyhow::{anyhow, bail, Result};
 use serde::Serialize;
 use serde_json::Value;
@@ -13,7 +16,9 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::Child;
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
 /// Output kept of each command: its end.
 const KEEP: usize = 256 * 1024;
@@ -50,7 +55,7 @@ enum State {
 
 /// What a command printed, and how much of it the model has seen.
 #[derive(Default)]
-struct Log {
+pub(super) struct Log {
     kept: VecDeque<u8>,
     /// Bytes printed in all, and how many of those the model has got.
     total: u64,
@@ -59,7 +64,7 @@ struct Log {
 }
 
 impl Log {
-    fn push(&mut self, data: &[u8]) {
+    pub fn push(&mut self, data: &[u8]) {
         self.kept.extend(data);
         let over = self.kept.len().saturating_sub(KEEP);
         self.kept.drain(..over);
@@ -117,7 +122,7 @@ pub struct View {
     pub output: String,
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -160,6 +165,10 @@ impl Job {
         self.state() == State::Running && self.stop.take().is_some_and(|stop| stop.send(()).is_ok())
     }
 
+    fn runs(&self) -> bool {
+        self.state() == State::Running
+    }
+
     fn line(&self) -> String {
         format!("{} (`{}`, {})", self.id, title(&self.command), self.status())
     }
@@ -178,6 +187,18 @@ async fn over(state: Arc<Mutex<State>>, most: Duration) {
 impl Background {
     fn jobs(&self) -> MutexGuard<'_, Vec<Job>> {
         lock(&self.jobs)
+    }
+
+    /// Puts a command on the list. Returns its number, and what it has printed until now.
+    fn add(&self, mut job: Job) -> (u32, ToolOutput) {
+        let mut jobs = self.jobs();
+        let id = jobs.last().map_or(0, |j| j.id) + 1;
+        job.id = id;
+        let out = look(&mut job);
+        let mut old = jobs.iter().filter(|j| !j.runs()).count().saturating_sub(MAX_ENDED);
+        jobs.retain(|j| j.runs() || old == 0 || { old -= 1; false });
+        jobs.push(job);
+        (id, out)
     }
 
     pub fn list(&self) -> Vec<View> {
@@ -256,12 +277,29 @@ fn follow(mut pipe: impl AsyncRead + Unpin + Send + 'static, log: &Arc<Mutex<Log
     })
 }
 
+/// What was there when a command began.
+pub(super) struct Begun {
+    command: String,
+    at: Instant,
+    pub folder: Option<Arc<Checkpoint>>,
+    /// The reply it belongs to, and what the files looked like that it has changed.
+    pub reply: Option<(String, changes::State)>,
+}
+
+impl Begun {
+    pub async fn now(ctx: &ToolCtx, command: &str) -> Begun {
+        let folder = ctx.before_command().await;
+        let reply = ctx.changes.lock().unwrap().as_ref().map(|r| (r.id().to_string(), r.state()));
+        Begun { command: command.to_string(), at: Instant::now(), folder, reply }
+    }
+}
+
 /// The Bash tool with `background`.
 pub async fn start(ctx: &Arc<ToolCtx>, input: &Value) -> Result<ToolOutput> {
     let cmd = input["command"].as_str().ok_or_else(|| anyhow!("missing `command`"))?;
     {
         let jobs = ctx.background.jobs();
-        let running = || jobs.iter().filter(|j| j.state() == State::Running);
+        let running = || jobs.iter().filter(|j| j.runs());
         if let Some(same) = running().find(|j| j.command == cmd) {
             bail!("this command is already running in the background as number {} (for {}). Read its output with BashOutput; to start it again, stop it first (BashOutput with stop: true)", same.id, time(same.seconds()));
         }
@@ -269,16 +307,59 @@ pub async fn start(ctx: &Arc<ToolCtx>, input: &Value) -> Result<ToolOutput> {
             bail!("{MAX_RUNNING} background commands are running already. Stop those that are no longer needed (BashOutput with stop: true): {}", running().map(Job::line).collect::<Vec<_>>().join(", "));
         }
     }
-    let folder = ctx.before_command().await;
-    // The reply it belongs to, and for a check what the files looked like.
-    let reply = ctx.changes.lock().unwrap().as_ref().map(|r| (r.id().to_string(), r.state()));
+    let begun = Begun::now(ctx, cmd).await;
+    let folder = begun.folder.clone();
     let mut child = shell::spawn(&shell::real_result(&shell::fitted(cmd)), &ctx.cwd, &ctx.config.env)?;
-    let mut tree = ProcessTree::new(child.id());
-    let (state, ended, log) = (Arc::new(Mutex::new(State::Running)), Arc::new(Mutex::new(None)), Arc::new(Mutex::new(Log::default())));
+    let tree = ProcessTree::new(child.id());
+    let log = Arc::default();
     let pipes = [child.stdout.take().map(|p| follow(p, &log)), child.stderr.take().map(|p| follow(p, &log))];
+    // Until it is in the list, a Stop of the reply ends it: nobody has its number yet.
+    let job = watch(ctx, begun, tree, child, pipes.into_iter().flatten().collect(), log);
+    while job.runs() && job.started.elapsed() < FIRST_LOOK {
+        if lock(&job.log).last.is_some_and(|t| t.elapsed() > SETTLED) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // What it did until now. The rest is looked for when it ends; not at the end of the
+    // reply, because by then the user can have changed files too.
+    ctx.after_command(folder).await;
+    let running = job.runs();
+    let (id, out) = ctx.background.add(job);
+    Ok(if running {
+        ToolOutput::ok(format!("Started in the background as number {id}. BashOutput with id {id} shows what it prints from now on, and stops it.\n{}", out.content))
+    } else {
+        out
+    })
+}
+
+/// Is there room for one more?
+pub(super) fn has_room(ctx: &ToolCtx) -> bool {
+    ctx.background.jobs().iter().filter(|j| j.runs()).count() < MAX_RUNNING
+}
+
+/// A command that takes longer than the model meant to wait goes on here.
+pub(super) async fn adopt(ctx: &Arc<ToolCtx>, begun: Begun, running: shell::Running) -> ToolOutput {
+    let folder = begun.folder.clone();
+    let log = Arc::default();
+    running.onward(&log);
+    let job = watch(ctx, begun, running.tree, running.child, running.pipes.into(), log);
+    ctx.after_command(folder).await;
+    let (id, out) = ctx.background.add(job);
+    ToolOutput::ok(format!(
+        "{}\nIt takes longer than timeout_ms, so it goes on in the background as number {id}. BashOutput with id {id} and wait_ms waits \
+         for it to end. If it hangs, or doesn't end by itself and isn't needed, stop it (stop: true).",
+        out.content
+    ))
+}
+
+/// Look after a running command until it ends or is stopped.
+fn watch(ctx: &Arc<ToolCtx>, begun: Begun, mut tree: ProcessTree, mut child: Child, pipes: Vec<JoinHandle<()>>, log: Arc<Mutex<Log>>) -> Job {
+    let Begun { command, at, folder, reply } = begun;
+    let (state, ended) = (Arc::new(Mutex::new(State::Running)), Arc::new(Mutex::new(None)));
     let (stop, stopped) = oneshot::channel::<()>();
     let (state_in, ended_in, log_in) = (state.clone(), ended.clone(), log.clone());
-    let (ctx_in, folder_in, cmd_in) = (Arc::downgrade(ctx), folder.clone(), cmd.to_string());
+    let (ctx, cmd) = (Arc::downgrade(ctx), command.clone());
     tokio::spawn(async move {
         let end = tokio::select! {
             r = child.wait() => {
@@ -295,48 +376,24 @@ pub async fn start(ctx: &Arc<ToolCtx>, input: &Value) -> Result<ToolOutput> {
         };
         *lock(&ended_in) = Some(Instant::now());
         // The last lines, which often say why.
-        let _ = tokio::time::timeout(Duration::from_secs(1), futures_util::future::join_all(pipes.into_iter().flatten())).await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), futures_util::future::join_all(pipes)).await;
         // As long as the same reply runs, its changes and what it showed count like those
         // of any command.
-        if let (Some(ctx), Some((reply, before))) = (ctx_in.upgrade(), reply) {
+        if let (Some(ctx), Some((reply, before))) = (ctx.upgrade(), reply) {
             let same = |ctx: &ToolCtx| ctx.changes.lock().unwrap().as_ref().is_some_and(|r| r.id() == reply);
             if same(&ctx) {
-                ctx.after_command(folder_in).await;
+                ctx.after_command(folder).await;
             }
-            if let (State::Ended(code), true, true) = (end, crate::proof::is_check(&cmd_in), same(&ctx)) {
+            if let (State::Ended(code), true, true) = (end, crate::proof::is_check(&cmd), same(&ctx)) {
                 let printed = lock(&log_in).end(KEEP).0;
                 if let Some(r) = ctx.changes.lock().unwrap().as_mut() {
-                    r.add_runs(crate::proof::runs(&cmd_in, Some(code), &printed), before, &printed);
+                    r.add_runs(crate::proof::runs(&cmd, Some(code), &printed), before, &printed);
                 }
             }
         }
         *lock(&state_in) = end;
     });
-    // Until it is in the list, a Stop of the reply ends it: nobody has its number yet.
-    let mut job = Job { id: 0, command: cmd.to_string(), started: Instant::now(), ended, state, log, told: false, by_user: false, stop: Some(stop) };
-    while job.state() == State::Running && job.started.elapsed() < FIRST_LOOK {
-        if lock(&job.log).last.is_some_and(|t| t.elapsed() > SETTLED) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    // What it did until now. The rest is looked for when it ends; not at the end of the
-    // reply, because by then the user can have changed files too.
-    ctx.after_command(folder).await;
-    let mut jobs = ctx.background.jobs();
-    job.id = jobs.last().map_or(0, |j| j.id) + 1;
-    let out = look(&mut job);
-    let ended = jobs.iter().filter(|j| j.state() != State::Running).count();
-    let mut old = ended.saturating_sub(MAX_ENDED);
-    jobs.retain(|j| j.state() == State::Running || old == 0 || { old -= 1; false });
-    let id = job.id;
-    let running = job.state() == State::Running;
-    jobs.push(job);
-    Ok(if running {
-        ToolOutput::ok(format!("Started in the background as number {id}. BashOutput with id {id} shows what it prints from now on, and stops it.\n{}", out.content))
-    } else {
-        out
-    })
+    Job { id: 0, command, started: at, ended, state, log, told: false, by_user: false, stop: Some(stop) }
 }
 
 /// What `job` has printed since the last look, and how it is doing.
@@ -464,6 +521,36 @@ mod tests {
         assert!(ctx.background.news().is_none(), "only once");
         let state = ctx.changes.lock().unwrap().as_ref().unwrap().state();
         assert!(state.iter().any(|(p, now)| p.ends_with("made.txt") && now.is_some()), "{state:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_command_that_takes_longer_goes_on_here() {
+        let (ctx, dir) = ctx("bg-slow");
+        *ctx.changes.lock().unwrap() = Some(changes::Recorder::new(&dir.join("chat")));
+        let mut slow = waiting();
+        slow["background"] = false.into();
+        // Long enough for a shell to start on a busy computer.
+        slow["timeout_ms"] = 6_000.into();
+        let out = shell::bash(&ctx, &slow).await.unwrap();
+        assert!(!out.is_error && out.content.starts_with("first\n[running for") && out.content.contains("goes on in the background as number 1"), "{}", out.content);
+        assert!(ctx.background.list()[0].seconds >= 6, "counted from its start");
+        std::fs::write(dir.join("go"), "").unwrap();
+        let out = output(&ctx, &json!({"id": 1, "wait_ms": 20_000})).await.unwrap();
+        assert!(out.is_error && out.content.starts_with("last\n[ended after") && out.content.ends_with("exit code 3]"), "{}", out.content);
+        assert_eq!(ctx.background.list()[0].output, "first\nlast\n");
+        let state = ctx.changes.lock().unwrap().as_ref().unwrap().state();
+        assert!(state.iter().any(|(p, now)| p.ends_with("made.txt") && now.is_some()), "Revert knows what it wrote: {state:?}");
+        // Without room for one more it ends, as nobody could look after it.
+        for _ in 0..MAX_RUNNING {
+            let (stop, _) = oneshot::channel();
+            let job = Job { id: 0, command: "x".into(), started: Instant::now(), ended: Arc::default(), state: Arc::new(Mutex::new(State::Running)), log: Arc::default(), told: false, by_user: false, stop: Some(stop) };
+            ctx.background.add(job);
+        }
+        let _ = std::fs::remove_file(dir.join("go"));
+        slow["timeout_ms"] = 1_000.into();
+        let out = shell::bash(&ctx, &slow).await.unwrap();
+        assert!(out.is_error && out.content.contains("timed out after 1000 ms and was killed"), "{}", out.content);
         let _ = std::fs::remove_dir_all(dir);
     }
 

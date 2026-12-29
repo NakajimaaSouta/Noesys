@@ -6,6 +6,7 @@ pub(crate) mod needs;
 pub mod openai;
 pub mod refusal;
 pub(crate) mod sse;
+mod written;
 
 use crate::config::{ProviderConfig, ProviderKind};
 use crate::types::{Completion, OnEvent, Request};

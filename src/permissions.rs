@@ -9,6 +9,7 @@
 
 use crate::agent::{AgentEvent, Sink};
 use crate::config::{plain_path, PermissionMode, PermissionsConfig};
+use crate::team::Access;
 use crate::ui;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -23,6 +24,9 @@ pub enum Class {
     Edit,
     Exec,
 }
+
+/// Why the mode `Plan` stops a call, for the model.
+pub const ONLY_A_PLAN: &str = "the user wants to see a plan first, so nothing can be changed or run yet. Go on with reading, then write the plan";
 
 pub fn class_of(tool: &str) -> Class {
     match tool {
@@ -322,6 +326,7 @@ fn grant_folder(tool: &str, real: &Path) -> PathBuf {
 
 pub fn parse_mode(s: &str) -> Option<PermissionMode> {
     match s {
+        "plan" => Some(PermissionMode::Plan),
         "ask" => Some(PermissionMode::Ask),
         "accept-edits" => Some(PermissionMode::AcceptEdits),
         "bypass" => Some(PermissionMode::Bypass),
@@ -331,6 +336,7 @@ pub fn parse_mode(s: &str) -> Option<PermissionMode> {
 
 pub fn mode_name(m: &PermissionMode) -> &'static str {
     match m {
+        PermissionMode::Plan => "plan",
         PermissionMode::Ask => "ask",
         PermissionMode::AcceptEdits => "accept-edits",
         PermissionMode::Bypass => "bypass",
@@ -374,6 +380,11 @@ impl Permissions {
 
     pub fn set_mode(&self, m: PermissionMode) {
         *self.mode.lock().unwrap() = m;
+    }
+
+    /// Does the user want to see a plan before anything is changed?
+    pub fn planning(&self) -> bool {
+        *self.mode.lock().unwrap() == PermissionMode::Plan
     }
 
     fn granted(&self, tool: &str, guard: &Option<Guarded>) -> bool {
@@ -420,6 +431,9 @@ impl Permissions {
         }
         let class = class_of(tool);
         let mode = self.mode.lock().unwrap().clone();
+        if mode == PermissionMode::Plan && !Access::Read.allows(tool) {
+            return Decision::Deny(ONLY_A_PLAN.into());
+        }
         if mode == PermissionMode::Bypass {
             return Decision::Allow;
         }

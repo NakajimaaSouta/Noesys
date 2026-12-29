@@ -236,11 +236,28 @@ pub fn chat_system_prompt(model: &str) -> String {
     )
 }
 
-/// `helpers`: there are agents to hand work to.
-pub fn system_prompt(cwd: &Path, model: &str, sub_agent: bool, job: Option<&Member>, helpers: bool) -> String {
+/// Who work can be handed to in this chat now.
+fn helpers(ctx: &ToolCtx, role: Option<&Member>) -> Vec<Member> {
+    let mut all = team::helpers(&ctx.config, role);
+    if ctx.perms.planning() {
+        all.retain(|m| m.tools == Access::Read);
+    }
+    all
+}
+
+const PLAN_FIRST: &str = "
+# Plan first
+The user wants to see a plan before anything is changed, so for now you can only read. Find out with your tools what you \
+need to know, then end with the plan: what you will change and in which files, in which order, how you will check that it \
+works, and what is uncertain. Keep it as short as the task allows, and ask when something decisive is unclear. The user \
+starts the work when the plan is right, so don't ask whether to begin.
+";
+
+/// `helpers`: there are agents to hand work to. `plan`: nothing may be changed yet.
+pub fn system_prompt(cwd: &Path, model: &str, sub_agent: bool, job: Option<&Member>, helpers: bool, plan: bool) -> String {
     let is_git = cwd.ancestors().any(|d| d.join(".git").exists());
     let date = chrono::Local::now().format("%Y-%m-%d");
-    let access = job.map_or(Access::All, |j| j.tools);
+    let access = if plan { Access::Read } else { job.map_or(Access::All, |j| j.tools) };
     let role = if sub_agent {
         "You are a sub-agent working for a coding agent. Complete the delegated task using your tools, \
          then reply with a concise, factual report: what you found, with file paths and line numbers. \
@@ -273,6 +290,9 @@ pub fn system_prompt(cwd: &Path, model: &str, sub_agent: bool, job: Option<&Memb
         );
     }
     if !sub_agent {
+        how.push("`@path` or `@\"a path\"` in a message of the user is a file or folder of the project: look at it first.");
+    }
+    if !sub_agent && !plan {
         how.push("For multi-step work keep a task list with TodoWrite and keep it current.");
     }
     if helpers {
@@ -322,6 +342,9 @@ pub fn system_prompt(cwd: &Path, model: &str, sub_agent: bool, job: Option<&Memb
         arch = std::env::consts::ARCH,
         shell = tools::shell_name(),
     );
+    if plan && !sub_agent {
+        s.push_str(PLAN_FIRST);
+    }
     let mem = memory_files(cwd);
     if !mem.is_empty() {
         s.push_str("\n# Project instructions (memory files)\nFollow these instructions; they come from the user.\n\n");
@@ -397,8 +420,8 @@ impl Agent {
             self.system = chat_system_prompt(&model);
             self.tools = Vec::new();
         } else {
-            let helpers = if self.sub_agent { Vec::new() } else { team::helpers(&self.ctx.config, self.role.as_ref()) };
-            self.system = system_prompt(&self.ctx.cwd, &model, self.sub_agent, self.role.as_ref(), !helpers.is_empty());
+            let helpers = if self.sub_agent { Vec::new() } else { helpers(&self.ctx, self.role.as_ref()) };
+            self.system = system_prompt(&self.ctx.cwd, &model, self.sub_agent, self.role.as_ref(), !helpers.is_empty(), self.ctx.perms.planning());
             self.tools = tools::specs(self.sub_agent, &self.ctx.config.search);
             if !helpers.is_empty() {
                 self.tools.push(team::tool_spec(&helpers));
@@ -431,6 +454,10 @@ impl Agent {
         }
         if let Some(role) = &self.role {
             self.tools.retain(|t| role.tools.allows(&t.name));
+        }
+        if self.ctx.perms.planning() {
+            // The plan is in its reply; a task list would stay open until the work is done.
+            self.tools.retain(|t| Access::Read.allows(&t.name) && t.name != "TodoWrite");
         }
         let custom = self.user_system.trim();
         if !custom.is_empty() {
@@ -1131,6 +1158,8 @@ impl Agent {
                 self.emit(AgentEvent::ToolCall { id: id.clone(), name: name.clone(), summary, input: input.clone() });
                 let not_run = if cut && i + 1 == count {
                     Some("not run: your reply reached its length limit (max_tokens) in the middle of this call. The same call would be cut off again, so do it in smaller parts, for example a long file with several calls.".to_string())
+                } else if !self.chat_mode && self.ctx.perms.planning() && !Access::Read.allows(&name) {
+                    Some(crate::permissions::ONLY_A_PLAN.into())
                 } else if !self.tools.iter().any(|t| t.name == name) {
                     // A model can name tools it wasn't given (Bash in a plain chat, Agent in a sub-agent).
                     let names: Vec<&str> = self.tools.iter().take(100).map(|t| t.name.as_str()).collect();
@@ -1199,7 +1228,11 @@ impl Agent {
         if cut {
             return watch.cut(&text);
         }
-        if self.sub_agent {
+        let plan = self.ctx.perms.planning();
+        if plan && !self.sub_agent && text.lines().filter(|l| !l.trim().is_empty()).count() > 2 {
+            return None; // a plan may end with what comes next; a line or two are none yet
+        }
+        if plan || self.sub_agent {
             return watch.early(&text, &[], None, "");
         }
         let tasks = self.ctx.todos.lock().unwrap().clone();
@@ -1369,7 +1402,7 @@ pub fn run_sub_agent(ctx: Arc<ToolCtx>, input: Value, parent: Sink) -> Pin<Box<d
         }
         let asker = ctx.asker.lock().unwrap().clone();
         let named = input["agent"].as_str().map(str::trim).filter(|n| !n.is_empty());
-        let who = team::choose(team::helpers(&ctx.config, asker.role.as_ref()), named).map_err(|e| anyhow!(e))?;
+        let who = team::choose(helpers(&ctx, asker.role.as_ref()), named).map_err(|e| anyhow!(e))?;
         // What went wrong (declined, cut off, no steps left): without it the last
         // words so far look like the finished report.
         let notes: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -1415,6 +1448,38 @@ mod tests {
         std::fs::write(dir.join("LUMEN.md"), "From before the rename").unwrap();
         let here = instruction_files(&dir).into_iter().filter(|(p, _)| p.starts_with(&dir));
         assert_eq!(here.map(|(_, t)| t).collect::<Vec<_>>(), ["Use tabs, sch\u{FFFD}n", "Use tabs, schön", "From before the rename"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn with_plan_first_it_can_only_read() {
+        let (mut ctx, dir) = tools::test_ctx("plan");
+        ctx.perms = Arc::new(crate::permissions::Permissions::new(&Default::default(), crate::permissions::Approver::Deny));
+        ctx.perms.set_mode(crate::config::PermissionMode::Plan);
+        let ctx = Arc::new(ctx);
+        let sink: Sink = Arc::new(|_| {});
+        let mut a = Agent::new(ctx.clone(), "a/m".into(), false, sink.clone());
+        let has = |a: &Agent, name: &str| a.tools.iter().any(|t| t.name == name);
+        assert!(["Read", "Grep", "WebFetch", "Agent"].iter().all(|t| has(&a, t)));
+        assert!(!["Write", "Edit", "Bash", "BashOutput", "PortScan", "TodoWrite"].iter().any(|t| has(&a, t)));
+        assert!(a.system.contains("# Plan first") && !a.system.contains("TodoWrite") && !a.system.contains("Make focused changes"));
+        // Nor can those it hands work to.
+        assert_eq!(helpers(&ctx, None).iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["explorer", "researcher"]);
+        // The gate holds for calls that come all the same, whatever rules allow.
+        let write = serde_json::json!({"file_path": "a.txt", "content": "x"});
+        let out = tools::execute(&ctx, "Write", &write, &sink).await;
+        assert!(out.is_error && out.content.contains("see a plan first") && !dir.join("a.txt").exists(), "{}", out.content);
+        // Saying what comes next is what a plan does, but it has more than one line.
+        let mut goes_on = |said: &str| {
+            a.messages = vec![Message::user_text("do it"), Message::assistant_text(said)];
+            a.unfinished(&mut Watch::default(), false).is_some()
+        };
+        assert!(goes_on("Let me look at the tests first."));
+        assert!(!goes_on("1. `a.txt`: fix the sum\n2. `b.txt`: the same\n\nThen I will run the tests."));
+        ctx.perms.set_mode(crate::config::PermissionMode::Bypass);
+        a.rebuild_prompt();
+        assert!(has(&a, "Write") && has(&a, "TodoWrite") && !a.system.contains("# Plan first"));
+        assert!(!tools::execute(&ctx, "Write", &write, &sink).await.is_error);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1633,9 +1698,9 @@ mod tests {
     #[test]
     fn the_instructions_name_the_projects_tests() {
         let (_, dir) = tools::test_ctx("prompt-tests");
-        assert!(!system_prompt(&dir, "a/m", false, None, false).contains("the project's tests"));
+        assert!(!system_prompt(&dir, "a/m", false, None, false, false).contains("the project's tests"));
         std::fs::write(dir.join("Cargo.toml"), "").unwrap();
-        let s = system_prompt(&dir, "a/m", false, None, false);
+        let s = system_prompt(&dir, "a/m", false, None, false, false);
         assert!(s.contains("\n- Command that runs the project's tests: `cargo test`\n- Platform: "), "{s}");
         let _ = std::fs::remove_dir_all(dir);
     }
