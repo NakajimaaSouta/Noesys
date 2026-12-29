@@ -4,6 +4,7 @@
 //! Output goes through a `Sink` of `AgentEvent`s so the same loop drives the
 //! terminal REPL and the web UI.
 
+use crate::notes::{self, Watch};
 use crate::router::{Lineup, NoAnswer};
 use crate::team::{self, Access, Asker, Member};
 use crate::tools::{self, ToolCtx, ToolOutput};
@@ -57,6 +58,9 @@ pub type Sink = Arc<dyn Fn(AgentEvent) + Send + Sync>;
 /// Takes the next message the user wrote while the reply was running: its text
 /// and images.
 pub type Inbox = Arc<dyn Fn() -> Option<(String, Vec<Block>)> + Send + Sync>;
+
+/// Saves the conversation as it is between two steps.
+pub type Keep = Arc<dyn Fn(&Agent) + Send + Sync>;
 
 /// Renders agent events to the terminal.
 pub fn terminal_sink() -> Sink {
@@ -140,6 +144,12 @@ pub struct Agent {
     pub sink: Sink,
     /// Asked between two steps for messages to add to the running turn (web UI).
     pub inbox: Option<Inbox>,
+    /// Called before every step: a turn can take hours, and Noesys can be closed or the
+    /// computer can stop in the middle of it.
+    pub keep: Option<Keep>,
+    /// Climb runs the project's tests after the turn, so the model isn't asked to when it
+    /// says too much.
+    pub climbing: bool,
     /// Plain chat: no tools, general-assistant system prompt.
     pub chat_mode: bool,
     /// Generation parameters from the web UI settings.
@@ -157,6 +167,8 @@ pub struct Agent {
     toolless: bool,
     /// After a failed compaction: how full the context gets before the next try.
     compact_from: u64,
+    /// What the user wrote for this turn, and while it runs.
+    request: Vec<String>,
 }
 
 /// An agent's conversation at one moment.
@@ -246,6 +258,7 @@ pub fn system_prompt(cwd: &Path, model: &str, sub_agent: bool, job: Option<&Memb
     let mut how: Vec<&str> = match access {
         Access::All => vec![
             "Understand before changing: use Glob/Grep/Read to find the relevant code; read files before editing them.",
+            "Do all of what was asked, and no more. Fix the cause of a problem, not only the place where it shows.",
             "Make focused changes that match the surrounding style. Prefer Edit for existing files; don't create files you don't need.",
             "Verify your work: build, run tests or run the program when it is feasible, and fix what fails. \
              Run the tests after your last edit, as a command of their own without pipes or redirects (they hide the exit code, \
@@ -265,6 +278,8 @@ pub fn system_prompt(cwd: &Path, model: &str, sub_agent: bool, job: Option<&Memb
     if helpers {
         how.push(team::HAND_OVER);
     }
+    how.push("Go on until the task is done. A reply without a tool call ends your turn, so make the next call instead of announcing it.");
+    how.push("When something fails twice, don't try small variations of it: read the error and the code it comes from again, and change your approach.");
     how.push("Run independent read-only tool calls in the same response when you can.");
     how.push("Never invent file contents, command output or APIs; check with tools.");
     if access != Access::Read {
@@ -281,6 +296,8 @@ pub fn system_prompt(cwd: &Path, model: &str, sub_agent: bool, job: Option<&Memb
         Access::All => "When you finish, say what you changed and how you verified it; say plainly if something failed or was skipped.",
         Access::Run | Access::Read => "Say plainly if something failed or was skipped.",
     };
+    let test = crate::proof::suggest(None, cwd);
+    let tests = if test.is_empty() || access == Access::Read { String::new() } else { format!("\n- Command that runs the project's tests: `{test}`") };
     let mut s = format!(
         "{role}{job}
 
@@ -293,7 +310,7 @@ pub fn system_prompt(cwd: &Path, model: &str, sub_agent: bool, job: Option<&Memb
 
 # Environment
 - Working directory: {cwd}
-- Git repository: {git}
+- Git repository: {git}{tests}
 - Platform: {os} ({arch}); shell for the Bash tool: {shell}
 - Date: {date}
 - Model: {model}
@@ -331,6 +348,8 @@ impl Agent {
             last_tps: None,
             sink,
             inbox: None,
+            keep: None,
+            climbing: false,
             chat_mode: false,
             params: Params::default(),
             user_system: String::new(),
@@ -341,6 +360,7 @@ impl Agent {
             no_tools: None,
             toolless: false,
             compact_from: 0,
+            request: Vec::new(),
         };
         a.rebuild_prompt();
         a
@@ -524,6 +544,13 @@ impl Agent {
         self.ctx.config.compact_at(self.ctx.router().next(line))
     }
 
+    /// How many characters one of `count` results may have. A single long file would fill
+    /// the context of a small model, which then reads it again after the summary, and again.
+    fn room_for_result(&self, line: &Lineup, count: usize) -> usize {
+        let window = self.ctx.config.context_window_for(self.ctx.router().next(line)) as usize;
+        (window * 4 / (count * 5 / 2).max(7)).max(4_000)
+    }
+
     /// `adding`: the tokens about to be added to the conversation.
     fn should_compact(&self, adding: u64, limit: u64) -> bool {
         self.messages.len() > 2
@@ -544,7 +571,8 @@ impl Agent {
         let mut history = self.messages.clone();
         let mut ask = String::from(
             "Summarize this conversation so far so that work can continue without it. Include: the user's \
-             requests and goals, key decisions, files read or changed (with paths), commands run and their \
+             requests and goals, and word for word every instruction that still holds (above all what not to do), \
+             key decisions, files read or changed (with paths and the names that matter in them), commands run and their \
              outcomes, errors and how they were resolved, and exactly what remains to be done next. \
              Be specific and complete; omit pleasantries.",
         );
@@ -587,9 +615,13 @@ impl Agent {
         }
         let summary = summary?;
         self.messages = vec![
-            Message::user_text(format!("{COMPACT_MARKER}\n\n{summary}")),
+            Message::user_text(format!("{COMPACT_MARKER}\n\n{summary}{}", self.facts())),
             Message::assistant_text("Understood. I have the context from the summary and will continue from there."),
         ];
+        if !self.sub_agent {
+            // It has seen none of them any more, and an edit from memory misses.
+            self.ctx.read_files.lock().unwrap().clear();
+        }
         self.last_prompt_tokens = 0;
         self.compact_from = 0;
         // The replies these belong to are gone from the history.
@@ -597,6 +629,82 @@ impl Agent {
         self.climbs.clear();
         self.turn_start = 0;
         Ok(())
+    }
+
+    /// What a summary must not get wrong: added to it as it is.
+    fn facts(&self) -> String {
+        let mut s = String::new();
+        let asked = self.request.join("\n\n");
+        // After an answer the request is done.
+        let working = self.messages.last().is_some_and(|m| m.role == Role::User);
+        if working && !asked.trim().is_empty() {
+            let window = self.ctx.config.context_window_for(&self.first_model()) as usize;
+            s.push_str(&format!("\n\n# The user's last request, word for word\n{}", tools::clip(asked.trim(), (window / 2).min(6_000))));
+        }
+        let tasks = self.ctx.todos.lock().unwrap();
+        if !self.sub_agent && tasks.iter().any(|t| t.status != "completed") {
+            s.push_str(&format!("\n\n# The task list\n{}", tools::render_todos(&tasks)));
+        }
+        let mut files: Vec<String> = Vec::new();
+        for (name, input, result) in answered_calls(&self.messages).map(|(call, result)| (call.0, call.1, result)) {
+            let path = input["file_path"].as_str().filter(|_| matches!(name, "Write" | "Edit" | "GenerateImage"));
+            let worked = matches!(result.2, Block::ToolResult { is_error: false, .. });
+            if let Some(path) = path.filter(|p| worked && !files.iter().any(|f| f == p)) {
+                files.push(path.to_string());
+            }
+        }
+        if !files.is_empty() {
+            let more = files.len().saturating_sub(50);
+            files.truncate(50);
+            s.push_str(&format!("\n\n# Files written or edited since the last summary\n- {}", files.join("\n- ")));
+            if more > 0 {
+                s.push_str(&format!("\n- and {more} more"));
+            }
+        }
+        s
+    }
+
+    /// Shorten the results that tools gave long ago. They are most of a long conversation,
+    /// and the model has used them by now. True when that frees enough to go on without a
+    /// summary, which costs a request and loses more.
+    fn shorten_old_results(&mut self, adding: u64, limit: u64) -> bool {
+        let last = self.messages.len().saturating_sub(1);
+        let (mut newer, mut freed, mut old) = (0, 0, Vec::new());
+        for (i, m) in self.messages.iter().enumerate().rev() {
+            for (j, b) in m.content.iter().enumerate().rev() {
+                let Block::ToolResult { content, .. } = b else { continue };
+                // The newest stay, up to 40 % of the limit (a token has about 4 characters).
+                newer += content.len() as u64;
+                if i < last && newer > limit * 4 * 2 / 5 && content.len() > 2 * OLD_RESULT {
+                    freed += (content.len() - OLD_RESULT) as u64;
+                    old.push((i, j));
+                }
+            }
+        }
+        // At least a quarter: each time the provider's cache of the conversation is lost.
+        // And enough, or the summary would be made without them.
+        if freed / 4 < limit / 4 || self.context_used() + adding >= limit + freed / 4 {
+            return false;
+        }
+        // A file that it has not in front of it any more must be read before it is changed.
+        let (mut gone, mut there) = (Vec::new(), Vec::new());
+        for ((name, input), (i, j, _)) in answered_calls(&self.messages) {
+            if let Some(path) = input["file_path"].as_str().filter(|_| matches!(name, "Read" | "Write")) {
+                if name == "Read" && old.contains(&(i, j)) { &mut gone } else { &mut there }.push(self.ctx.resolve(path));
+            }
+        }
+        gone.iter().filter(|p| !there.contains(p)).for_each(|p| self.ctx.forget_read(p));
+        for (i, j) in old {
+            if let Block::ToolResult { content, .. } = &mut self.messages[i].content[j] {
+                *content = tools::clip(content, OLD_RESULT) + "\n[Shortened to save context. Make the call again if you need all of it.]";
+            }
+        }
+        // Claude refuses thinking when a message before it has changed.
+        for m in &mut self.messages {
+            m.content.retain(|b| !matches!(b, Block::Opaque { .. }));
+        }
+        self.last_prompt_tokens = 0; // was counted with all of it
+        true
     }
 
     /// What `model` answers to `history`, which ends with the request for a summary.
@@ -654,6 +762,10 @@ impl Agent {
     /// turn (the next request may still fit), a Stop is.
     async fn compact_if_needed(&mut self, adding: u64, limit: u64) -> Result<bool> {
         if !self.should_compact(adding, limit) {
+            return Ok(false);
+        }
+        if self.shorten_old_results(adding, limit) {
+            self.tell("older results of tools were shortened to save context".into());
             return Ok(false);
         }
         match self.compact(None).await {
@@ -721,6 +833,7 @@ impl Agent {
             Some(r) => Some(r?),
             None => None,
         };
+        let asked = input.clone();
         let message = Message { role: Role::User, content: user_blocks(input, images, skill) };
         let mut router = self.ctx.router();
         let mut line = match self.lineup() {
@@ -733,7 +846,9 @@ impl Agent {
         };
         // How many blocks of the last message the user has just written.
         let mut new = message.content.len();
+        self.request.clear(); // the one before it is done
         let compacted = self.compact_if_needed(message_tokens(std::slice::from_ref(&message)), self.limit(&line)).await;
+        self.request.push(asked);
         // An earlier turn that got no answer left its message open; this one joins it.
         let open = self.messages.last().filter(|m| m.role == Role::User).map_or(0, |m| m.content.len());
         self.push_user(message.content);
@@ -741,6 +856,8 @@ impl Agent {
         compacted?; // stopped: the message stays in the history all the same
         let max_steps = self.ctx.config.max_steps;
         let mut final_text = String::new();
+        let mut watch = Watch::default();
+        let (mut kept, mut took) = (std::time::Instant::now(), std::time::Duration::ZERO);
 
         for step in 0..max_steps {
             // The user can change the connections while this runs.
@@ -752,7 +869,9 @@ impl Agent {
                 // What the user wrote meanwhile goes along with the results. It is taken
                 // here, where an answer follows, and kept out of a summary of the rest.
                 let mut added = Message { role: Role::User, content: Vec::new() };
+                let mut asked = Vec::new();
                 while let Some((text, images)) = self.inbox.as_ref().and_then(|next| next()) {
+                    asked.push(text.clone());
                     let skill = crate::skills::expand(&self.ctx.cwd, &text).and_then(|r| {
                         r.map_err(|e| self.emit(AgentEvent::Notice { text: format!("{e:#}") })).ok()
                     });
@@ -761,12 +880,19 @@ impl Agent {
                 new = added.content.len();
                 // The pending tool results get summarised too.
                 let compacted = self.compact_if_needed(message_tokens(std::slice::from_ref(&added)), self.limit(&line)).await;
+                self.request.extend(asked);
                 if !added.content.is_empty() {
                     self.push_user(added.content);
                 } else if matches!(compacted, Ok(true)) {
                     self.push_user(vec![Block::Text { text: "Continue the task where you left off.".into() }]);
                 }
                 compacted?; // stopped: what was added stays in the history all the same
+            }
+            // A chat with many pictures is a big file: this may take a twentieth of the time.
+            if let Some(keep) = self.keep.clone().filter(|_| step == 0 || kept.elapsed() >= took * 20) {
+                let begun = std::time::Instant::now();
+                keep(self);
+                (kept, took) = (std::time::Instant::now(), begun.elapsed());
             }
             let sink = self.sink.clone();
             // The text streamed so far, kept in the history when the call is cut short.
@@ -918,15 +1044,33 @@ impl Agent {
                 }
             }
 
-            if completion.blocks.is_empty() && !matches!(completion.stop, StopReason::Refusal(_)) {
+            let cut = matches!(completion.stop, StopReason::MaxTokens);
+            let says = |b: &Block| match b {
+                Block::Text { text } => !text.trim().is_empty(),
+                b => matches!(b, Block::ToolUse { .. }),
+            };
+            if !completion.blocks.iter().any(says) && !matches!(completion.stop, StopReason::Refusal(_)) {
                 // Nothing to keep: an empty assistant message breaks later requests.
-                let why = if matches!(completion.stop, StopReason::MaxTokens) { "response hit max_tokens" } else { "the model returned an empty reply" };
+                let why = if cut { "response hit max_tokens" } else { "the model returned an empty reply" };
+                if let Some(note) = watch.empty().filter(|_| step + 1 < max_steps) {
+                    self.tell(format!("{why}; asking again"));
+                    // The user's own message is only sent again.
+                    if let Some(Block::ToolResult { content, .. }) = self.messages.last_mut().and_then(|m| m.content.last_mut()) {
+                        content.push_str(&note);
+                    }
+                    continue;
+                }
                 self.emit(AgentEvent::Notice { text: why.into() });
                 return Ok(final_text);
             }
-            let msg = Message { role: Role::Assistant, content: completion.blocks };
+            let mut msg = Message { role: Role::Assistant, content: completion.blocks };
+            for b in &mut msg.content {
+                if let Block::ToolUse { name, input, .. } = b {
+                    tools::repair(&self.tools, name, input);
+                }
+            }
             let text = msg.text();
-            if !text.is_empty() && !matches!(completion.stop, StopReason::Refusal(_)) {
+            if !text.trim().is_empty() && !matches!(completion.stop, StopReason::Refusal(_)) {
                 final_text = text;
             }
             let calls = msg.tool_uses();
@@ -954,23 +1098,29 @@ impl Agent {
                     }
                     return Ok(final_text);
                 }
-                StopReason::MaxTokens if calls.is_empty() => {
-                    self.emit(AgentEvent::Notice { text: "response hit max_tokens".into() });
-                    return Ok(final_text);
-                }
                 _ => {}
             }
             if calls.is_empty() {
-                return Ok(final_text);
+                if let Some(note) = self.unfinished(&mut watch, cut).filter(|_| step + 1 < max_steps) {
+                    self.tell(note.notice());
+                    self.push_user(vec![Block::Text { text: note.text() }]);
+                    continue;
+                }
+                if cut {
+                    self.emit(AgentEvent::Notice { text: "response hit max_tokens".into() });
+                }
+                return Ok(watch.ending(final_text));
             }
 
             // The limit can end a reply in the middle of its last call.
             let half = |input: &Value| input.get("__invalid_json").is_some() || input.as_object().is_some_and(|o| o.is_empty());
-            let cut = matches!(completion.stop, StopReason::MaxTokens) && calls.last().is_some_and(|(_, _, input)| half(input));
+            let cut = cut && calls.last().is_some_and(|(_, _, input)| half(input));
             if cut {
                 self.emit(AgentEvent::Notice { text: "response hit max_tokens".into() });
             }
             let count = calls.len();
+            let room = self.room_for_result(&line, count);
+            let mut circles = false;
             let mut results = Vec::new();
             for (i, (id, name, input)) in calls.into_iter().enumerate() {
                 if self.ctx.cancel.load(Ordering::Relaxed) {
@@ -983,30 +1133,40 @@ impl Agent {
                     Some("not run: your reply reached its length limit (max_tokens) in the middle of this call. The same call would be cut off again, so do it in smaller parts, for example a long file with several calls.".to_string())
                 } else if !self.tools.iter().any(|t| t.name == name) {
                     // A model can name tools it wasn't given (Bash in a plain chat, Agent in a sub-agent).
-                    Some(format!("the tool `{name}` is not available in this conversation"))
+                    let names: Vec<&str> = self.tools.iter().take(100).map(|t| t.name.as_str()).collect();
+                    let there = if names.is_empty() { "It has no tools.".into() } else { format!("Its tools are: {}.", names.join(", ")) };
+                    Some(format!("the tool `{name}` is not available in this conversation. {there}"))
                 } else {
                     None
                 };
-                if let Some(content) = not_run {
-                    self.emit(AgentEvent::ToolResult { id: id.clone(), name: name.clone(), content: content.clone(), is_error: true });
-                    results.push(Block::ToolResult { tool_use_id: id, content, is_error: true, images: Vec::new() });
-                    continue;
-                }
-                // Race the tool against Stop: a long command or fetch is abandoned
-                // (and the process killed) instead of holding the turn hostage.
-                let out: ToolOutput = tokio::select! {
-                    out = tools::execute(&self.ctx, &name, &input, &self.sink) => out,
-                    _ = wait_cancel(&self.ctx.cancel) => {
-                        self.emit(AgentEvent::ToolResult {
-                            id: id.clone(),
-                            name: name.clone(),
-                            content: INTERRUPTED.into(),
-                            is_error: true,
-                        });
-                        results.push(Block::ToolResult { tool_use_id: id, content: INTERRUPTED.into(), is_error: true, images: Vec::new() });
-                        continue;
+                let begun = std::time::Instant::now();
+                let mut out = if let Some(why) = not_run {
+                    ToolOutput::err(why)
+                } else {
+                    self.ctx.room.store(room, Ordering::Relaxed); // a sub-agent before may have had less
+                    // Race the tool against Stop: a long command or fetch is abandoned
+                    // (and the process killed) instead of holding the turn hostage.
+                    tokio::select! {
+                        out = tools::execute(&self.ctx, &name, &input, &self.sink) => out,
+                        _ = wait_cancel(&self.ctx.cancel) => {
+                            self.emit(AgentEvent::ToolResult {
+                                id: id.clone(),
+                                name: name.clone(),
+                                content: INTERRUPTED.into(),
+                                is_error: true,
+                            });
+                            results.push(Block::ToolResult { tool_use_id: id, content: INTERRUPTED.into(), is_error: true, images: Vec::new() });
+                            continue;
+                        }
                     }
                 };
+                let (note, end) = watch.saw(step, &name, &input, &out, begun.elapsed());
+                circles |= end;
+                out.content.push_str(&note);
+                // Nobody would notice a server that broke meanwhile.
+                if let Some(news) = Some(&self.ctx.background).filter(|_| !self.sub_agent).and_then(|b| b.news()) {
+                    out.content.push_str(&news);
+                }
                 self.emit(AgentEvent::ToolResult {
                     id: id.clone(),
                     name: name.clone(),
@@ -1020,9 +1180,31 @@ impl Agent {
             if self.ctx.cancel.load(Ordering::Relaxed) {
                 bail!("interrupted");
             }
+            if circles {
+                self.emit(AgentEvent::Notice { text: "stopped: the model made the same call over and over, always with the same result".into() });
+                return Ok(final_text);
+            }
         }
         self.emit(AgentEvent::Notice { text: format!("stopped after {max_steps} steps") });
         Ok(final_text)
+    }
+
+    /// The reply at the end of the history has no tool call. Something that speaks against
+    /// the work being done? `cut`: it reached the length limit.
+    fn unfinished(&self, watch: &mut Watch, cut: bool) -> Option<notes::Note> {
+        if self.chat_mode {
+            return None; // it only talks
+        }
+        let text = self.messages.last().map(Message::text).unwrap_or_default();
+        if cut {
+            return watch.cut(&text);
+        }
+        if self.sub_agent {
+            return watch.early(&text, &[], None, "");
+        }
+        let tasks = self.ctx.todos.lock().unwrap().clone();
+        let proof = self.ctx.changes.lock().unwrap().as_ref().filter(|_| !self.climbing).and_then(|r| r.evidence(&text)).map(|(proof, _)| proof);
+        watch.early(&text, &tasks, proof.as_ref(), &crate::proof::suggest(proof.as_ref(), &self.ctx.cwd))
     }
 
     /// Make the history valid after an interrupted turn.
@@ -1040,6 +1222,24 @@ fn user_blocks(text: String, images: Vec<Block>, skill: Option<String>) -> Vec<B
     blocks.extend(skill.map(|text| Block::Text { text }));
     blocks
 }
+
+/// The calls in `messages`, name and input, each with its result: the message and the
+/// block where it is.
+#[allow(clippy::type_complexity)]
+fn answered_calls(messages: &[Message]) -> impl Iterator<Item = ((&str, &Value), (usize, usize, &Block))> {
+    messages.windows(2).enumerate().flat_map(|(i, pair)| {
+        pair[0].content.iter().filter_map(move |b| {
+            let Block::ToolUse { id, name, input } = b else { return None };
+            // Some servers reuse ids, so only the next message can have the answer.
+            let mut results = pair[1].content.iter().enumerate();
+            let (j, result) = results.find(|(_, r)| matches!(r, Block::ToolResult { tool_use_id, .. } if tool_use_id == id))?;
+            Some(((name.as_str(), input), (i + 1, j, result)))
+        })
+    })
+}
+
+/// What stays of an old result: this many characters of its start and end.
+const OLD_RESULT: usize = 400;
 
 /// Rough size of `messages` in tokens.
 fn message_tokens(messages: &[Message]) -> u64 {
@@ -1362,7 +1562,8 @@ mod tests {
     async fn a_failed_compaction_is_not_tried_again_at_every_step() {
         let settings = "max_steps = 6\ncontext_windows = { \"a/m\" = 8000 }";
         let (mut a, dir) = with_claude("compact-fails", settings, |body| match body["tools"].is_array() {
-            true => (200, claude_calls("LS", r#"{"path": "."}"#, "tool_use")),
+            // Another call each time: notes about the same one would fill the context too.
+            true => (200, claude_calls("LS", &format!(r#"{{"path": ".{}"}}"#, "/.".repeat(body["messages"].as_array().map_or(0, Vec::len))), "tool_use")),
             false => (400, "no".into()),
         })
         .await;
@@ -1426,6 +1627,154 @@ mod tests {
             assert!(content.contains("max_tokens"), "{prompt}: {content}");
         }
         assert_eq!(notices.lock().unwrap().iter().filter(|n| *n == "response hit max_tokens").count(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_instructions_name_the_projects_tests() {
+        let (_, dir) = tools::test_ctx("prompt-tests");
+        assert!(!system_prompt(&dir, "a/m", false, None, false).contains("the project's tests"));
+        std::fs::write(dir.join("Cargo.toml"), "").unwrap();
+        let s = system_prompt(&dir, "a/m", false, None, false);
+        assert!(s.contains("\n- Command that runs the project's tests: `cargo test`\n- Platform: "), "{s}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The text of the last message in a request, which for a result is its content.
+    fn asked_last(body: &Value) -> String {
+        let last = body["messages"].as_array().and_then(|m| m.last()).cloned().unwrap_or_default();
+        last["content"].as_array().into_iter().flatten().map(|b| b["text"].as_str().or(b["content"].as_str()).unwrap_or("").to_string()).collect::<Vec<_>>().join("\n")
+    }
+
+    #[tokio::test]
+    async fn an_almost_right_call_runs_and_a_wrong_one_names_the_tools() {
+        let (mut a, dir) = with_claude("almost", "", |body| {
+            (200, match asked_last(body).as_str() {
+                "go" => claude_calls("read_file", r#"{"path": "a.txt", "limit": "1"}"#, "tool_use"),
+                said if said.contains("hello") => claude_calls("Fly", "{}", "tool_use"),
+                _ => claude_says("Done.", "end_turn"),
+            })
+        })
+        .await;
+        std::fs::write(dir.join("a.txt"), "hello\nworld\n").unwrap();
+        assert_eq!(a.run_turn("go".into()).await.unwrap(), "Done.");
+        let calls = a.messages[1].tool_uses();
+        assert_eq!((calls[0].1.as_str(), &calls[0].2), ("Read", &serde_json::json!({"file_path": "a.txt", "limit": 1})));
+        let said = |i: usize| serde_json::to_string(&a.messages[i].content).unwrap();
+        assert!(said(2).contains("hello") && !said(2).contains("world"), "{}", said(2));
+        assert!(said(4).contains("`Fly` is not available in this conversation. Its tools are: Read, Write,"), "{}", said(4));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_background_command_that_ended_is_told_with_the_next_result() {
+        // It ends once the file `stop` is there, which the second call makes.
+        const COMMAND: &str = if cfg!(windows) {
+            "'up'; while (-not (Test-Path stop)) { Start-Sleep -Milliseconds 50 }; 'broken'; exit 3"
+        } else {
+            "echo up; while [ ! -e stop ]; do sleep 0.05; done; echo broken; exit 3"
+        };
+        let (mut a, dir) = with_claude("news", "", |body| {
+            let said = asked_last(body);
+            (200, match said.as_str() {
+                "go" => claude_calls("Bash", &serde_json::json!({"command": COMMAND, "background": true}).to_string(), "tool_use"),
+                _ if said.contains("as number 1") => claude_calls("Write", r#"{"file_path": "stop", "content": ""}"#, "tool_use"),
+                _ if said.contains("[Background command 1 (`") => claude_says("It broke.", "end_turn"),
+                _ => claude_calls("Bash", r#"{"command": "sleep 1"}"#, "tool_use"),
+            })
+        })
+        .await;
+        assert_eq!(a.run_turn("go".into()).await.unwrap(), "It broke.");
+        let told = serde_json::to_string(&a.messages[a.messages.len() - 2].content).unwrap();
+        assert!(told.contains("exit code 3. The end of its output:]\\nup\\nbroken"), "{told}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_only_says_what_comes_next_is_not_the_end() {
+        let (mut a, dir) = with_claude("announced", "", |body| {
+            let said = asked_last(body);
+            (200, match said.as_str() {
+                "go" => claude_says("I see. Let me list the files.", "end_turn"),
+                _ if said.contains("[Note from Noesys, not from the user:") => claude_calls("LS", "{}", "tool_use"),
+                _ => claude_says("Done.", "end_turn"),
+            })
+        })
+        .await;
+        let notices = notices(&mut a);
+        assert_eq!(a.run_turn("go".into()).await.unwrap(), "Done.");
+        assert_eq!(a.messages.len(), 6);
+        assert_eq!(*notices.lock().unwrap(), ["the last reply only said what comes next; asked the model to go on"]);
+        // A chat without tools can only talk.
+        a.messages.clear();
+        a.set_chat_mode(true);
+        assert_eq!(a.run_turn("go".into()).await.unwrap(), "I see. Let me list the files.");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn open_tasks_are_not_the_end() {
+        let (mut a, dir) = with_claude("tasks", "", |body| {
+            let said = asked_last(body);
+            (200, match said.as_str() {
+                "go" => claude_calls("TodoWrite", r#"{"todos": [{"content": "one", "status": "in_progress"}, "two"]}"#, "tool_use"),
+                _ if said.contains("2 tasks of the list are still open") => claude_calls("TodoWrite", r#"{"todos": [{"content": "one", "status": "done"}]}"#, "tool_use"),
+                _ if said.contains("[x] one") => claude_says("Now it is.", "end_turn"),
+                _ => claude_says("All done!", "end_turn"),
+            })
+        })
+        .await;
+        assert_eq!(a.run_turn("go".into()).await.unwrap(), "Now it is.");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_empty_reply_is_asked_for_once_more() {
+        use std::sync::atomic::AtomicUsize;
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        let (mut a, dir) = with_claude("empty", "", |body| {
+            let said = asked_last(body);
+            (200, match said.as_str() {
+                "once" if ASKED.fetch_add(1, Ordering::Relaxed) == 1 => claude_calls("LS", "{}", "tool_use"),
+                "once" | "always" => claude_says("", "end_turn"),
+                _ if said.contains("your last reply was empty") => claude_says("Here I am.", "end_turn"),
+                _ => claude_says("\n", "end_turn"),
+            })
+        })
+        .await;
+        assert_eq!(a.run_turn("once".into()).await.unwrap(), "Here I am.");
+        assert_eq!(a.messages.len(), 4, "nothing empty is kept");
+        let notices = notices(&mut a);
+        assert_eq!(a.run_turn("always".into()).await.unwrap(), "");
+        assert_eq!(*notices.lock().unwrap(), ["the model returned an empty reply; asking again", "the model returned an empty reply"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_conversation_is_kept_before_every_step() {
+        let (mut a, dir) = with_claude("keep", "", |body| {
+            let wrote = body["messages"].to_string().contains("tool_result");
+            (200, if wrote { claude_says("done", "end_turn") } else { claude_calls("Write", r#"{"file_path": "made.txt", "content": "1"}"#, "tool_use") })
+        })
+        .await;
+        let kept: Arc<Mutex<Vec<usize>>> = Arc::default();
+        let kept_in = kept.clone();
+        a.keep = Some(Arc::new(move |a| kept_in.lock().unwrap().push(a.messages.len())));
+        a.run_turn("go".into()).await.unwrap();
+        // The request alone, and then with the call and its result.
+        assert_eq!((kept.lock().unwrap().as_slice(), a.messages.len()), (&[1, 3][..], 4));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_model_that_goes_in_circles_is_stopped() {
+        let (mut a, dir) = with_claude("circles", "", |_| (200, claude_calls("LS", "{}", "tool_use"))).await;
+        let notices = notices(&mut a);
+        a.run_turn("go".into()).await.unwrap();
+        assert_eq!(a.messages.len(), 1 + 2 * 6);
+        let result = |n: usize| serde_json::to_string(&a.messages[2 * n].content).unwrap();
+        assert!(!result(2).contains("Note from Noesys") && result(3).contains("this same call 3 times"), "{}", result(3));
+        assert!(notices.lock().unwrap()[0].contains("the same call over and over"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1685,6 +2034,65 @@ mod tests {
         let mut h = vec![Message { role: Role::User, content: vec![shot(&big), shot(&big), shot(&big), shot("small")] }];
         limit_tool_images(&mut h);
         assert_eq!(shown(&h).iter().map(String::len).collect::<Vec<_>>(), [big.len(), 5]);
+    }
+
+    #[tokio::test]
+    async fn old_results_are_shortened_before_the_conversation_is_summarised() {
+        let (mut a, dir) = with_claude("shorten", "context_windows = { \"a/m\" = 20000 }", |body| match body["tools"].is_array() {
+            true => (200, claude_says("done", "end_turn")),
+            false => (400, "no summary is needed".into()),
+        })
+        .await;
+        let call = |name: &str, input: Value, chars: usize| {
+            let result = Block::ToolResult { tool_use_id: "t".into(), content: format!("start{}end", "-".repeat(chars)), is_error: false, images: Vec::new() };
+            let think = Block::Opaque { provider: "a".into(), value: serde_json::json!({"type": "thinking", "thinking": "", "signature": "s"}) };
+            let call = Block::ToolUse { id: "t".into(), name: name.into(), input };
+            [Message { role: Role::Assistant, content: vec![think, call] }, Message { role: Role::User, content: vec![result] }]
+        };
+        let file = |name: &str| serde_json::json!({"file_path": name});
+        a.messages = vec![Message::user_text("go")];
+        for (name, input, chars) in [("Read", file("a"), 15_000), ("Read", file("b"), 15_000), ("LS", file("c"), 100), ("Read", file("b"), 9_000), ("Bash", file("d"), 9_000)] {
+            a.messages.extend(call(name, input, chars));
+        }
+        for f in ["a", "b"] {
+            std::fs::write(dir.join(f), "x").unwrap();
+            a.ctx.mark_read(&dir.join(f));
+        }
+        a.messages.push(Message::assistant_text("So far."));
+        a.run_turn("go on".into()).await.unwrap();
+        let sizes: Vec<usize> = a.messages.iter().flat_map(|m| &m.content).filter_map(|b| if let Block::ToolResult { content, .. } = b { Some(content.len()) } else { None }).collect();
+        assert!(sizes[0] < 700 && sizes[1] < 700 && sizes[2..] == [108, 9_008, 9_008], "{sizes:?}");
+        let Block::ToolResult { content, .. } = &a.messages[2].content[0] else { panic!("no result") };
+        assert!(content.starts_with("start---") && content.contains("---end\n[Shortened"), "{content}");
+        assert!(!a.messages.iter().flat_map(|m| &m.content).any(|b| matches!(b, Block::Opaque { .. })));
+        assert!(!a.ctx.was_read(&dir.join("a")) && a.ctx.was_read(&dir.join("b")), "it still sees the second look at b");
+        // Little to gain: then a summary is better.
+        assert!(!a.shorten_old_results(0, 12_000));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_summary_does_not_lose_what_was_asked() {
+        let (mut a, dir) = with_claude("facts", "context_windows = { \"a/m\" = 8000 }", |body| {
+            let messages = body["messages"].to_string();
+            (200, match body["tools"].is_array() {
+                false => claude_says("SUMMARY", "end_turn"),
+                true if messages.contains("SUMMARY") => claude_says("done", "end_turn"),
+                // Until the context is full. The instructions are not equally long on every system.
+                true => claude_calls("Write", &format!(r#"{{"file_path": "made.txt", "content": "{:01$}"}}"#, messages.len(), 900), "tool_use"),
+            })
+        })
+        .await;
+        a.ctx = Arc::new(ToolCtx { config: a.ctx.config.clone(), router: a.ctx.router.clone(), todos: Mutex::new(vec![tools::Todo { content: "one more".into(), status: "pending".into() }]), ..tools::test_ctx("facts").0 });
+        a.run_turn(format!("Keep the name FOO. {}", "x".repeat(7_000))).await.unwrap();
+        let summary = a.messages[0].text();
+        for part in ["SUMMARY\n\n#", "word for word\nKeep the name FOO. xxx", "# The task list\n[ ] one more", "- made.txt"] {
+            assert!(summary.contains(part), "{part}: {summary}");
+        }
+        assert!(!a.ctx.was_read(&dir.join("made.txt")), "it can't see it any more");
+        a.compact(None).await.unwrap();
+        assert!(!a.messages[0].text().contains("Keep the name FOO"), "that is done now");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

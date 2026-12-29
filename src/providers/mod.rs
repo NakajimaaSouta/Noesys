@@ -163,8 +163,8 @@ pub(crate) fn parse_tool_input(args: &str) -> serde_json::Value {
     if args.trim().is_empty() {
         return serde_json::json!({});
     }
-    match serde_json::from_str::<serde_json::Value>(args) {
-        Ok(v) if v.is_object() => v,
+    match serde_json::from_str(args).ok().or_else(|| crate::tools::mend_json(args)) {
+        Some(v @ serde_json::Value::Object(_)) => v,
         _ => serde_json::json!({"__invalid_json": args}),
     }
 }

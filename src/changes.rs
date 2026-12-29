@@ -13,6 +13,7 @@ use crate::permissions::real_path;
 use crate::proof::{self, Change, Comparison, Proof};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -154,12 +155,17 @@ pub struct Recorder {
     running: Vec<Arc<Checkpoint>>,
     /// What can't be reverted.
     problems: Vec<String>,
+    /// What `so_far` found out about each file, and the time and size that it had then.
+    drafted: HashMap<PathBuf, (Stamp, Option<FileChange>)>,
     /// The chat's folder; empty when not told.
     pub root: PathBuf,
 }
 
 /// What the files touched so far look like; None for one that doesn't exist.
 pub type State = Vec<(PathBuf, Option<u64>)>;
+
+/// The time and size of a file; None for one that doesn't exist.
+type Stamp = Option<(std::time::SystemTime, u64)>;
 
 fn fingerprint(content: &Option<Vec<u8>>) -> Option<u64> {
     use std::hash::{DefaultHasher, Hash, Hasher};
@@ -173,7 +179,21 @@ fn fingerprint(content: &Option<Vec<u8>>) -> Option<u64> {
 impl Recorder {
     pub fn new(chat_dir: &Path) -> Self {
         let id = crate::providers::new_id("t");
-        Recorder { dir: chat_dir.join(&id), id, files: Vec::new(), runs: Vec::new(), failure: String::new(), running: Vec::new(), problems: Vec::new(), root: PathBuf::new() }
+        Recorder {
+            dir: chat_dir.join(&id),
+            id,
+            files: Vec::new(),
+            runs: Vec::new(),
+            failure: String::new(),
+            running: Vec::new(),
+            problems: Vec::new(),
+            drafted: HashMap::new(),
+            root: PathBuf::new(),
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
     }
 
     pub fn state(&self) -> State {
@@ -312,9 +332,9 @@ impl Recorder {
         Ok(())
     }
 
-    /// What shows so far that the running reply works, and what the last failed
-    /// check printed. None when it has changed no code.
-    pub fn evidence(&self) -> Option<(Proof, String)> {
+    /// What shows so far that the running reply works, which ends with the words `said`,
+    /// and what the last failed check printed. None when it has changed no code.
+    pub fn evidence(&self, said: &str) -> Option<(Proof, String)> {
         let (mut changes, mut changed) = (Vec::new(), false);
         for f in &self.files {
             let now = read(&f.path).ok()?;
@@ -327,7 +347,7 @@ impl Recorder {
         if !changed {
             return None;
         }
-        Some((self.proof(changes, "")?, self.failure.clone()))
+        Some((self.proof(changes, said)?, self.failure.clone()))
     }
 
     /// The file as the running reply found it.
@@ -340,6 +360,7 @@ impl Recorder {
         self.settle();
         self.runs.clear();
         self.failure.clear();
+        self.drafted.clear();
         let (mut problems, mut dirs) = (std::mem::take(&mut self.problems), Vec::new());
         for i in 0..self.files.len() {
             let f = &self.files[i];
@@ -400,6 +421,30 @@ impl Recorder {
         }
         let _ = std::fs::remove_dir_all(&self.dir);
         (None, problems)
+    }
+
+    /// Write the record as if the reply ended now, in case Noesys is closed before it does.
+    /// The reply's id when it has changed anything so far.
+    pub fn so_far(&mut self) -> Option<String> {
+        let mut files = Vec::new();
+        for f in &self.files {
+            let stamp: Stamp = f.path.metadata().ok().and_then(|m| Some((m.modified().ok()?, m.len())));
+            let known = self.drafted.get(&f.path).filter(|(then, _)| *then == stamp);
+            let draft = known.map(|(_, draft)| draft.clone()).unwrap_or_else(|| {
+                let mut f = f.clone();
+                // The copy that `close` would replace still says how the reply found the
+                // file. A revert will leave it alone, because it looks different now.
+                f.touched &= !f.continued;
+                self.close(&mut f).unwrap_or(false).then_some(f)
+            });
+            self.drafted.insert(f.path.clone(), (stamp, draft.clone()));
+            files.extend(draft);
+        }
+        if files.is_empty() {
+            return None;
+        }
+        save(&self.dir, &Record { files, proof: None }).ok()?;
+        Some(self.id.clone())
     }
 
     fn proof(&self, mut changes: Vec<Change>, said: &str) -> Option<Proof> {
@@ -842,24 +887,24 @@ mod tests {
 
         let mut r = Recorder::new(&chat);
         r.take_over(&chat, &[old]).unwrap();
-        assert!(r.evidence().is_none(), "nothing of its own yet");
+        assert!(r.evidence("").is_none(), "nothing of its own yet");
         for p in [&a, &b, &c] {
             write(&mut r, p, "bad");
         }
         let before = r.state();
         r.add_runs(proof::runs("pytest", Some(1), "1 failed"), before, "boom");
-        let (p, output) = r.evidence().unwrap();
+        let (p, output) = r.evidence("").unwrap();
         assert_eq!((p.status(), output.as_str()), ("failed", "boom"));
         assert!(r.rollback().is_empty());
         // Back to what this reply found, not to what the replaced one did.
         assert_eq!((get(&a), get(&b), c.exists(), ws.join("new").exists()), (Some("a1".into()), Some("b0".into()), false, false));
-        assert!(r.evidence().is_none());
+        assert!(r.evidence("").is_none());
 
         // The next attempt changes b alone. The user edits c meanwhile.
         write(&mut r, &b, "good");
         std::fs::create_dir_all(c.parent().unwrap()).unwrap();
         std::fs::write(&c, "mine").unwrap();
-        assert_eq!(r.evidence().unwrap().0.status(), "none", "the old run is forgotten");
+        assert_eq!(r.evidence("").unwrap().0.status(), "none", "the old run is forgotten");
         let id = r.finish("").0.unwrap();
         let mut seen: Vec<_> = view(&chat, &id, &ws).unwrap().files.into_iter().map(|f| f.path).collect();
         seen.sort();
@@ -867,6 +912,51 @@ mod tests {
         revert(&chat, &id, &ws, false, false).unwrap();
         assert_eq!((get(&a), get(&b), get(&c)), (Some("a0".into()), Some("b0".into()), Some("mine".into())));
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_reply_that_was_cut_off_can_be_reverted() {
+        let (base, chat, ws) = setup("cut");
+        let (a, b, c) = (ws.join("a.txt"), ws.join("b.txt"), ws.join("c.txt"));
+        for (p, t) in [(&a, "a0"), (&b, "b0")] {
+            std::fs::write(p, t).unwrap();
+        }
+        let write = |r: &mut Recorder, p: &Path, t: &str| {
+            r.touch(p).unwrap();
+            std::fs::write(p, t).unwrap();
+        };
+        let mut r = Recorder::new(&chat);
+        r.touch(&a).unwrap();
+        assert_eq!(r.so_far(), None, "nothing is changed yet");
+        for (p, t) in [(&a, "new a"), (&b, "new b"), (&c, "new c")] {
+            write(&mut r, p, t);
+        }
+        let id = r.so_far();
+        assert!(id.is_some() && id == r.so_far(), "the same when nothing happened since");
+        write(&mut r, &b, "newer b"); // and then the computer stops
+        let id = id.unwrap();
+        drop(r);
+        let steps = revert(&chat, &id, &ws, false, false).unwrap();
+        assert_eq!(steps.iter().filter(|s| s.skipped.is_some()).map(|s| s.path.as_str()).collect::<Vec<_>>(), ["b.txt"]);
+        assert_eq!((text(&a), text(&b), text(&c)), ("a0".into(), "newer b".into(), "(none)".into()));
+
+        // A look in between changes nothing for a reply that goes on, also not when it
+        // replaces another one and starts over.
+        let old = reply(&chat, &[], &[(&a, Some("a1")), (&c, Some("c1"))]).unwrap();
+        let mut r = Recorder::new(&chat);
+        r.take_over(&chat, &[old]).unwrap();
+        assert!(r.so_far().is_some(), "it has what the replaced one did");
+        write(&mut r, &a, "bad");
+        r.so_far();
+        assert!(r.rollback().is_empty());
+        assert_eq!(text(&a), "a1");
+        write(&mut r, &a, "good");
+        r.so_far();
+        write(&mut r, &a, "better");
+        let id = r.finish("").0.unwrap();
+        revert(&chat, &id, &ws, false, false).unwrap();
+        assert_eq!((text(&a), text(&c)), ("a0".into(), "(none)".into()));
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]
@@ -897,7 +987,7 @@ mod tests {
         let c = start(&mut r);
         command();
         r.command_ended(&c, c.changes());
-        assert!(r.evidence().is_some());
+        assert!(r.evidence("").is_some());
         assert_eq!(r.rollback(), Vec::<String>::new());
         assert!(original());
         // The next one is stopped in the middle of a command.

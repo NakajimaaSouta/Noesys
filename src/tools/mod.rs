@@ -1,12 +1,18 @@
 //! Built-in tools the model can call.
 
+pub mod background;
 mod fs;
+mod locate;
 pub mod net;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod powershell;
+mod repair;
 pub mod search;
 mod shell;
 mod web;
 mod webaudit;
 
+pub use repair::{mend_json, repair};
 pub use shell::{kill_all, run_exact, ProcessTree};
 
 use crate::checkpoint::Checkpoint;
@@ -19,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
 use crate::agent::Sink;
@@ -55,6 +61,11 @@ pub struct ToolCtx {
     pub planned: Mutex<Vec<crate::planner::Change>>,
     /// Who hands work to agents here.
     pub asker: Mutex<crate::team::Asker>,
+    /// The commands that run on in the background.
+    pub background: Arc<background::Background>,
+    /// How many characters one result may have, so that it leaves room in the context of
+    /// the model that asked. 0: not known.
+    pub room: AtomicUsize,
 }
 
 impl ToolCtx {
@@ -106,8 +117,19 @@ impl ToolCtx {
         }
     }
 
+    /// How much to give the model at once: `most` characters, or what it has room for.
+    pub fn at_once(&self, most: usize) -> usize {
+        match self.room.load(Ordering::Relaxed) {
+            0 => most,
+            room => most.min(room),
+        }
+    }
+
     pub fn mark_read(&self, p: &Path) {
         self.read_files.lock().unwrap().insert(normalize(p), stamp(p));
+    }
+    pub fn forget_read(&self, p: &Path) {
+        self.read_files.lock().unwrap().remove(&normalize(p));
     }
     pub fn was_read(&self, p: &Path) -> bool {
         self.read_files.lock().unwrap().contains_key(&normalize(p))
@@ -152,6 +174,18 @@ pub fn shell_name() -> &'static str {
     }
 }
 
+/// What models get wrong in the shell of this machine.
+fn shell_notes() -> String {
+    let notes = if cfg!(windows) {
+        " It is Windows PowerShell 5.1, which has no head, tail, grep, sed, touch or which: use Select-Object -First/-Last, \
+         Select-String, New-Item and Get-Command. Write curl.exe for curl, Remove-Item -Recurse -Force for rm -rf, and a \
+         here-string (@' and '@, each on a line of its own) for a heredoc."
+    } else {
+        ""
+    };
+    format!("The shell is {} on this machine; write commands in its syntax.{notes}", shell_name())
+}
+
 /// Tool specs. `sub_agent` excludes TodoWrite and GenerateImage.
 pub fn specs(sub_agent: bool, search: &search::SearchConfig) -> Vec<ToolSpec> {
     let mut v = vec![
@@ -174,12 +208,12 @@ pub fn specs(sub_agent: bool, search: &search::SearchConfig) -> Vec<ToolSpec> {
                 "new_string":{"type":"string"},"replace_all":{"type":"boolean"}},
                 "required":["file_path","old_string","new_string"],"additionalProperties":false})),
         spec("Glob",
-            "Find files by glob pattern (e.g. \"**/*.rs\", \"src/**/mod.rs\"). Respects .gitignore. Results sorted by modification time, newest first.",
+            "Find files by glob pattern (e.g. \"**/*.rs\", \"src/**/mod.rs\"). Respects .gitignore and leaves out folders of packages and build output (node_modules, target...) unless the pattern or path names them. Results sorted by modification time, newest first.",
             json!({"type":"object","properties":{
                 "pattern":{"type":"string"},"path":{"type":"string","description":"Directory to search (default cwd)"}},
                 "required":["pattern"],"additionalProperties":false})),
         spec("Grep",
-            "Search file contents with a regular expression (Rust regex syntax). Respects .gitignore. output_mode: files_with_matches (default), content (matching lines with line numbers), or count.",
+            "Search file contents with a regular expression (Rust regex syntax). Searches the same files as Glob. output_mode: files_with_matches (default), content (matching lines with line numbers), or count.",
             json!({"type":"object","properties":{
                 "pattern":{"type":"string"},
                 "path":{"type":"string","description":"File or directory (default cwd)"},
@@ -193,12 +227,20 @@ pub fn specs(sub_agent: bool, search: &search::SearchConfig) -> Vec<ToolSpec> {
             "List a directory's entries (directories end with /).",
             json!({"type":"object","properties":{"path":{"type":"string"}},"additionalProperties":false})),
         spec("Bash",
-            &format!("Run a shell command in the working directory and return stdout, stderr and the exit code. The shell is {} on this machine; write commands in its syntax. Use for builds, tests, git and package managers - not for reading or searching files (use Read/Grep/Glob). Default timeout 120000 ms, max 600000.", shell_name()),
+            &format!("Run a shell command in the working directory and return stdout, stderr and the exit code. {} Use for builds, tests, git and package managers - not for reading or searching files (use Read/Grep/Glob). Every call starts a new shell in the working directory: a `cd` or a variable is gone in the next one. Nothing can be typed in, so use the flags that answer questions (--yes). Default timeout 120000 ms, max 600000. Start what doesn't end by itself, like a server or a watcher, with background: true.", shell_notes()),
             json!({"type":"object","properties":{
                 "command":{"type":"string"},
                 "description":{"type":"string","description":"5-10 word summary of what the command does"},
-                "timeout_ms":{"type":"integer"}},
+                "timeout_ms":{"type":"integer"},
+                "background":{"type":"boolean","description":"Let it run on and return at once, with a number for BashOutput"}},
                 "required":["command"],"additionalProperties":false})),
+        spec("BashOutput",
+            "Read what a background command (Bash with background: true) has printed since you last looked, and see whether it still runs. Stop those you no longer need.",
+            json!({"type":"object","properties":{
+                "id":{"type":"integer","description":"The number that Bash returned"},
+                "wait_ms":{"type":"integer","description":"Wait up to this long for it to end first (max 120000)"},
+                "stop":{"type":"boolean","description":"End the command"}},
+                "required":["id"],"additionalProperties":false})),
         spec("WebFetch",
             "Fetch a URL over HTTP(S) and return its text content (HTML is converted to plain text, truncated to ~50k characters).",
             json!({"type":"object","properties":{"url":{"type":"string"}},"required":["url"],"additionalProperties":false})),
@@ -276,6 +318,7 @@ pub fn summarize(name: &str, input: &Value) -> String {
         "Glob" | "Grep" => s("pattern"),
         "LS" => s("path"),
         "Bash" => s("command"),
+        "BashOutput" => format!("{}{}", input["id"].as_u64().map_or(s("id"), |n| n.to_string()), if input["stop"].as_bool() == Some(true) { ", stop" } else { "" }),
         "WebFetch" => s("url"),
         "WebSearch" => s("query"),
         "PortScan" => format!("{} ports {}", s("host"), input["ports"].as_str().unwrap_or("(default)")),
@@ -315,6 +358,7 @@ fn approval_detail(name: &str, input: &Value) -> String {
     let s = |k: &str| input[k].as_str().unwrap_or("");
     let prefixed = |text: &str, p: &str| text.lines().map(|l| format!("{p}{l}")).collect::<Vec<_>>().join("\n");
     match name {
+        "Bash" if input["background"].as_bool() == Some(true) => format!("{}\n\n(It runs on in the background until it ends or is stopped.)", s("command")),
         // Never shortened: what is cut off could be the part that matters.
         "Bash" | "WebFetch" | "WebSearch" | "PortScan" | "WebAudit" => subject(name, input).to_string(),
         "Write" => format!("{}\n\n{}", s("file_path"), clip(s("content"), 6_000)),
@@ -361,7 +405,9 @@ pub async fn execute(ctx: &Arc<ToolCtx>, name: &str, input: &Value, sink: &Sink)
         "Glob" => fs::glob(ctx, input),
         "Grep" => fs::grep(ctx, input),
         "LS" => fs::ls(ctx, input),
+        "Bash" if input["background"].as_bool() == Some(true) => background::start(ctx, input).await,
         "Bash" => shell::bash(ctx, input).await,
+        "BashOutput" => background::output(ctx, input).await,
         "WebFetch" => web::fetch(ctx, input).await,
         "WebSearch" => search::run(ctx, input).await,
         "PortScan" => net::scan(ctx, input).await,
@@ -380,10 +426,12 @@ pub async fn execute(ctx: &Arc<ToolCtx>, name: &str, input: &Value, sink: &Sink)
         "Agent" => crate::agent::run_sub_agent(ctx.clone(), input.clone(), sink.clone()).await,
         other => Err(anyhow::anyhow!("unknown tool `{other}`")),
     };
-    match result {
-        Ok(out) => out,
-        Err(e) => ToolOutput::err(format!("{e:#}")),
+    let mut out = result.unwrap_or_else(|e| ToolOutput::err(format!("{e:#}")));
+    // Read ends with a whole line, and says how to go on.
+    if name != "Read" {
+        out.content = clip(&out.content, ctx.at_once(usize::MAX));
     }
+    out
 }
 
 fn todo_write(ctx: &ToolCtx, input: &Value) -> anyhow::Result<ToolOutput> {
@@ -426,6 +474,8 @@ pub(crate) fn test_ctx(name: &str) -> (ToolCtx, PathBuf) {
         changes: Default::default(),
         planned: Default::default(),
         asker: Default::default(),
+        background: Default::default(),
+        room: Default::default(),
     };
     (ctx, dir)
 }

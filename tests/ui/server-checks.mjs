@@ -472,6 +472,117 @@ export const serverChecks = {
     ok(ms < 10000, `took ${ms} ms`);
   },
 
+  async 'A background command runs on until it is stopped'({ api, ws }) {
+    const cwd = path.join(ws, 'background');
+    fs.mkdirSync(cwd);
+    fs.writeFileSync(path.join(cwd, 'server.mjs'), "import http from 'node:http';\nconst s = http.createServer((q, r) => { console.log('GET ' + q.url); r.end('hi'); });\ns.listen(0, '127.0.0.1', () => console.log('http://127.0.0.1:' + s.address().port));\n");
+    const list = async (id) => (await api.call(`/api/chats/${id}/background`)).value.commands;
+    const until = async (what) => { while (!(await what())) await sleep(100); };
+    const start = ['Bash', { command: 'node server.mjs', background: true }];
+    const id = await api.chat({ cwd, permission_mode: 'bypass' });
+    deepEqual(await list(id), []);
+    match(result(await api.turn(id, steps([start], 'It is up.'))), /Started in the background as number 1/);
+
+    // The reply is over, and the server still answers.
+    await until(async () => (await list(id))[0].output);
+    const [{ output, ...c }] = await list(id);
+    deepEqual([c.id, c.command, c.running, c.code], [1, 'node server.mjs', true, null]);
+    const url = output.trim();
+    equal(await (await fetch(url + '/first')).text(), 'hi');
+    match(result(await api.turn(id, tool('BashOutput', { id: 1, wait_ms: 500 }))), /GET \/first\n\[running for/);
+    match(result(await api.turn(id, tool('Bash', start[1]))), /already running in the background as number 1/);
+
+    // The user stops it, and the model hears of it with its next result.
+    const stop = await api.call(`/api/chats/${id}/background/1/stop`, 'POST');
+    deepEqual([stop.status, stop.value.commands[0].running, stop.value.commands[0].code], [200, false, null]);
+    equal(await fetch(url).then(() => 'answers', () => 'gone'), 'gone');
+    equal((await api.call(`/api/chats/${id}/background/1/stop`, 'POST')).status, 404);
+    match(result(await api.turn(id, tool('LS', {}))), /\[Background command 1 \(`node server\.mjs`\) stopped by the user after/);
+
+    // It ends with its chat.
+    const other = await api.chat({ cwd, permission_mode: 'bypass' });
+    await api.turn(other, steps([start], 'It is up.'));
+    await until(async () => (await list(other))[0].output);
+    const second = (await list(other))[0].output.trim();
+    await api.call('/api/chats/' + other, 'DELETE');
+    await until(() => fetch(second).then(() => false, () => true)); // or the check runs out of time
+  },
+
+  async 'A reply that is cut off by closing Noesys is there after the next start'({ exe, env, home, ws, root }) {
+    const own = path.join(root, 'cut-home'), cwd = path.join(ws, 'cut'), file = path.join(cwd, 'a.txt');
+    [own, cwd].forEach((d) => fs.mkdirSync(d));
+    fs.copyFileSync(path.join(home, 'config.toml'), path.join(own, 'config.toml'));
+    fs.writeFileSync(file, 'old');
+    const start = await anotherNoesys({ exe, env, home: own, ws });
+    let { other, stop } = await start();
+    const read = async (id) => (await other.call('/api/chats/' + id)).value;
+    try {
+      const id = await other.chat({ cwd, permission_mode: 'bypass' });
+      // The last command outlives Noesys, so it ends when it is told to, or after 20 seconds.
+      const last = shell('echo x > started.txt; for ($i = 0; $i -lt 200 -and -not (Test-Path end.txt); $i++) { Start-Sleep -Milliseconds 100 }',
+        'echo x > started.txt; i=0; while [ $i -lt 200 ] && [ ! -e end.txt ]; do sleep 0.1; i=$((i+1)); done');
+      const work = [['Read', { file_path: 'a.txt' }], ['Write', { file_path: 'a.txt', content: 'new' }], ['Bash', { command: shell('Start-Sleep 1.5', 'sleep 1.5') }], ['Bash', { command: last }]];
+      const turn = other.turn(id, 'Make it new. ' + steps(work, 'Done.')).catch(() => 'cut off');
+      while (!fs.existsSync(path.join(cwd, 'started.txt'))) await sleep(50);
+      deepEqual((await read(id)).items, [], 'the page gets a running reply from its stream, not twice');
+      await other.call('/api/chats/' + id, 'PATCH', { pinned: true });
+      await stop();
+      fs.writeFileSync(path.join(cwd, 'end.txt'), '');
+      equal(await turn, 'cut off');
+
+      ({ other, stop } = await start());
+      const { meta, items } = await read(id);
+      match(meta.title, /^Make it new\. #steps/);
+      equal(meta.pinned, true);
+      deepEqual(items.map((i) => i.role), ['user', 'assistant']);
+      deepEqual(items[1].parts.map((p) => p.name || p.text), ['Read', 'Write', 'Bash', 'this reply was cut off, because Noesys was closed or the computer stopped. Write "go on" to continue']);
+      ok(items[1].parts.slice(0, 3).every((p) => p.result && !p.is_error), JSON.stringify(items[1].parts));
+      deepEqual(items[1].changes[0].files.map((f) => f.path), ['a.txt']);
+      equal((await other.call(`/api/chats/${id}/changes/${items[1].changes[0].id}`, 'POST', { undo: false })).status, 200);
+      equal(fs.readFileSync(file, 'utf8'), 'old');
+      deepEqual(fs.readdirSync(path.join(own, 'running')), []);
+
+      // It goes on from there.
+      equal(saidBy(await other.turn(id, '#md Going on.')), 'Going on.');
+      deepEqual((await read(id)).items.map((i) => i.text ?? i.parts.at(-1).text).slice(2), ['#md Going on.', 'Going on.']);
+      await stop();
+      ({ other, stop } = await start());
+      equal((await read(id)).items.length, 4, 'a finished reply is not put back');
+    } finally {
+      await stop();
+    }
+  },
+
+  async 'A reply that ends too early goes on, and the chat shows why'({ api, ws }) {
+    const cwd = calcProject(ws, 'early');
+    const id = await api.chat({ cwd, permission_mode: 'bypass' });
+    const why = 'the last reply only said what comes next; asked the model to go on';
+    const events = await api.turn(id, '#md Let me look at the files.');
+    deepEqual([noticed(events), saidBy(events)], [[why], 'Let me look at the files.'.repeat(2)], 'the model that has nothing to add is not asked again');
+    // A claim without evidence: the model gets a chance to check it.
+    const claim = noticed(await api.turn(id, steps(FIX, 'All tests pass.')));
+    deepEqual(claim, ['the reply says "All tests pass.", but no test was run in this reply; asked the model to go on']);
+
+    // Saved with the chat as part of the reply, and not as words of the user.
+    const { items } = (await api.call('/api/chats/' + id)).value;
+    deepEqual(items.map((i) => i.role), ['user', 'assistant', 'user', 'assistant']);
+    deepEqual(items[1].parts.map((p) => [p.type, p.text]), [['text', 'Let me look at the files.'], ['notice', why], ['text', 'Let me look at the files.']]);
+    equal((await api.call(`/api/chats/${id}/send`, 'POST', { text: 'x', rewind_to: items[0].index + 2 })).status, 409, 'nothing to edit there');
+    const found = async (q) => (await api.call('/api/chats?q=' + encodeURIComponent(q))).value;
+    ok(!JSON.stringify(await found('A reply without a tool call ends your turn')).includes(id), 'the search leaves it out');
+    match((await api.call(`/api/chats/${id}/export`)).value, /> the last reply only said what comes next/);
+  },
+
+  async 'A model that goes in circles is stopped'({ api, ws }) {
+    const cwd = calcProject(ws, 'circles'); // in `ws` other checks make files meanwhile
+    const id = await api.chat({ cwd, permission_mode: 'bypass' });
+    const events = await api.turn(id, steps(Array(20).fill(['LS', {}]), 'Never.'));
+    const results = events.filter((e) => e.type === 'tool_result').map((e) => /this same call (\d) times/.exec(e.content)?.[1]);
+    deepEqual(results, [undefined, undefined, '3', '4', '5', '6']);
+    match(noticed(events).join(), /^stopped: the model made the same call over and over/);
+    deepEqual([errors(events), errors(await api.turn(id, 'hello'))], ['', ''], 'the chat goes on');
+  },
+
   async 'Revert leaves files alone that were changed since'({ api, ws }) {
     const [a, b] = ['revert-a.txt', 'revert-b.txt'].map((n) => path.join(ws, n));
     fs.writeFileSync(a, 'a0');
@@ -738,9 +849,11 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     const id = await api.chat({ permission_mode: 'bypass' });
     await api.turn(id, tool('Write', { file_path: 'busy.txt', content: 'x' }));
     const [c] = await changes(api, id);
-    const turn = api.turn(id, '#slow 8');
-    await sleep(300);
+    // Until the Stop, however busy this computer is.
+    const turn = api.turn(id, '#hang');
+    while (!(await api.call('/api/chats/' + id)).value.busy) await sleep(50);
     equal((await api.call(`/api/chats/${id}/changes/${c.id}`, 'POST', { undo: false })).status, 409);
+    await stopOnceBusy(api, id);
     await turn;
     equal((await api.call(`/api/chats/${id}/changes/t_other`, 'POST', { undo: false })).status, 404);
     equal(fs.existsSync(path.join(home, 'changes', id)), true);

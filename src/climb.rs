@@ -195,7 +195,7 @@ fn could_not_start(output: &str) -> bool {
 /// Does the reply that just ended work? Runs the project's tests, with the usual
 /// permission, when the model didn't after its last change. `running` hears which.
 pub async fn check(ctx: &Arc<ToolCtx>, sink: &Sink, running: impl Fn(&str)) -> Verdict {
-    let evidence = || ctx.changes.lock().unwrap().as_ref().and_then(|r| r.evidence());
+    let evidence = || ctx.changes.lock().unwrap().as_ref().and_then(|r| r.evidence(""));
     let tested = |p: &Proof| p.runs.iter().any(|r| r.kind == Kind::Test && !r.stale && matches!(r.result, Outcome::Passed | Outcome::Failed));
     let Some((mut p, mut output)) = evidence() else { return Verdict::new(Ended::Answered, "") };
     if p.status() != "failed" && !tested(&p) {

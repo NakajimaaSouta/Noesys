@@ -76,8 +76,11 @@ Next to the folder you choose when the agent has to ask you:
 In **Agent** mode the model works in your folder. Each step is a line you can open, and edits are shown as a diff. Longer jobs get a task list, and pieces of the work can go to [agents](#agents). **Chat** mode is a plain conversation that can't touch your files or run commands.
 
 - Write while a reply is running: the agent reads it before its next step. Esc stops the reply.
+- If Noesys is closed or the computer stops in the middle of a reply, the chat still has everything up to the last step, and you can tell the agent to go on.
+- Servers, watchers and long builds can run in the background while the agent works on. The side panel lists them, with their output and a **Stop**. They run on after the reply, and end when you delete the chat or close Noesys.
+- Small models often get details wrong. Noesys corrects a tool call that is almost right, such as another name for a field, a different indentation in an edit, or `&&` in Windows PowerShell. When a model goes in circles or stops before the work is done, Noesys tells it so, and you see a note in the reply.
 - Edit an earlier message, regenerate a reply, or choose **Branch from here** to try another direction in a new chat.
-- The side panel (top right) shows the Git branch, the agents and their models, how full the model's context is, and a diff of everything the chat changed.
+- The side panel (top right) also shows the Git branch, the agents and their models, how full the model's context is, and a diff of everything the chat changed.
 - Put instructions for a project in a file named `NOESYS.md` in its folder. `AGENTS.md` and `CLAUDE.md` work too. `~/.noesys/NOESYS.md` counts for every project.
 
 ### Proof
@@ -86,7 +89,7 @@ A reply that changed code ends with a card. Noesys writes it from what it saw, n
 
 - the tests, builds and linters that really ran, their results, and whether files changed after that;
 - a warning when tests were removed, skipped or had their checks changed;
-- a warning when the reply claims a success that nothing shows (in English only).
+- a warning when the reply claims a success that nothing shows (in English only). The model first gets one chance to check it.
 
 **Prove it** goes further. Noesys copies the folder and runs the tests twice, once with the change and once without it. Tests that fail only without the change prove that it works. Tests that pass both times say nothing about it.
 
@@ -112,7 +115,7 @@ Noesys keeps the copies for 30 days. They always cover the agent's own edits. To
 - files outside the chat's folder, files that Git ignores, `node_modules`, `venv` and caches;
 - Git itself, so a commit or a switched branch stays;
 - files over 10 MB, what goes beyond 300 MB in all, and folders with more than 30,000 files (Noesys says so when it matters);
-- what a program in the background writes after its command has ended.
+- what a program in the background writes after its command or the reply has ended.
 
 If you or another chat save a file in the folder while a command runs, it counts as the reply's change.
 
@@ -191,7 +194,7 @@ noesys app                              # opens the app
 noesys serve                            # web UI and API on http://127.0.0.1:4141
 ```
 
-The terminal uses the same connections as the app. Type `/help` to see the commands; `/agent` lists the agents and lets one of them answer. Ctrl+C interrupts a reply, and `\` at the end of a line lets you go on in the next one.
+The terminal uses the same connections as the app. Type `/help` to see the commands; `/agent` lists the agents and lets one of them answer, and `/background` lists the commands in the background and stops them. Ctrl+C interrupts a reply, and `\` at the end of a line lets you go on in the next one.
 
 - With `-p` Noesys can't ask you anything. What needs your approval is refused, unless a rule or `--permission-mode` allows it.
 - Proof, Revert and moving up in Climb are only in the app.
@@ -258,7 +261,7 @@ port = 4141
 # api_key = "..."   # see "Your data and safety"
 ```
 
-**Context size.** When a conversation fills 85% of the model's context, Noesys replaces it with a summary. **Compact** in the chat's ⋯ menu does that right away; it can't be undone. For local models, set the size your server was started with, here or in **Settings → Models**. Agent mode needs about 16,000 tokens or more.
+**Context size.** When a conversation fills 85% of the model's context, Noesys first shortens the older results of tools. If that doesn't free enough, it replaces the conversation with a summary, which keeps your last request, the task list and the names of the changed files as they are. **Compact** in the chat's ⋯ menu does that right away; it can't be undone. For local models, set the size your server was started with, here or in **Settings → Models**. Agent mode needs about 16,000 tokens or more.
 
 **A project's own settings.** A project can have its own `.noesys/config.toml`. Projects come from other people too, so it can only set models, aliases, fallbacks, Climb, sizes and limits, and add `deny` rules. Everything else in it is ignored, unless the folder is in your `trusted_folders`.
 
@@ -297,7 +300,8 @@ Requests are marked for prompt caching, so long chats pay the lower cache price 
 | Glob, Grep, LS | find files and search in them | only outside the folder |
 | Write, Edit | create and change files | yes, unless edits are auto-accepted |
 | GenerateImage | makes an image file, when **Settings → Images** is on | like Write |
-| Bash | runs a command: PowerShell on Windows, bash or sh on Linux | yes |
+| Bash | runs a command: PowerShell on Windows, bash or sh on Linux; also in the background | yes |
+| BashOutput | reads what a command in the background prints, or stops it | no |
 | WebFetch, WebSearch | read a web page; search the web, when that is set up | yes |
 | PortScan, WebAudit | look for open ports and simple security problems; only for systems you may test | yes |
 | MCP tools | whatever the server offers | yes, unless marked read-only |
@@ -387,6 +391,7 @@ On Linux: `cargo build`, then `node tests/ui/run.mjs target/debug/noesys`
 src/
   main.rs, repl.rs            command line and terminal session
   agent.rs, tools/            what the agent does, and its tools
+  notes.rs                    what it is told when it goes in circles or stops too early
   permissions.rs              when it asks
   router.rs, providers/       aliases, retries and fallbacks; Anthropic and OpenAI
   team.rs, rests.rs           the agents; models that have nothing left for now

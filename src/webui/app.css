@@ -722,6 +722,12 @@ button.pl-row:hover, .pl-head:hover { background: var(--bg-3); }
 .pl-body > .pl-row { width: calc(100% + 16px); margin: 0 -8px; padding: 0 8px; }
 .pl-agent { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; min-height: 30px; margin-left: -8px; padding: 0 8px; border-radius: 8px; text-align: left; }
 .pl-agent:hover { background: var(--bg-3); }
+.pl-cmd { padding: 0 12px; }
+.pl-cmd .pl-t { font: 12.5px/1.6 var(--mono); }
+.cmd-modal { width: min(820px, 94vw / var(--ui-scale, 1)); max-width: none; }
+.cmd-modal pre { margin: 0 0 10px; padding: 10px 12px; border-radius: 10px; background: var(--code-bg); font: 12.5px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.cmd-modal .cmd-line { max-height: 120px; overflow-y: auto; }
+.cmd-modal .cmd-out { min-height: 60px; max-height: 46vh; margin: 0; overflow-y: auto; }
 .pl-note { padding: 2px 0 8px; font-size: 12.5px; line-height: 1.5; color: var(--warn); }
 .mcp-status.wait i { background: var(--warn); }
 .role-menu { width: 340px; max-height: min(460px, 70vh / var(--ui-scale, 1)); overflow-y: auto; }

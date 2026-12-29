@@ -2,6 +2,7 @@
 // what it does: #hang, #fail, #empty, #flaky, #slow N, #md text, or
 // #tool Name {json}, with #thenhang to hang once the tool has run, or
 // #steps [["Name", {json}], …] #then text, which ends with that text.
+// When Noesys asks it to go on, it has nothing to add and says the same again.
 // Images that a tool returned are collected in `shown`; a prompt with #blind refuses them.
 // #by {"m1": "…", "m2": "…"} gives each model words of its own.
 // It is also a web search service, of each kind Noesys knows: the query #searchhang
@@ -96,6 +97,10 @@ export async function startMock() {
     if (shots.length && raw.includes('#blind')) return fail('this model does not support image input');
     shown.push(...shots.flatMap((x) => x.content.filter((p) => p.type === 'image_url').map((p) => p.image_url.url)));
     messages.splice(0, messages.length, ...messages.filter((x) => !shots.includes(x)));
+    // The one about a reply that was cut off has the user's next message after it.
+    const isNote = (x) => x.role === 'user' && /^\[Note from Noesys(?!.*was cut off)/.test(x.content);
+    const noted = isNote(messages[messages.length - 1]) && messages.findLast((x) => x.role === 'assistant' && x.content).content;
+    messages.splice(0, messages.length, ...messages.filter((x) => !isNote(x)));
     const last = messages[messages.length - 1];
     let text = messages.filter((m) => m.role === 'user').pop()?.content ?? '';
     if (Array.isArray(text)) text = text.map((p) => p.text || '').join('\n');
@@ -115,6 +120,7 @@ export async function startMock() {
       res.end();
     };
     const say = (content) => { start(); send({ content }); done(); };
+    if (noted) return say(noted);
     if (text.includes('#by ')) return say('A title'); // the request to write one quotes the prompt
 
     let m;

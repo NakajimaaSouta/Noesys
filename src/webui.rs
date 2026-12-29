@@ -11,6 +11,7 @@ use crate::proof;
 use crate::router::{Lineup, NoAnswer, Router};
 use crate::server::{err, AppState, Shared};
 use crate::team;
+use crate::tools::background::Background;
 use crate::tools::{self, ToolCtx};
 use crate::types::{Block, Message, Request, Role, Usage};
 use axum::extract::{Path as UrlPath, Query, State};
@@ -74,6 +75,8 @@ mod backup;
 mod search;
 mod spending;
 mod documents;
+mod unfinished;
+pub use unfinished::recover;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ChatMeta {
@@ -143,6 +146,8 @@ pub struct ChatHandle {
     /// Held while the chat's file is read and rewritten.
     file: Mutex<()>,
     queue: Mutex<Queue>,
+    /// The commands that its agent runs in the background.
+    background: Arc<Background>,
 }
 
 /// Messages written while a reply runs. They are kept in memory only.
@@ -173,6 +178,7 @@ struct LiveTurn {
 impl ChatHandle {
     fn new(agent: Agent, meta: ChatMeta, cancel: Arc<AtomicBool>) -> Arc<Self> {
         Arc::new(ChatHandle {
+            background: agent.ctx.background.clone(),
             agent: tokio::sync::Mutex::new(agent),
             meta: Mutex::new(meta),
             cancel,
@@ -260,16 +266,36 @@ impl ChatHandle {
         let meta = self.meta.lock().unwrap().clone();
         match agent {
             Some(a) => save_chat(&meta, a),
-            None => rewrite_meta(&meta),
+            None => rewrite_meta(&meta).map(|()| unfinished::still_running(&meta.id)),
         }
+    }
+
+    /// Keep a copy of the chat in the middle of a reply (see unfinished.rs). `title` is
+    /// for one that has none yet.
+    fn keep_copy(&self, agent: &Agent, title: &str) {
+        let _file = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_deleted() {
+            return;
+        }
+        let mut chat = chat_file(&self.meta.lock().unwrap().clone(), agent);
+        if chat.meta.title == NEW_TITLE {
+            chat.meta.title = title.into();
+        }
+        let changes = agent.ctx.changes.lock().unwrap().as_mut().and_then(|r| r.so_far());
+        let end = agent.messages.len().saturating_sub(1);
+        chat.turns.extend(changes.map(|id| TurnMark { id, start: agent.turn_start, end }));
+        // Nothing depends on the copy as long as Noesys isn't closed before the reply ends.
+        let _ = unfinished::keep(&chat);
     }
 
     /// Delete the chat's file for good, also if a turn is about to save it.
     fn erase(&self, id: &str) {
         self.deleted.store(true, Ordering::SeqCst);
         self.cancel.store(true, Ordering::Relaxed);
+        self.background.end_all();
         let _file = self.file.lock().unwrap_or_else(|e| e.into_inner());
         let _ = std::fs::remove_file(chat_path(id));
+        unfinished::done(id);
         changes::forget(id);
     }
 
@@ -370,6 +396,8 @@ pub fn routes() -> axum::Router<Shared> {
         .route("/api/chats/:id/live", get(live))
         .route("/api/chats/:id/export", get(export))
         .route("/api/chats/:id/diff", get(chat_diff))
+        .route("/api/chats/:id/background", get(background_commands))
+        .route("/api/chats/:id/background/:n/stop", post(stop_background))
         .route("/api/chats/:id/changes/:turn", get(preview_revert).post(revert))
         .route("/api/chats/:id/proof/:turn", get(prove_command).post(prove))
         .route("/api/approvals/:id", post(approve))
@@ -492,8 +520,12 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+fn chat_file(meta: &ChatMeta, agent: &Agent) -> ChatFile {
+    ChatFile { meta: meta.clone(), usage: agent.usage, tps: agent.last_tps, messages: agent.messages.clone(), turns: agent.turns.clone(), climbs: agent.climbs.clone() }
+}
+
 fn save_chat(meta: &ChatMeta, agent: &Agent) -> anyhow::Result<()> {
-    write_chat(&ChatFile { meta: meta.clone(), usage: agent.usage, tps: agent.last_tps, messages: agent.messages.clone(), turns: agent.turns.clone(), climbs: agent.climbs.clone() })
+    write_chat(&chat_file(meta, agent))
 }
 
 fn write_chat(file: &ChatFile) -> anyhow::Result<()> {
@@ -540,7 +572,7 @@ fn noop_sink() -> Sink {
     Arc::new(|_| {})
 }
 
-fn make_ctx(st: &AppState, meta: &ChatMeta, cancel: Arc<AtomicBool>) -> Arc<ToolCtx> {
+fn make_ctx(st: &AppState, meta: &ChatMeta, cancel: Arc<AtomicBool>, background: Arc<Background>) -> Arc<ToolCtx> {
     let cfg = st.config();
     let perms = Permissions::new(&cfg.permissions, Approver::Web(st.pending.clone()));
     if let Some(m) = permissions::parse_mode(&meta.permission_mode) {
@@ -557,6 +589,8 @@ fn make_ctx(st: &AppState, meta: &ChatMeta, cancel: Arc<AtomicBool>) -> Arc<Tool
         changes: Default::default(),
         planned: Default::default(),
         asker: Default::default(),
+        background,
+        room: Default::default(),
     })
 }
 
@@ -569,7 +603,7 @@ fn set_role(agent: &mut Agent, meta: &ChatMeta) {
 }
 
 /// Give a chat that is already loaded the settings and permission rules saved
-/// since; its mode, "always" grants, files read and tasks stay.
+/// since; its mode, "always" grants, files read, tasks and background commands stay.
 fn refresh_config(st: &AppState, agent: &mut Agent, meta: &ChatMeta) {
     let config = st.config();
     let old = agent.ctx.clone();
@@ -589,12 +623,14 @@ fn refresh_config(st: &AppState, agent: &mut Agent, meta: &ChatMeta) {
         changes: Default::default(),
         planned: Default::default(),
         asker: Default::default(),
+        background: old.background.clone(),
+        room: Default::default(),
     });
     set_role(agent, meta);
 }
 
-fn build_agent(st: &AppState, meta: &ChatMeta, cancel: Arc<AtomicBool>, messages: Vec<Message>, usage: Usage) -> Agent {
-    let ctx = make_ctx(st, meta, cancel);
+fn build_agent(st: &AppState, meta: &ChatMeta, cancel: Arc<AtomicBool>, background: Arc<Background>, messages: Vec<Message>, usage: Usage) -> Agent {
+    let ctx = make_ctx(st, meta, cancel, background);
     let mut a = Agent::new(ctx, meta.model.clone(), false, noop_sink());
     a.messages = messages;
     a.usage = usage;
@@ -621,7 +657,8 @@ async fn get_chat(st: &Shared, id: &str) -> Result<Arc<ChatHandle>, Response> {
         (Err(e), None) => return Err(e),
     };
     let cancel = loaded.as_ref().map(|h| h.cancel.clone()).unwrap_or_default();
-    let mut agent = build_agent(st, &f.meta, cancel.clone(), f.messages, f.usage);
+    let background = loaded.as_ref().map(|h| h.background.clone()).unwrap_or_default();
+    let mut agent = build_agent(st, &f.meta, cancel.clone(), background, f.messages, f.usage);
     agent.last_tps = f.tps;
     agent.turns = f.turns;
     agent.climbs = f.climbs;
@@ -673,6 +710,7 @@ fn check_dir(p: &str) -> Result<String, Response> {
 enum Part {
     Text { text: String },
     Tool { id: String, name: String, summary: String, input: Value, result: Option<String>, is_error: bool },
+    Notice { text: String },
 }
 
 #[derive(Serialize)]
@@ -766,12 +804,19 @@ fn add_message(items: &mut Vec<Item>, i: usize, m: &Message) {
                 .content
                 .iter()
                 .filter_map(|b| match b {
-                    Block::Text { text } => match crate::skills::marker_name(text) {
-                        Some(n) => {
+                    Block::Text { text } => match (crate::skills::marker_name(text), crate::notes::shown(text)) {
+                        (Some(n), _) => {
                             skill = Some(n.to_string());
                             None
                         }
-                        None => Some(text.as_str()),
+                        // What Noesys told the model is part of the reply.
+                        (_, Some(text)) => {
+                            if let Some(Item::Assistant { parts, .. }) = items.last_mut() {
+                                parts.push(Part::Notice { text });
+                            }
+                            None
+                        }
+                        _ => Some(text.as_str()),
                     },
                     _ => None,
                 })
@@ -1044,6 +1089,20 @@ async fn chat_diff(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -> Re
     Json(json!({"files": files.unwrap_or_default()})).into_response()
 }
 
+/// The commands that run in the background of a chat, and those that ended lately.
+async fn background_commands(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -> Response {
+    let h = tri!(get_chat(&st, &id).await);
+    Json(json!({"commands": h.background.list()})).into_response()
+}
+
+async fn stop_background(State(st): State<Shared>, UrlPath((id, n)): UrlPath<(String, u32)>) -> Response {
+    let h = tri!(get_chat(&st, &id).await);
+    if !h.background.stop(n).await {
+        return err(StatusCode::NOT_FOUND, "this command is not running any more");
+    }
+    Json(json!({"commands": h.background.list()})).into_response()
+}
+
 /// The branch checked out at `dir` (or the short commit when HEAD is detached),
 /// found by walking up to the nearest `.git` directory or gitfile (worktrees).
 fn git_branch(dir: &std::path::Path) -> Option<String> {
@@ -1135,7 +1194,7 @@ fn chat_metas() -> Vec<ChatMeta> {
 fn mentions(f: &ChatFile, needle: &str) -> bool {
     f.meta.title.to_lowercase().contains(needle)
         || f.messages.iter().flat_map(|m| &m.content).any(|b| match b {
-            Block::Text { text } => crate::skills::marker_name(text).is_none() && text.to_lowercase().contains(needle),
+            Block::Text { text } => crate::skills::marker_name(text).is_none() && crate::notes::shown(text).is_none() && text.to_lowercase().contains(needle),
             _ => false,
         })
 }
@@ -1219,7 +1278,7 @@ async fn create_chat(State(st): State<Shared>, Json(b): Json<CreateBody>) -> Res
         branched: None,
     };
     let cancel = Arc::new(AtomicBool::new(false));
-    let agent = build_agent(&st, &meta, cancel.clone(), Vec::new(), Usage::default());
+    let agent = build_agent(&st, &meta, cancel.clone(), Default::default(), Vec::new(), Usage::default());
     if let Err(e) = save_chat(&meta, &agent) {
         return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
@@ -1265,7 +1324,7 @@ async fn branch(State(st): State<Shared>, UrlPath(id): UrlPath<String>, Json(b):
     meta.archived = false;
     // A new agent: "always" grants, files read and tokens used belong to the original.
     let cancel = Arc::new(AtomicBool::new(false));
-    let mut agent = build_agent(&st, &meta, cancel.clone(), messages, Usage::default());
+    let mut agent = build_agent(&st, &meta, cancel.clone(), Default::default(), messages, Usage::default());
     agent.repair_after_interrupt();
     // How a reply came about is still true, unless the copy ends in the middle of it.
     agent.climbs = source.climbs.iter().filter(|c| c.end < agent.messages.len()).cloned().collect();
@@ -1444,7 +1503,7 @@ async fn patch_chat(State(st): State<Shared>, UrlPath(id): UrlPath<String>, Json
                 let (messages, usage, tps) = (std::mem::take(&mut agent.messages), agent.usage, agent.last_tps);
                 let turns = std::mem::take(&mut agent.turns);
                 let climbs = std::mem::take(&mut agent.climbs);
-                *agent = build_agent(&st, &meta, h.cancel.clone(), messages, usage);
+                *agent = build_agent(&st, &meta, h.cancel.clone(), h.background.clone(), messages, usage);
                 agent.last_tps = tps;
                 agent.turns = turns;
                 agent.climbs = climbs;
@@ -1731,7 +1790,11 @@ const MAX_IMAGES_PER_MESSAGE: usize = 10;
 async fn check_rewind(h: &ChatHandle, idx: Option<usize>) -> Result<(), Response> {
     let Some(idx) = idx else { return Ok(()) };
     let agent = h.agent.lock().await;
-    let ok = agent.messages.get(idx).is_some_and(|m| m.role == Role::User && m.content.iter().any(|b| !matches!(b, Block::ToolResult { .. })));
+    let users = |b: &Block| match b {
+        Block::Text { text } => crate::notes::shown(text).is_none(),
+        b => !matches!(b, Block::ToolResult { .. }),
+    };
+    let ok = agent.messages.get(idx).is_some_and(|m| m.role == Role::User && m.content.iter().any(users));
     if ok {
         Ok(())
     } else {
@@ -1962,6 +2025,7 @@ async fn climb_up(h: &Arc<ChatHandle>, agent: &mut Agent, ladder: &[String], sys
         agent.set_model(model.clone());
         h.emit(json!({"type": "climb", "attempts": attempts, "model": model}));
         let start = agent.snapshot();
+        let started = agent.ctx.background.last();
         let before = agent.messages.len();
         let result = agent.run_turn_with(text.to_string(), images.clone()).await;
         if result.is_err() && agent.messages.len() == before {
@@ -1986,6 +2050,8 @@ async fn climb_up(h: &Arc<ChatHandle>, agent: &mut Agent, ladder: &[String], sys
         if !next || at_limit.is_some() {
             break result;
         }
+        // First, because they could go on writing. The next model can start its own.
+        agent.ctx.background.end_after(started).await;
         let mut problems = agent.ctx.changes.lock().unwrap().as_mut().map(|r| r.rollback()).unwrap_or_default();
         // Or the next model would add the same tasks and events again.
         let planned = std::mem::take(&mut *agent.ctx.planned.lock().unwrap());
@@ -2065,8 +2131,15 @@ async fn answer(st: &Shared, h: &Arc<ChatHandle>, id: &str, text: &str, images: 
     }
     agent.set_user_system(&system);
     start_recording(h, &agent, id, &dropped);
+    let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("Image").trim();
+    let stand_in = clip_chars(first, 60);
+    agent.keep = Some({
+        let (h, title) = (h.clone(), stand_in.clone());
+        Arc::new(move |agent: &Agent| h.keep_copy(agent, &title))
+    });
     // An agent has models of its own; the chat's only stands in for them.
     let ladder = if agent.role.is_none() { st.router().ladder(&agent.model) } else { Vec::new() };
+    agent.climbing = !ladder.is_empty();
     let result = match ladder.is_empty() {
         true => agent.run_turn_with(text.to_string(), images).await,
         false => climb_up(h, &mut agent, &ladder, &system, text, images, &joined).await,
@@ -2092,8 +2165,6 @@ async fn answer(st: &Shared, h: &Arc<ChatHandle>, id: &str, text: &str, images: 
     stop_recording(h, &mut agent, &answer);
     // The meta is changed in place: the chat can be renamed, pinned or moved
     // while the turn runs.
-    let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("Image").trim();
-    let stand_in = clip_chars(first, 60);
     let untitled = {
         let mut meta = h.meta.lock().unwrap();
         let untitled = meta.title == NEW_TITLE;
@@ -2106,6 +2177,9 @@ async fn answer(st: &Shared, h: &Arc<ChatHandle>, id: &str, text: &str, images: 
     };
     // Before the title, which can take a while: the reply is safe from here on.
     let mut saved = h.persist(Some(&agent));
+    if saved.is_ok() {
+        unfinished::done(id);
+    }
     if untitled && result.is_ok() && settings.title_generation {
         if let Some(t) = generate_title(&agent, text, &answer, &h.cancel).await {
             let renamed = {
@@ -2131,7 +2205,7 @@ async fn answer(st: &Shared, h: &Arc<ChatHandle>, id: &str, text: &str, images: 
     let todos = agent.ctx.todos.lock().unwrap().clone();
     let (usage, tps, context) = (agent.usage, agent.last_tps, context_view(&agent));
     agent.sink = noop_sink();
-    agent.inbox = None;
+    (agent.inbox, agent.keep) = (None, None);
     drop(agent);
     h.emit(json!({"type": "done", "usage": usage, "tps": tps, "title": title, "todos": todos, "context": context}));
     result.is_ok() && !h.cancel.load(Ordering::SeqCst)
@@ -2202,6 +2276,7 @@ async fn export(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -> Respo
                 md.push_str("## Assistant\n\n");
                 for p in parts {
                     match p {
+                        Part::Notice { text } => md.push_str(&format!("> {text}\n\n")),
                         Part::Text { text } => md.push_str(&format!("{}\n\n", close_fence(&text))),
                         Part::Tool { summary, result, is_error, .. } => {
                             md.push_str(&format!("**{}** `{}`\n\n", if is_error { "✗" } else { "●" }, summary));

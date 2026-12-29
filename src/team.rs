@@ -26,6 +26,8 @@ pub enum Access {
 impl Access {
     pub fn allows(self, tool: &str) -> bool {
         match (self, class_of(tool)) {
+            // It has no commands to look after.
+            (Access::Read, _) if tool == "BashOutput" => false,
             (Access::All, _) | (_, Class::ReadOnly) => true,
             (Access::Read, _) => matches!(tool, "WebFetch" | "WebSearch"),
             // Nobody knows what an MCP tool changes, unless its server says that it doesn't.

@@ -22,6 +22,7 @@ const HELP: &str = "Commands:
   /compact [focus]      summarise the conversation to free context
   /cost                 token usage this session
   /todos                show the task list
+  /background [stop <n>] list the commands running in the background, or stop one
   /permissions [mode]   show or set: ask | accept-edits | bypass
   /init                 have the agent write a NOESYS.md for this project
   /sessions             list saved sessions (resume with: noesys --resume <id>)
@@ -44,6 +45,7 @@ pub fn install_ctrl_c(cancel: Arc<AtomicBool>) {
                 eprintln!("\n{}[interrupting…]{}", ui::YELLOW, ui::RESET);
             } else {
                 println!();
+                tools::kill_all(); // background commands
                 std::process::exit(0);
             }
         }
@@ -67,7 +69,7 @@ async fn read_input() -> Option<String> {
 }
 
 /// A new conversation has read no files and allowed nothing with "always".
-/// The permission mode stays as set.
+/// The permission mode stays as set, and background commands go on.
 fn new_chat(old: &tools::ToolCtx) -> Arc<tools::ToolCtx> {
     let perms = Permissions::new(&old.config.permissions, Approver::Terminal);
     perms.set_mode(old.perms.mode.lock().unwrap().clone());
@@ -82,21 +84,32 @@ fn new_chat(old: &tools::ToolCtx) -> Arc<tools::ToolCtx> {
         changes: Default::default(),
         planned: Default::default(),
         asker: Default::default(),
+        background: old.background.clone(),
+        room: Default::default(),
     })
 }
 
-fn save(agent: &Agent, id: &str) {
-    let s = Session {
+pub fn session(agent: &Agent, id: &str) -> Session {
+    Session {
         id: id.to_string(),
         cwd: agent.ctx.cwd.display().to_string(),
         model: agent.model.clone(),
         updated: chrono::Local::now().to_rfc3339(),
         usage: agent.usage,
         messages: agent.messages.clone(),
-    };
-    if let Err(e) = s.save() {
+    }
+}
+
+fn save(agent: &Agent, id: &str) {
+    if let Err(e) = session(agent, id).save() {
         eprintln!("{}could not save session: {e}{}", ui::YELLOW, ui::RESET);
     }
+}
+
+/// Save the session at every step as well: the window can be closed in the middle of a reply.
+pub fn save_while_working(agent: &mut Agent, id: &str) {
+    let id = id.to_string();
+    agent.keep = Some(Arc::new(move |agent| drop(session(agent, &id).save())));
 }
 
 /// The reply's final text, or None when the turn failed (the error is printed).
@@ -174,6 +187,7 @@ pub async fn repl(mut agent: Agent, mut session_id: String) -> Result<()> {
     if !agent.messages.is_empty() {
         println!("{}(resumed session {session_id} with {} messages){}", ui::DIM, agent.messages.len(), ui::RESET);
     }
+    save_while_working(&mut agent, &session_id);
     loop {
         let Some(input) = read_input().await else { break };
         let input = input.trim().to_string();
@@ -191,6 +205,7 @@ pub async fn repl(mut agent: Agent, mut session_id: String) -> Result<()> {
                     agent.last_prompt_tokens = 0;
                     agent.ctx = new_chat(&agent.ctx);
                     session_id = session::new_id();
+                    save_while_working(&mut agent, &session_id);
                     println!("{}conversation cleared{}", ui::DIM, ui::RESET);
                 }
                 "model" => {
@@ -247,6 +262,30 @@ pub async fn repl(mut agent: Agent, mut session_id: String) -> Result<()> {
                 "todos" => {
                     let t = agent.ctx.todos.lock().unwrap().clone();
                     println!("{}", if t.is_empty() { "(no tasks)".into() } else { tools::render_todos(&t) });
+                }
+                "background" => {
+                    let commands = &agent.ctx.background;
+                    if let Some(n) = arg.strip_prefix("stop").map(str::trim) {
+                        let stopped = match n.parse() {
+                            Ok(n) => commands.stop(n).await,
+                            Err(_) => false,
+                        };
+                        println!("{}", if stopped { "stopped" } else { "there is no such command running; /background lists them" });
+                        continue;
+                    }
+                    let list = commands.list();
+                    if list.is_empty() {
+                        println!("no background commands");
+                    }
+                    for c in list {
+                        let state = if c.running { format!("{}running{}", ui::GREEN, ui::RESET) } else { c.code.map_or("stopped".into(), |code| format!("exit code {code}")) };
+                        println!("  {}{}{}  {state}  {}", ui::BOLD, c.id, ui::RESET, c.command.lines().next().unwrap_or(""));
+                        let lines: Vec<&str> = c.output.trim_end().lines().collect();
+                        let last = lines[lines.len().saturating_sub(5)..].join("\n");
+                        if !last.is_empty() {
+                            println!("{}{}{}", ui::DIM, ui::indent(&ui::preview(&last, 5), "     ", "     "), ui::RESET);
+                        }
+                    }
                 }
                 "permissions" => {
                     let mode = match arg {

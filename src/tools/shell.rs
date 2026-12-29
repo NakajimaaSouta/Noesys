@@ -2,14 +2,16 @@
 
 use super::{clip, ToolCtx, ToolOutput};
 use anyhow::{anyhow, Result};
+use regex::Regex;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 
 /// Output kept in memory per stream: this much of its start and of its end.
 const KEEP: usize = 512 * 1024;
@@ -27,8 +29,9 @@ fn shell_command(cmd: &str) -> Command {
         // Force UTF-8 output so non-ASCII survives the pipe. The encoding for text piped to
         // programs has no byte order mark: they would get it as part of the text.
         // A console that reads UTF-8 already (`chcp 65001`) would add one of its own.
+        // The command has a line of its own, which is the one that an error shows.
         let script = format!(
-            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.UTF8Encoding]::new($false); if ([Console]::InputEncoding.CodePage -eq 65001) {{ [Console]::InputEncoding=$OutputEncoding }}; {cmd}"
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.UTF8Encoding]::new($false); if ([Console]::InputEncoding.CodePage -eq 65001) {{ [Console]::InputEncoding=$OutputEncoding }}\n{cmd}"
         );
         c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script]);
         c
@@ -218,8 +221,39 @@ pub struct Ran {
     left_open: bool,
 }
 
+/// The command in the words of this system's shell, as far as it was written for another.
+pub(super) fn fitted(cmd: &str) -> Cow<'_, str> {
+    if cfg!(windows) { super::powershell::translate(cmd) } else { Cow::Borrowed(cmd) }
+}
+
+/// What a terminal would show in the end: no colours, and only the last state of a line
+/// that a progress bar wrote over again and again.
+pub(super) fn tidy(text: &str) -> String {
+    static ESCAPES: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][0-9A-Za-z]|[@-Z\\^_=>])").expect("valid pattern")
+    });
+    if !text.contains(['\x1b', '\r', '\x08']) {
+        return text.into();
+    }
+    let line = |l: &str| {
+        let l = l.trim_end_matches('\r');
+        let l = l.rsplit('\r').find(|part| !part.trim().is_empty()).unwrap_or("");
+        let mut out = String::with_capacity(l.len());
+        for c in l.chars() {
+            if c == '\x08' {
+                out.pop();
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    };
+    ESCAPES.replace_all(text, "").split('\n').map(line).collect::<Vec<_>>().join("\n")
+}
+
 /// Run a command and report its own exit code, which Windows PowerShell replaces.
 pub async fn run_exact(cmd: &str, cwd: &Path, env: &BTreeMap<String, String>, timeout: Duration) -> Result<Ran> {
+    let cmd = fitted(cmd);
     let cmd = if cfg!(windows) {
         format!("{cmd}\n$ok = $?; if ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}; if (-not $ok) {{ exit 1 }}")
     } else {
@@ -231,14 +265,15 @@ pub async fn run_exact(cmd: &str, cwd: &Path, env: &BTreeMap<String, String>, ti
 /// Windows PowerShell calls a program that wrote to stderr a failure once that output is
 /// redirected (`cargo build 2>&1`), whatever its exit code. This doesn't use `exit`, which
 /// would drop a table that is still being laid out.
-fn real_result(cmd: &str) -> String {
+pub(super) fn real_result(cmd: &str) -> String {
     if !cfg!(windows) {
         return cmd.to_string();
     }
     format!("{cmd}\nif (-not $? -and -not (($Error | Select-Object -First 1 -ExpandProperty FullyQualifiedErrorId) -like 'NativeCommandError*' -and $LASTEXITCODE -eq 0)) {{ Write-Error . -ErrorAction SilentlyContinue }}")
 }
 
-async fn run(cmd: &str, cwd: &Path, env: &BTreeMap<String, String>, timeout: Duration) -> Result<Ran> {
+/// Start a command in the shell, with pipes for its output.
+pub(super) fn spawn(cmd: &str, cwd: &Path, env: &BTreeMap<String, String>) -> Result<Child> {
     let mut c = shell_command(cmd);
     c.current_dir(cwd)
         .envs(env)
@@ -246,11 +281,15 @@ async fn run(cmd: &str, cwd: &Path, env: &BTreeMap<String, String>, timeout: Dur
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let mut child = c.spawn().map_err(|e| match e.raw_os_error() {
+    c.spawn().map_err(|e| match e.raw_os_error() {
         // ERROR_FILENAME_EXCED_RANGE: Windows takes about 32,000 characters.
         Some(206) if cfg!(windows) => anyhow!("the command is too long for Windows ({} characters; about 32,000 fit). Write the script or its data to a file, then run that", cmd.len()),
         _ => anyhow!("failed to start shell: {e}"),
-    })?;
+    })
+}
+
+async fn run(cmd: &str, cwd: &Path, env: &BTreeMap<String, String>, timeout: Duration) -> Result<Ran> {
+    let mut child = spawn(cmd, cwd, env)?;
     let mut tree = ProcessTree::new(child.id());
     // Read the pipes on their own so a killed command still reports what it
     // printed before it was stopped.
@@ -275,7 +314,7 @@ async fn run(cmd: &str, cwd: &Path, env: &BTreeMap<String, String>, timeout: Dur
     })
     .await
     .is_err();
-    let (stdout, stderr) = (stdout.lock().unwrap().text(), stderr.lock().unwrap().text());
+    let (stdout, stderr) = (tidy(&stdout.lock().unwrap().text()), tidy(&stderr.lock().unwrap().text()));
     let mut s = String::new();
     if !stdout.trim().is_empty() {
         s.push_str(stdout.trim_end());
@@ -298,7 +337,7 @@ pub async fn bash(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
         true => ctx.changes.lock().unwrap().as_ref().map(|r| r.state()),
         false => None,
     };
-    let ran = run(&real_result(cmd), &ctx.cwd, &ctx.config.env, Duration::from_millis(timeout_ms)).await;
+    let ran = run(&real_result(&fitted(cmd)), &ctx.cwd, &ctx.config.env, Duration::from_millis(timeout_ms)).await;
     // First, so that what a check changed itself doesn't make it look outdated.
     ctx.after_command(folder).await;
     let ran = ran?;
@@ -315,7 +354,10 @@ pub async fn bash(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
     s.push_str(&format!("\n[exit code {}]", ran.code.unwrap_or(-1)));
     let s = clip(&s, 30_000);
     Ok(match ran.code {
-        None => ToolOutput::err(format!("Command timed out after {timeout_ms} ms and was killed\n{s}")),
+        None => ToolOutput::err(format!(
+            "Command timed out after {timeout_ms} ms and was killed. If it needs longer, set timeout_ms (at most 600000). \
+             If it doesn't end by itself, like a server or a watcher, start it with background: true.\n{s}"
+        )),
         Some(0) => ToolOutput::ok(s),
         Some(_) => ToolOutput::err(s),
     })
@@ -373,10 +415,63 @@ mod tests {
     async fn a_background_process_does_not_hold_the_turn() {
         let (ctx, dir) = test_ctx("background");
         let t0 = Instant::now();
-        let cmd = if cfg!(windows) { "Start-Process -NoNewWindow ping -ArgumentList '-n','25','127.0.0.1'; 'started'" } else { "sleep 25 & echo started" };
+        let cmd = if cfg!(windows) { "$p = Start-Process -NoNewWindow -PassThru ping -ArgumentList '-n','25','127.0.0.1'; \"started=$($p.Id)\"" } else { "sleep 25 & echo started=$!" };
         let out = bash(&ctx, &json!({"command": cmd})).await.unwrap();
+        // It holds this test's pipes too, until it ends.
+        let pid = out.content.lines().find_map(|l| l.strip_prefix("started=")).and_then(|p| p.trim().parse().ok());
+        kill_tree(pid.unwrap_or_else(|| panic!("{}", out.content)));
         assert!(t0.elapsed() < Duration::from_secs(20), "waited {:?}", t0.elapsed());
-        assert!(out.content.contains("started") && out.content.contains("still running"), "{}", out.content);
+        assert!(out.content.contains("still running"), "{}", out.content);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn output_is_what_a_terminal_shows_in_the_end() {
+        for (raw, shown) in [
+            ("one\r\ntwo\r\n", "one\ntwo\n"),
+            ("\x1b[32m✓\x1b[0m ok\x1b[K\x1b]0;title\x07 now", "✓ ok now"),
+            ("a\rLoading 1%\rLoading 100%\r\nnext", "Loading 100%\nnext"),
+            ("Loading 100%\r          \r\n", "Loading 100%\n"),
+            ("|\x08/\x08-\x08 done", " done"),
+            ("tab\tstays [1] 5%", "tab\tstays [1] 5%"),
+        ] {
+            assert_eq!(tidy(raw), shown, "{raw:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn commands_for_bash_run_in_windows_powershell() {
+        let (ctx, dir) = test_ctx("bashisms");
+        let run = |cmd: &'static str| {
+            let (ctx, input) = (&ctx, json!({"command": cmd}));
+            async move { (cmd, bash(ctx, &input).await.unwrap()) }
+        };
+        // Every start of PowerShell takes a while, so all at once.
+        let (good, bad) = tokio::join!(
+            futures_util::future::join_all([
+                ("echo one && echo two", "one\ntwo\n[exit code 0]"),
+                (r#"cmd /c "exit 3" || echo fallback"#, "fallback\n[exit code 0]"),
+                (r#"cmd /c "exit 3" && echo never || echo fallback"#, "fallback\n[exit code 0]"),
+                (r#"echo a || echo never && echo b"#, "a\nb\n[exit code 0]"),
+                // It writes to stderr, but it didn't fail.
+                (r#"cmd /c "echo note 1>&2" 2>&1 >$null && echo onward"#, "onward\n[exit code 0]"),
+                (r#"cmd /c "echo note 1>&2" 2>/dev/null; echo end"#, "end\n[exit code 0]"),
+                ("A_B='x y' cmd /c echo %A_B%", "x y\n[exit code 0]"),
+                ("if ($true) { echo in && echo side } && echo out", "in\nside\nout\n[exit code 0]"),
+            ].map(|(cmd, says)| async move { (says, run(cmd).await) })),
+            futures_util::future::join_all([
+                (r#"echo first && cmd /c "exit 3" && echo never"#, "first\n[exit code 1]"),
+                (r#"cmd /c "exit 3" || cmd /c "exit 4""#, "(no output)\n[exit code 1]"),
+                ("Get-Item nope && echo never", "nope"),
+            ].map(|(cmd, says)| async move { (says, run(cmd).await) })),
+        );
+        for (says, (cmd, out)) in good {
+            assert!(!out.is_error && out.content == says, "{cmd}: {}", out.content);
+        }
+        for (says, (cmd, out)) in bad {
+            assert!(out.is_error && out.content.contains(says) && !out.content.contains("never\n"), "{cmd}: {}", out.content);
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

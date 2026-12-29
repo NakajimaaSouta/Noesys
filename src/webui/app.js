@@ -695,7 +695,7 @@ function showPanel(on, remember = true) {
   document.body.classList.toggle('panel-open', on);
   if (remember && PANEL_WIDE.matches) localStorage.setItem('noesys.panel', on ? '1' : '0');
   renderPanel();
-  if (on) { loadConnectors(); loadDiff(); }
+  if (on) { loadConnectors(); loadDiff(); loadCommands(); }
   if (atBottom && !isPage(S.view)) scrollBottom();
 }
 
@@ -709,6 +709,64 @@ async function loadDiff() {
     if (req === S.diffReq) S.diff = { id, files };
   } catch { return; } // what is shown stays
   renderPanel();
+}
+
+/// The commands that the agent started and left running: servers, watchers, long builds.
+/// Looked at again and again while one runs and the panel is open.
+let commandsTimer;
+async function loadCommands() {
+  clearTimeout(commandsTimer);
+  const id = S.chat && S.chat.id;
+  if (!id || !panelOpen()) return;
+  const req = S.commandsReq = (S.commandsReq || 0) + 1;
+  let list;
+  try { list = (await api(`/api/chats/${id}/background`)).commands; } catch { return; } // what is shown stays
+  if (req === S.commandsReq) showCommands(id, list);
+}
+
+function showCommands(id, list) {
+  const shown = (v) => JSON.stringify(v && [v.id, v.list.map((c) => [c.id, commandState(c)])]);
+  const was = shown(S.commands);
+  S.commands = { id, list };
+  if (shown(S.commands) !== was) renderPanel();
+  if (S.commandShown) S.commandShown();
+  clearTimeout(commandsTimer);
+  if (list.some((c) => c.running)) commandsTimer = setTimeout(loadCommands, 3000);
+}
+
+const commandList = () => (S.commands && S.chat && S.commands.id === S.chat.id ? S.commands.list : []);
+const commandTime = (s) => (s < 60 ? 'less than a minute' : s < 7200 ? plural(Math.floor(s / 60), 'minute') : plural(Math.floor(s / 3600), 'hour'));
+
+/// The dot of a command and what is said about it.
+const commandState = (c) => (c.running ? ['ready', `Running for ${commandTime(c.seconds)}`]
+  : c.code == null ? ['', 'Stopped'] : c.code === 0 ? ['', 'Finished'] : ['error', `Failed with exit code ${c.code}`]);
+
+async function stopCommand(n) {
+  const id = S.chat.id;
+  try {
+    const { commands } = await api(`/api/chats/${id}/background/${n}/stop`, { method: 'POST' });
+    if (S.chat && S.chat.id === id) showCommands(id, commands);
+  } catch (e) { toast(e.message, true); loadCommands(); }
+}
+
+/// What a background command printed. Follows it as long as the dialog is open.
+function commandDialog(n) {
+  const state = h('p', { class: 'small muted', style: 'margin:0 0 10px' }), out = h('pre', { class: 'cmd-out' });
+  const stop = h('button', { type: 'button', class: 'btn danger', onclick: async () => { stop.disabled = true; await stopCommand(n); } }, 'Stop');
+  const show = () => {
+    const c = commandList().find((x) => x.id === n);
+    if (!c) return;
+    const end = out.scrollHeight - out.scrollTop - out.clientHeight < 40;
+    state.textContent = commandState(c)[1];
+    stop.hidden = !c.running;
+    if (out.textContent !== c.output) out.textContent = c.output || '';
+    if (end) out.scrollTop = out.scrollHeight;
+  };
+  const m = modal('Background command', h('div', {}, h('pre', { class: 'cmd-line' }, commandList().find((c) => c.id === n).command), state, out,
+    h('div', { style: 'display:flex;justify-content:flex-end;margin-top:12px' }, stop)), { onclose: () => { S.commandShown = null; } });
+  m.el.classList.add('cmd-modal');
+  S.commandShown = show;
+  show();
 }
 
 let connectorTimer;
@@ -789,11 +847,19 @@ function renderPanel() {
       }), { ariaLabel: s.name }))),
     h('button', { type: 'button', class: 'btn pl-btn', 'data-k': 'manage', onclick: manage }, servers.length ? 'Manage' : 'Add a connector'));
 
+  // Background commands
+  const commands = commandList();
+  const background = !commands.length ? null : part('Background commands', ...commands.map((c) => h('div', { class: 'pl-conn pl-cmd' },
+    h('button', { type: 'button', class: 'pl-agent', 'data-k': 'cmd:' + c.id, title: `${c.command}\n\n${commandState(c)[1]}\nClick to see what it printed`, onclick: () => commandDialog(c.id) },
+      h('span', { class: 'mcp-status ' + commandState(c)[0] }, h('i')), h('span', { class: 'pl-t' }, c.command.trim().split('\n')[0])),
+    c.running ? h('button', { type: 'button', class: 'link-btn', 'data-k': 'stop:' + c.id, onclick: (e) => { e.currentTarget.disabled = true; stopCommand(c.id); } }, 'Stop')
+      : h('span', { class: 'pl-r' }, c.code == null ? 'stopped' : c.code === 0 ? 'finished' : 'failed'))));
+
   // Outputs and changes
   const files = S.diff && S.chat && S.diff.id === S.chat.id ? S.diff.files : [];
   const made = files.filter((f) => f.kind === 'created' && f.exists);
   const sum = files.reduce((a, f) => ({ added: a.added + f.added, removed: a.removed + f.removed }), { added: 0, removed: 0 });
-  panel.replaceChildren(...[env, agent ? agentsPart(folded, row) : null, context, connectors,
+  panel.replaceChildren(...[env, agent ? agentsPart(folded, row) : null, context, connectors, background,
     made.length ? part('Outputs', ...made.map((f) => row('out:' + f.path, 'code', baseName(f.path), { title: f.path, run: () => viewOutput(f) }))) : null,
     files.length ? part('Changes', row('changes', 'diff', plusMinus(sum), { right: plural(files.length, 'file'), title: 'Show what this chat changed', run: () => diffDialog(files) })) : null].filter(Boolean));
   if (focused) panel.querySelector(`[data-k="${CSS.escape(focused)}"]`)?.focus();
@@ -1217,7 +1283,7 @@ function toolDetails(p) {
   } else if (p.name === 'Write' && typeof i.content === 'string') {
     parts.push(h('div', { class: 'label' }, str(i.file_path) || 'content'), h('pre', {}, clip(i.content, 20000)));
   } else if (p.name === 'Bash') {
-    parts.push(h('div', { class: 'label' }, str(i.description) || 'command'), h('pre', {}, str(i.command)));
+    parts.push(h('div', { class: 'label' }, (str(i.description) || 'command') + (i.background ? ' (in the background)' : '')), h('pre', {}, str(i.command)));
   } else if (p.name === 'Agent') {
     parts.push(h('div', { class: 'label' }, 'task'), h('pre', {}, str(i.prompt)));
   } else if (p.name !== 'TodoWrite') {
@@ -1694,7 +1760,8 @@ async function openChat(id, { follow = true, after = null } = {}) {
   const lastReply = [...S.items].reverse().find((x) => x.role === 'assistant');
   if (lastReply && v.tps > 0) lastReply.tps = v.tps;
   // A reply that still runs is replayed, with its errors.
-  const extra = after && !(v.busy && v.live) ? unsavedParts(after) : [];
+  const saved = (lastReply ? lastReply.parts : []).filter((p) => p.type === 'notice').map((p) => p.text);
+  const extra = after && !(v.busy && v.live) ? unsavedParts(after).filter((p) => !saved.includes(p.text)) : [];
   for (const p of (after && lastReply && lastReply.parts) || []) { // cards that were opened stay open
     const was = after.parts.find((q) => q.type === 'tool' && q.id === p.id);
     if (was) p.open = was.open;
@@ -1720,6 +1787,7 @@ async function openChat(id, { follow = true, after = null } = {}) {
   renderThread();
   if (stay) sc.scrollTop = top; else scrollBottom();
   loadDiff();
+  loadCommands();
   if (!running) return;
   // A reply still running (page reloaded, or opened in another tab): follow it here.
   if (follow && v.live) followChat(id);
@@ -1892,6 +1960,10 @@ function applyEvent(item, ev) {
       // Some servers use the same id again ("call_0"): the one still open is meant.
       const t = parts.find((p) => p.type === 'tool' && p.id === ev.id && p.result == null);
       if (t) { t.result = ev.content; t.is_error = ev.is_error; }
+      if (t && (t.name === 'BashOutput' || (t.input || {}).background)) {
+        clearTimeout(commandsTimer); // many come at once when a reply is replayed
+        commandsTimer = setTimeout(loadCommands, 100);
+      }
       break;
     }
     case 'sub_tool': {

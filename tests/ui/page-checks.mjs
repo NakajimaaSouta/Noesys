@@ -1304,6 +1304,55 @@ export const pageChecks = {
     equal(await page.run(() => $('#panel').hidden), true, 'it stays closed');
   },
 
+  async 'Background commands are in the side panel, with their output and a Stop'({ page, ws }) {
+    const cwd = path.join(ws, 'panel-commands');
+    fs.mkdirSync(cwd);
+    fs.writeFileSync(path.join(cwd, 'watch.mjs'), "console.log('watching <b>all</b>'); setInterval(() => console.log('tick'), 300);\n");
+    const r = await page.run(async (cwd, prompt) => {
+      const part = () => [...document.querySelectorAll('#panel .pl-part')].map((p) => p.innerText.trim()).find((t) => /^Background commands/.test(t));
+      const row = (k) => $(`#panel [data-k="${k}"]`);
+      const start = part();
+      Object.assign(S.draft, { cwd, permission_mode: 'bypass', mode: 'agent' });
+      await send(prompt);
+      await T.until(() => row('stop:1'), 'the command');
+      const listed = part();
+      row('cmd:1').click();
+      const out = () => $('.cmd-out').textContent;
+      await T.until(() => /tick/.test(out()), 'its output');
+      const first = out(), dialog = $('.modal').innerText;
+      await T.until(() => out().length > first.length, 'more of it');
+      T.button('.modal', 'Stop').click();
+      await T.until(() => /Stopped/.test($('.modal').innerText), 'the end');
+      const stop = T.button('.modal', 'Stop').hidden;
+      $('.modal [aria-label="Close"]').click();
+      const ended = part();
+      // Another chat has commands of its own.
+      await T.open(await T.chat('hello'));
+      await T.until(() => !part(), 'the other chat');
+      return { start, listed, first, dialog, stop, ended };
+    }, cwd, `#steps ${JSON.stringify([['Bash', { command: 'node watch.mjs', background: true }]])} #then It watches.`);
+    equal(r.start, undefined);
+    match(r.listed, /^Background commands\s+node watch\.mjs\s+Stop$/);
+    match(r.first, /^watching <b>all<\/b>\ntick/);
+    match(r.dialog, /node watch\.mjs[\s\S]*Running for less than a minute/);
+    equal(r.stop, true);
+    match(r.ended, /^Background commands\s+node watch\.mjs\s+stopped$/);
+  },
+
+  async 'What Noesys tells the model shows in the reply, also after a reload'({ page }) {
+    const read = () => [...document.querySelectorAll('#thread .notice')].map((e) => e.innerText);
+    const why = 'the last reply only said what comes next; asked the model to go on';
+    const id = await page.run(async () => {
+      Object.assign(S.draft, { permission_mode: 'bypass', mode: 'agent' });
+      await send('#md Let me look at the files.');
+      return S.chat.id;
+    });
+    deepEqual(await page.run(read), [why], 'once, although it came live and with the saved chat');
+    await page.load('#/c/' + id);
+    await page.run((id) => T.open(id), id);
+    deepEqual([await page.run(read), await page.run(() => document.querySelectorAll('.msg.user').length)], [[why], 1]);
+  },
+
   async 'Agents in the side panel: choose, change, and what happens when one has nothing left'({ page, mock }) {
     mock.refusing.set('page-coder', LIMIT).set('page-main', NO_CREDIT);
     const r = await page.run(async (task) => {

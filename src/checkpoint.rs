@@ -34,7 +34,7 @@ const MAX_STORES: usize = 4;
 const THREADS: usize = 8;
 
 /// Left out also where Git doesn't ignore them.
-const SKIP: [&str; 10] =
+pub const SKIP: [&str; 10] =
     [".git", ".hg", ".svn", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"];
 
 // ---------------------------------------------------------------- the copies

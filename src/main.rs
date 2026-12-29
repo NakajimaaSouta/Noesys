@@ -15,6 +15,7 @@ mod images;
 mod login_shell;
 mod mcp;
 mod memory;
+mod notes;
 mod permissions;
 mod planner;
 mod proof;
@@ -280,16 +281,10 @@ async fn run() -> Result<()> {
             prompt
         };
         repl::BUSY.store(true, std::sync::atomic::Ordering::Relaxed);
+        repl::save_while_working(&mut agent, &session_id);
         let answer = spending::scope("terminal", repl::run_turn_reporting(&mut agent, prompt)).await;
-        let s = session::Session {
-            id: session_id,
-            cwd: cwd.display().to_string(),
-            model: agent.model.clone(),
-            updated: chrono::Local::now().to_rfc3339(),
-            usage: agent.usage,
-            messages: agent.messages.clone(),
-        };
-        let _ = s.save();
+        let _ = repl::session(&agent, &session_id).save();
+        tools::kill_all(); // background commands
         let Some(answer) = answer else { std::process::exit(1) };
         if answer_only {
             println!("{answer}");
@@ -297,7 +292,9 @@ async fn run() -> Result<()> {
         return Ok(());
     }
 
-    spending::scope("terminal", repl::repl(agent, session_id)).await
+    let end = spending::scope("terminal", repl::repl(agent, session_id)).await;
+    tools::kill_all();
+    end
 }
 
 /// What `-p` shows while its output goes to a file or another program.
@@ -324,6 +321,8 @@ fn make_ctx(cwd: &std::path::Path, cfg: &Arc<Config>, router: &Arc<router::Route
         changes: Default::default(),
         planned: Default::default(),
         asker: Default::default(),
+        background: Default::default(),
+        room: Default::default(),
     })
 }
 

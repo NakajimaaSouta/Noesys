@@ -1,18 +1,21 @@
 //! File tools: Read, Write, Edit, Glob, Grep, LS.
 
-use super::{clip, ToolCtx, ToolOutput};
+use super::{clip, locate, ToolCtx, ToolOutput};
 use anyhow::{anyhow, bail, Context, Result};
 use globset::{Glob, GlobMatcher};
 use regex::RegexBuilder;
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 const MAX_LINE: usize = 2000;
 const DEFAULT_LIMIT: usize = 2000;
-/// What Read returns at once, about 25k tokens: 2000 long lines would fill the context.
+/// What Read returns at most at once, about 25k tokens: 2000 long lines would fill the
+/// context. A model with a small one gets less (`ToolCtx::at_once`).
 const MAX_SHOWN: usize = 100_000;
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
@@ -75,24 +78,51 @@ fn read_text(path: &Path) -> Result<Decoded> {
     decode(&bytes).ok_or_else(|| anyhow!("{} looks like a binary file", path.display()))
 }
 
-pub fn read(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
+/// The file to read. When there is none, the error names those that may be meant.
+fn existing(ctx: &ToolCtx, input: &Value) -> Result<PathBuf> {
     let path = ctx.resolve(str_arg(input, "file_path")?);
+    if !path.exists() {
+        bail!("{} does not exist.{}", path.display(), instead(ctx, &path));
+    }
+    Ok(path)
+}
+
+pub fn read(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
+    let path = existing(ctx, input)?;
     if is_image(&path) {
         return read_image(&path);
     }
     if std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > MAX_FILE_BYTES) {
-        return read_part(&path, input);
+        return read_part(ctx, &path, input);
     }
     ctx.mark_read(&path); // before reading: a change meanwhile must show later
     let text = read_text(&path).inspect_err(|_| {
         ctx.read_files.lock().unwrap().remove(&super::normalize(&path));
     })?;
-    numbered(&path, &text.text, input)
+    numbered(ctx, &path, &text.text, input)
+}
+
+/// The files in the chat's folder that a path which leads nowhere may mean: those with the
+/// same name elsewhere, then those that are called almost the same.
+fn instead(ctx: &ToolCtx, path: &Path) -> String {
+    let stem = |p: &Path| p.file_stem().unwrap_or_default().to_string_lossy().to_lowercase().replace(['-', '_'], "");
+    let (name, almost) = (path.file_name().unwrap_or_default().to_string_lossy().to_lowercase(), stem(path));
+    let (mut same, mut near) = (Vec::new(), Vec::new());
+    for e in walker(&ctx.cwd, "").0.flatten().take(20_000).filter(|e| e.file_type().is_some_and(|t| t.is_file())) {
+        if e.file_name().to_string_lossy().to_lowercase() == name {
+            same.push(shown(ctx, e.path()));
+        } else if !almost.is_empty() && stem(e.path()) == almost {
+            near.push(shown(ctx, e.path()));
+        }
+    }
+    same.extend(near);
+    same.truncate(5);
+    if same.is_empty() { String::new() } else { format!(" Did you mean {}?", same.join(" or ")) }
 }
 
 /// Some lines of a file that is too large to load. Like a document, it doesn't count as
 /// read: after a part of it, Write must not replace all of it.
-fn read_part(path: &Path, input: &Value) -> Result<ToolOutput> {
+fn read_part(ctx: &ToolCtx, path: &Path, input: &Value) -> Result<ToolOutput> {
     let mut file = BufReader::new(std::fs::File::open(path)?);
     let head = file.fill_buf()?;
     if utf16_mark(head).is_some() {
@@ -103,7 +133,8 @@ fn read_part(path: &Path, input: &Value) -> Result<ToolOutput> {
     }
     let (offset, limit) = range(input);
     let (mut out, mut number, mut line) = (String::new(), 0, Vec::new());
-    while number < offset.saturating_add(limit - 1) && out.len() < MAX_SHOWN {
+    let most = ctx.at_once(MAX_SHOWN);
+    while number < offset.saturating_add(limit - 1) && out.len() < most {
         if number + 1 < offset {
             if file.skip_until(b'\n')? == 0 {
                 break;
@@ -156,14 +187,14 @@ fn read_image(path: &Path) -> Result<ToolOutput> {
 /// The text of a PDF or Word file. It doesn't count as read: Edit and Write
 /// would replace the document with plain text.
 pub async fn read_document(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
-    let path = ctx.resolve(str_arg(input, "file_path")?);
+    let path = existing(ctx, input)?;
     if std::fs::metadata(&path)?.len() > crate::documents::MAX_BYTES as u64 {
         bail!("{}: {}", path.display(), crate::documents::too_large());
     }
     let doc = crate::documents::extract(std::fs::read(&path)?).await.map_err(|e| anyhow!("{}: {e}", path.display()))?;
     // A paragraph is one line here, and long lines would be cut.
     let text: Vec<String> = doc.text.lines().flat_map(wrap).collect();
-    let mut out = numbered(&path, &text.join("\n"), input)?;
+    let mut out = numbered(ctx, &path, &text.join("\n"), input)?;
     out.content.push_str(&format!("(This is the text of the document{}. Edit and Write can't change it.)\n", doc.note.map(|n| format!("; {n}")).unwrap_or_default()));
     Ok(out)
 }
@@ -187,7 +218,7 @@ fn wrap(line: &str) -> Vec<String> {
 }
 
 /// The start of a very long line.
-fn short(line: &str) -> String {
+pub(super) fn short(line: &str) -> String {
     match line.char_indices().nth(MAX_LINE) {
         Some((end, _)) => format!("{}… [line truncated]", &line[..end]),
         None => line.to_string(),
@@ -202,8 +233,9 @@ fn range(input: &Value) -> (usize, usize) {
 }
 
 /// The part of `text` that offset and limit ask for, with line numbers.
-fn numbered(path: &Path, text: &str, input: &Value) -> Result<ToolOutput> {
+fn numbered(ctx: &ToolCtx, path: &Path, text: &str, input: &Value) -> Result<ToolOutput> {
     let (offset, limit) = range(input);
+    let most = ctx.at_once(MAX_SHOWN);
     let total = text.lines().count();
     if total == 0 {
         return Ok(ToolOutput::ok("(file is empty)"));
@@ -216,7 +248,7 @@ fn numbered(path: &Path, text: &str, input: &Value) -> Result<ToolOutput> {
     for (i, line) in text.lines().enumerate().skip(offset - 1).take(limit) {
         out.push_str(&format!("{:>6}\t{}\n", i + 1, short(line)));
         shown_end = i + 1;
-        if out.len() >= MAX_SHOWN {
+        if out.len() >= most {
             break;
         }
     }
@@ -277,7 +309,10 @@ pub fn edit(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
     // Models write "\n"; files on Windows often use "\r\n". The new text gets the
     // file's line ends even when the old text is a single line.
     let crlf = |s: &str| s.replace("\r\n", "\n").replace('\n', "\r\n");
-    let (old, new) = if text.contains("\r\n") && text.contains(&crlf(old)) {
+    let there = |old: &str| text.contains(old) || text.contains("\r\n") && text.contains(&crlf(old));
+    let listed = locate::unnumbered(old, new).filter(|_| !there(old));
+    let (old, new) = listed.as_ref().map_or((old, new), |(o, n)| (o, n));
+    let (old, mut new) = if text.contains("\r\n") && text.contains(&crlf(old)) {
         (crlf(old), crlf(new))
     } else {
         (old.to_string(), new.to_string())
@@ -285,22 +320,40 @@ pub fn edit(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
     if old == new {
         bail!("old_string and new_string only differ in line ends");
     }
-    let count = text.matches(&old).count();
-    if count == 0 {
-        bail!("old_string not found in {}. Re-read the file and match it exactly, including whitespace.", path.display());
+    let mut places: Vec<(usize, usize)> = text.match_indices(&old).map(|(i, m)| (i, i + m.len())).collect();
+    let mut note = if listed.is_some() { " (without the line numbers in old_string, which are not part of the file)" } else { "" };
+    if places.is_empty() {
+        let Some(place) = locate::place(text, &old, &new) else {
+            bail!("old_string not found in {}. {}", path.display(), locate::hint(text, &old, &new));
+        };
+        places.push((place.start, place.end));
+        new = place.new;
+        note = " (old_string has other white space than the file; new_string was fitted to the file's)";
     }
+    let count = places.len();
+    let line_at = |i: usize| text[..i].matches('\n').count() + 1;
     if count > 1 && !replace_all {
-        bail!("old_string occurs {count} times in {}; add surrounding context to make it unique or set replace_all", path.display());
+        let at: Vec<String> = places.iter().take(10).map(|(i, _)| line_at(*i).to_string()).collect();
+        let more = if count > 10 { ", …" } else { "" };
+        bail!("old_string occurs {count} times in {} (lines {}{more}); add surrounding context to make it unique or set replace_all", path.display(), at.join(", "));
     }
-    let updated = if replace_all { text.replace(&old, &new) } else { text.replacen(&old, &new, 1) };
+    let (mut updated, mut done) = (String::with_capacity(text.len() + new.len()), 0);
+    for (start, end) in &places {
+        updated.push_str(&text[done..*start]);
+        updated.push_str(&new);
+        done = *end;
+    }
+    updated.push_str(&text[done..]);
+    if updated == *text {
+        bail!("this edit changes nothing in {}", path.display());
+    }
     ctx.before_change(&path)?;
     std::fs::write(&path, file.encode(&updated))?;
     if as_read {
         ctx.mark_read(&path);
     }
     // Show a little context around the first change.
-    let at = text.find(&old).unwrap_or(0); // the text before it is unchanged
-    let line_no = updated[..at].matches('\n').count() + 1;
+    let line_no = line_at(places[0].0); // the text before it is unchanged
     let snippet: Vec<String> = updated
         .lines()
         .enumerate()
@@ -309,16 +362,32 @@ pub fn edit(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
         .map(|(i, l)| format!("{:>6}\t{}", i + 1, short(l)))
         .collect();
     Ok(ToolOutput::ok(format!(
-        "Edited {} ({} replacement{}). Around line {}:\n{}",
+        "Edited {} ({count} replacement{}){note}. Around line {}:\n{}",
         path.display(),
-        if replace_all { count } else { 1 },
-        if replace_all && count != 1 { "s" } else { "" },
+        if count != 1 { "s" } else { "" },
         line_no,
         snippet.join("\n")
     )))
 }
 
-fn walker(root: &Path) -> ignore::Walk {
+/// The files below `root`, and the names of the folders that were left out: those of
+/// installed packages and of build caches, also where no .gitignore lists them. They have
+/// thousands of files that nobody means, unless the pattern `named` says so.
+fn walker(root: &Path, named: &str) -> (ignore::Walk, Arc<Mutex<BTreeSet<String>>>) {
+    let named: Vec<String> = named.split(['/', '\\']).map(String::from).collect();
+    let left_out: Arc<Mutex<BTreeSet<String>>> = Arc::default();
+    let leaves_out = left_out.clone();
+    let heavy = move |e: &ignore::DirEntry| {
+        let name = e.file_name().to_string_lossy();
+        let heavy = e.depth() > 0
+            && e.file_type().is_some_and(|t| t.is_dir())
+            && !named.iter().any(|n| *n == name)
+            && (crate::checkpoint::SKIP.contains(&&*name) || e.path().join("CACHEDIR.TAG").exists());
+        if heavy {
+            leaves_out.lock().unwrap().insert(name.into_owned());
+        }
+        heavy
+    };
     // Noesys's own folder holds API keys: skip it when searching a folder above it.
     let canon = |p: &Path| std::fs::canonicalize(p).ok();
     let own = crate::config::home_dir();
@@ -326,7 +395,7 @@ fn walker(root: &Path) -> ignore::Walk {
     // In a repository the rules are Git's, which end at its top folder. A downloaded
     // project has its .gitignore, but no .git: there only the files in it count.
     let repo = root.ancestors().any(|d| d.join(".git").exists());
-    ignore::WalkBuilder::new(root)
+    let walk = ignore::WalkBuilder::new(root)
         .hidden(false)
         .require_git(repo)
         .parents(repo)
@@ -334,8 +403,31 @@ fn walker(root: &Path) -> ignore::Walk {
         .filter_entry(move |e| {
             e.file_name().to_str() != Some(".git")
                 && !own.as_ref().is_some_and(|o| o.file_name() == Some(e.file_name()) && canon(e.path()).as_ref() == Some(o))
+                && !heavy(e)
         })
-        .build()
+        .build();
+    (walk, left_out)
+}
+
+/// "No files found", and where nobody looked.
+fn nothing(what: &str, left_out: &Mutex<BTreeSet<String>>) -> String {
+    let mut names: Vec<String> = left_out.lock().unwrap().iter().filter(|n| *n != ".git").cloned().collect();
+    names.truncate(8);
+    match names.is_empty() {
+        true => what.into(),
+        false => format!("{what}. Not searched: {} (give such a folder as `path` to search it)", names.join(", ")),
+    }
+}
+
+/// A path the way the model gets it: short, and right for every other tool.
+fn shown(ctx: &ToolCtx, p: &Path) -> String {
+    match p.strip_prefix(&ctx.cwd) {
+        Ok(inside) if !inside.as_os_str().is_empty() => {
+            let inside = inside.to_string_lossy();
+            if cfg!(windows) { inside.replace('\\', "/") } else { inside.into_owned() }
+        }
+        _ => p.display().to_string(),
+    }
 }
 
 /// A glob is matched against paths within `root`. Makes "./src/*.rs" and a whole path into
@@ -395,7 +487,8 @@ pub fn glob(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
     // A bare "*.rs" should match at any depth, like most users expect.
     let m_any = if !whole && !pattern.contains('/') { Some(matcher(&format!("**/{pattern}"))?) } else { None };
     let mut hits: Vec<(SystemTime, PathBuf)> = Vec::new();
-    for entry in walker(&root).flatten() {
+    let (walk, left_out) = walker(&root, &pattern);
+    for entry in walk.flatten() {
         stopped(ctx)?;
         if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
             continue;
@@ -408,10 +501,10 @@ pub fn glob(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
     }
     hits.sort_by_key(|h| std::cmp::Reverse(h.0));
     if hits.is_empty() {
-        return Ok(ToolOutput::ok("No files found"));
+        return Ok(ToolOutput::ok(nothing("No files found", &left_out)));
     }
     let total = hits.len();
-    let mut out: Vec<String> = hits.into_iter().take(200).map(|(_, p)| p.display().to_string()).collect();
+    let mut out: Vec<String> = hits.into_iter().take(200).map(|(_, p)| shown(ctx, &p)).collect();
     if total > 200 {
         out.push(format!("… {} more (narrow the pattern)", total - 200));
     }
@@ -440,11 +533,13 @@ pub fn grep(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
     let ctx_lines = input["context"].as_u64().unwrap_or(0) as usize;
     let head_limit = input["head_limit"].as_u64().unwrap_or(250).max(1) as usize;
 
+    let mut left_out = Default::default();
     let files: Vec<PathBuf> = if root.is_file() {
         vec![root.clone()]
     } else {
-        walker(&root)
-            .flatten()
+        let walk;
+        (walk, left_out) = walker(&root, input["glob"].as_str().unwrap_or(""));
+        walk.flatten()
             .take_while(|_| stopped(ctx).is_ok())
             .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
             .filter(|e| file_glob.as_ref().map(|g| g.is_match(rel(&root, e.path()))).unwrap_or(true))
@@ -460,13 +555,13 @@ pub fn grep(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
         stopped(ctx)?;
         let Ok(meta) = std::fs::metadata(&path) else { continue };
         if meta.len() > MAX_FILE_BYTES {
-            too_large.push(path.display().to_string());
+            too_large.push(shown(ctx, &path));
             continue;
         }
         let Ok(bytes) = std::fs::read(&path) else { continue };
         let Some(decoded) = decode(&bytes) else { continue };
         let text = decoded.text.strip_prefix('\u{FEFF}').unwrap_or(&decoded.text); // it would hide a match of ^
-        let display = path.display().to_string();
+        let display = shown(ctx, &path);
         match mode {
             "count" => {
                 let n = text.lines().filter(|l| re.is_match(l)).count();
@@ -510,7 +605,7 @@ pub fn grep(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
         }
     }
     if out.is_empty() {
-        out.push("No matches found".into());
+        out.push(nothing("No matches found", &left_out));
     } else if truncated {
         out.push(format!("… (stopped at head_limit={head_limit})"));
     }
@@ -571,6 +666,95 @@ mod tests {
         std::fs::write(&f, latin).unwrap();
         assert!(edit(&ctx, &json!({"file_path": "a.txt", "old_string": "one", "new_string": "1"})).is_err());
         assert_eq!(std::fs::read(&f).unwrap(), latin);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_edit_finds_its_place_or_says_what_is_there() {
+        let (ctx, dir) = test_ctx("place");
+        let f = dir.join("a.js");
+        let start = "function load() {\r\n  if (a) {\r\n    one();\r\n  }\r\n}\r\n";
+        std::fs::write(&f, start).unwrap();
+        ctx.mark_read(&f);
+        let run = |old: &str, new: &str| edit(&ctx, &json!({"file_path": "a.js", "old_string": old, "new_string": new}));
+        let now = || std::fs::read_to_string(&f).unwrap();
+        // The line numbers of Read, then no indentation at all.
+        let out = run("     2\t  if (a) {\n     3\t    one();", "     2\t  if (a) {\n     3\t    two();").unwrap().content;
+        assert!(out.contains("without the line numbers") && out.contains("Around line 2:"), "{out}");
+        assert_eq!(now(), start.replace("one", "two"));
+        let out = run("if (a) {\n  two();\n}", "if (a) {\n  three();\n  four();\n}").unwrap().content;
+        assert!(out.contains("other white space"), "{out}");
+        assert_eq!(now(), start.replace("one();", "three();\r\n    four();"));
+        // What isn't there stays an error, which shows what is.
+        let before = now();
+        let e = run("if (b) {\n    three();\n  }", "x").err().expect("an error").to_string();
+        assert!(e.contains("     3\t    three();"), "{e}");
+        let e = run("  }", "x").err();
+        assert!(e.is_none(), "one place with these characters");
+        std::fs::write(&f, "a = 1\nb\na = 1\n").unwrap();
+        let e = run("a = 1", "a = 2").err().expect("an error").to_string();
+        assert!(e.contains("occurs 2 times") && e.contains("(lines 1, 3)"), "{e}");
+        edit(&ctx, &json!({"file_path": "a.js", "old_string": "a = 1", "new_string": "a = 11", "replace_all": true})).unwrap();
+        assert_eq!(now(), "a = 11\nb\na = 11\n");
+        assert_ne!(before, now());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_path_that_leads_nowhere_names_the_file_that_is_meant() {
+        let (ctx, dir) = test_ctx("instead");
+        for d in ["src/lib", "node_modules/x"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        for f in ["src/lib/my_file.rs", "node_modules/x/my_file.rs", "src/other.txt"] {
+            std::fs::write(dir.join(f), "x").unwrap();
+        }
+        let e = |p: &str| read(&ctx, &json!({"file_path": p})).err().expect("an error").to_string();
+        for p in ["src/my_file.rs", "My-File.ts"] {
+            assert!(e(p).ends_with("Did you mean src/lib/my_file.rs?"), "{}", e(p));
+        }
+        assert!(e("nope.rs").ends_with("nope.rs does not exist."), "{}", e("nope.rs"));
+        assert!(e("src").contains("use LS"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn searches_give_short_paths_and_leave_packages_out() {
+        let (ctx, dir) = test_ctx("packages");
+        for d in ["src", "node_modules/x", "target/debug"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+            std::fs::write(dir.join(d).join("a.js"), "word").unwrap();
+        }
+        std::fs::write(dir.join("target/CACHEDIR.TAG"), "").unwrap();
+        let found = |path: &str, pattern: &str| glob(&ctx, &json!({"path": path, "pattern": pattern})).unwrap().content;
+        let word = |input: Value| grep(&ctx, &input).unwrap().content;
+        assert_eq!((found(".", "*.js"), word(json!({"pattern": "word"}))), ("src/a.js".into(), "src/a.js".into()));
+        assert_eq!(word(json!({"pattern": "word", "output_mode": "content", "path": "src"})), "src/a.js:1:word");
+        // They are searched when they are asked for.
+        assert_eq!((found("node_modules", "*.js"), found("target", "**/*.js")), ("node_modules/x/a.js".into(), "target/debug/a.js".into()));
+        assert_eq!(word(json!({"pattern": "word", "glob": "node_modules/**/*.js"})), "node_modules/x/a.js");
+        let none = found(".", "*.css");
+        assert!(none.starts_with("No files found. Not searched: node_modules, target"), "{none}");
+        // Outside the folder of the chat only the whole path is right.
+        let other = std::env::temp_dir().join(format!("noesys-test-packages-other-{}", std::process::id()));
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("b.js"), "word").unwrap();
+        assert_eq!(found(&other.display().to_string(), "*.js"), other.join("b.js").display().to_string());
+        let _ = std::fs::remove_dir_all(other);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_small_model_gets_less_at_once() {
+        let (ctx, dir) = test_ctx("room");
+        std::fs::write(dir.join("a.txt"), "0123456789\n".repeat(1000)).unwrap();
+        let shown = |room: usize| {
+            ctx.room.store(room, Ordering::Relaxed);
+            read(&ctx, &json!({"file_path": "a.txt"})).unwrap().content
+        };
+        assert!(!shown(0).contains("more lines"));
+        let part = shown(1800);
+        assert!(part.len() < 2000 && part.ends_with("(900 more lines; use offset=101 to continue)\n"), "{part}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
