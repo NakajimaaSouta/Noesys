@@ -92,6 +92,7 @@ body.sb-closed #sidebar { margin-left: calc(-1 * var(--sidebar-w)); }
 .brand { display: flex; align-items: center; gap: 9px; text-decoration: none; color: var(--text); font-weight: 600; font-size: 16px; letter-spacing: -.01em; padding: 4px; border-radius: 10px; }
 .brand img { width: 24px; height: 24px; border-radius: 7px; }
 .sb-nav { padding: 2px 8px 4px; display: flex; flex-direction: column; gap: 1px; }
+.sb-low { padding: 6px 8px; border-top: 1px solid var(--divider); }
 .sb-item { width: 100%; display: flex; align-items: center; gap: 10px; padding: 7px 10px; border-radius: 10px; color: var(--text); text-align: left; transition: background .12s, box-shadow .12s; }
 .sb-item:hover { background: var(--sb-hover); }
 .sb-item svg { width: 17px; height: 17px; color: var(--text-2); }
