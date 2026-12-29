@@ -1,6 +1,6 @@
 <p align="center"><img src="assets/noesys-256.png" width="96" alt=""></p>
 <h1 align="center">Noesys</h1>
-<p align="center">A coding agent for Windows and Linux that works with the AI model you choose.</p>
+<p align="center">A coding agent for Windows and Linux that works with the AI models you choose.</p>
 <p align="center">
   <a href="#install">Install</a> ·
   <a href="#first-steps">First steps</a> ·
@@ -17,6 +17,7 @@ Give Noesys a folder and a task. It reads the code, edits files and runs command
 <p align="center"><img src="assets/screenshot.png" width="900" alt="A chat in Noesys: the agent fixed a bug and added a test. A card below says: Proven, the tests fail without this change and pass with it."></p>
 
 - **Any model.** Anthropic, OpenAI, OpenRouter, Groq, or a model on your own computer through Ollama, LM Studio or llama.cpp.
+- **A team of agents.** Cheap or free models do the work they are good enough for. When one is out of credit or at its limit, the next one goes on, so the work doesn't stop.
 - **No account.** Chats, settings and keys are saved on your computer. What you write and what the agent reads go to the model provider you choose.
 - **Three ways to use it.** An app, an agent for the terminal and an OpenAI-compatible API, all in one program.
 
@@ -47,7 +48,7 @@ Three things exist only on Windows so far: a window of its own, the folder picke
 
 ### Updates
 
-Noesys doesn't look for updates by itself. To update, quit it and install the new version over the old one, or replace the AppImage. Your chats and settings stay.
+Noesys doesn't look for updates by itself. To update, quit it and install the new version over the old one, or replace the AppImage. Your chats and settings stay. What is new in each version is on the [releases page](https://github.com/NakajimaaSouta/Noesys/releases).
 
 ## First steps
 
@@ -55,6 +56,8 @@ Noesys doesn't look for updates by itself. To update, quit it and install the ne
 2. **Choose the model** at the top of the page.
 3. **Choose your project's folder** below the message box.
 4. **Write what you want**, for example: *Run the tests and fix what fails.*
+
+**So that the work goes on when your model is out of credit or at its limit,** add a backup from another provider: open the side panel (top right), then **Agents → Backup models**.
 
 For models on your own computer, Ollama works without a key as soon as it runs. llama.cpp is expected on port 18881; change the address if yours uses another.
 
@@ -74,7 +77,7 @@ In **Agent** mode the model works in your folder. Each step is a line you can op
 
 - Write while a reply is running: the agent reads it before its next step. Esc stops the reply.
 - Edit an earlier message, regenerate a reply, or choose **Branch from here** to try another direction in a new chat.
-- The side panel (top right) shows the Git branch, how full the model's context is, and a diff of everything the chat changed.
+- The side panel (top right) shows the Git branch, the agents and their models, how full the model's context is, and a diff of everything the chat changed.
 - Put instructions for a project in a file named `NOESYS.md` in its folder. `AGENTS.md` and `CLAUDE.md` work too. `~/.noesys/NOESYS.md` counts for every project.
 
 ### Proof
@@ -117,12 +120,27 @@ If you or another chat save a file in the folder while a command runs, it counts
 
 ### Agents
 
-The main model can hand pieces of the work to agents. Each has a job, its own tools and its own models, so a cheap or free model does what it is good enough for. Open **Agents** in the side panel:
+The main model can hand pieces of the work to agents. Each has a job, its own tools and its own models, so a cheap or free model does what it is good enough for. They work one after another.
 
-- Turn agents on and off. Noesys comes with `explorer`, `researcher`, `helper`, `builder`, `reviewer` and `advisor`; **New agent** adds your own.
+| Agent | Its job | It may |
+|---|---|---|
+| `explorer` | finds its way in the project | only read |
+| `researcher` | looks things up on the web | only read |
+| `helper` | anything else that can be done on its own, such as running commands | do everything |
+| `builder` * | writes code, one change at a time, with its tests | do everything |
+| `reviewer` * | checks finished work for mistakes | read and run commands |
+| `advisor` * | thinks hard problems through | only read |
+
+\* Off until you turn it on or give it a model.
+
+Open **Agents** in the side panel:
+
+- Turn agents on and off, or add your own with **New agent**.
 - Click an agent to list its models. The first one does the work; the others stand in for it. Without any it uses the task model (**Settings → Models**).
 - **Answers this chat** lets you choose an agent yourself: it answers instead of the main model, with its own models and tools.
 - **Backup models** go on with any chat.
+
+A cheap way to start: a strong model for the chat, a free one for `explorer` and `helper`, and a cheap one that is good at code for `builder`. Give each a second model from another provider.
 
 When a model is at its limit, out of credit or can't be reached, the work doesn't stop: the next model in line goes on from the same point, and what was done so far stays. Noesys leaves the empty one alone until its limit is over, or tries it again after a few minutes. The panel shows which model is in use and why; after topping up, click **Try again now**. If nobody is left, Noesys waits for a limit that ends within two minutes, and otherwise tells you what each service said.
 
