@@ -734,7 +734,7 @@ function renderPanel() {
 
   const focused = panel.contains(document.activeElement) ? document.activeElement.dataset.k : null;
   const c = current(), agent = c.mode !== 'chat';
-  const open = S.panelParts = S.panelParts || {};
+  const open = S.panelParts = S.panelParts || { agents: true };
   const row = (k, icon, label, { sub, right, title, run } = {}) =>
     h(run ? 'button' : 'div', { class: 'pl-row', 'data-k': k, title: title || null, onclick: run || null, ...(run ? { type: 'button' } : {}) },
       h('span', { class: 'pl-ic', html: ICON[icon] }), h('span', { class: 'pl-t' }, label, sub ? h('span', { class: 'pl-sub' }, ' · ' + sub) : null),
@@ -793,7 +793,7 @@ function renderPanel() {
   const files = S.diff && S.chat && S.diff.id === S.chat.id ? S.diff.files : [];
   const made = files.filter((f) => f.kind === 'created' && f.exists);
   const sum = files.reduce((a, f) => ({ added: a.added + f.added, removed: a.removed + f.removed }), { added: 0, removed: 0 });
-  panel.replaceChildren(...[env, context, connectors,
+  panel.replaceChildren(...[env, agent ? agentsPart(folded, row) : null, context, connectors,
     made.length ? part('Outputs', ...made.map((f) => row('out:' + f.path, 'code', baseName(f.path), { title: f.path, run: () => viewOutput(f) }))) : null,
     files.length ? part('Changes', row('changes', 'diff', plusMinus(sum), { right: plural(files.length, 'file'), title: 'Show what this chat changed', run: () => diffDialog(files) })) : null].filter(Boolean));
   if (focused) panel.querySelector(`[data-k="${CSS.escape(focused)}"]`)?.focus();
@@ -896,6 +896,7 @@ function renderHeader() {
   $('#usage').textContent = u && (u.input_tokens || u.output_tokens) ? `${fmtN(u.input_tokens)} in · ${fmtN(u.output_tokens)} out` : '';
   $('#usage').title = [contextText(), u && u.cache_read_tokens ? `${fmtN(u.cache_read_tokens)} of the input read from the provider's cache` : ''].filter(Boolean).join('\n');
   $('#chat-menu').hidden = !S.chat;
+  renderRole();
   $('#input').placeholder = S.imageMode ? 'Describe the image to generate…'
     : c.mode === 'chat' ? 'Send a Message' : 'Ask Noesys to read, change or run code…';
   const pid = S.view === 'chat' && S.chat ? S.chat.project : null;
@@ -912,17 +913,18 @@ function renderHeader() {
 }
 
 /// Searchable model list, like Open WebUI's selector. Typing a spec that isn't
-/// listed (provider/model) offers to use it as is.
-function modelPicker(anchor) {
-  const cur = current().model;
+/// listed (provider/model) offers to use it as is. `pick` takes the model instead of
+/// the chat.
+function modelPicker(anchor, pick = null) {
+  const cur = pick ? null : current().model;
   const hidden = new Set(S.ui.hidden_models || []);
   const q = h('input', { placeholder: 'Search a model', 'aria-label': 'Search models', spellcheck: 'false', autocomplete: 'off' });
   const list = h('div', { class: 'mm-list', role: 'listbox' });
   let rows = [], hl = 0;
-  const choose = (id) => { closeMenu(); if (id && id !== current().model) setField('model', id); };
+  const choose = (id) => { closeMenu(); if (pick) pick(id); else if (id && id !== current().model) setField('model', id); };
   const draw = () => {
     const needle = q.value.trim().toLowerCase();
-    const shown = S.models.filter((m) => !hidden.has(m.id) || m.id === cur)
+    const shown = S.models.filter((m) => !hidden.has(m.id) || m.id === cur).filter((m) => !pick || m.kind !== 'climb')
       .filter((m) => !needle || m.id.toLowerCase().includes(needle) || (m.label || '').toLowerCase().includes(needle) || (m.provider || '').toLowerCase().includes(needle));
     list.innerHTML = '';
     rows = shown.map((m) => {
@@ -940,7 +942,7 @@ function modelPicker(anchor) {
       b.dataset.id = typed;
       rows.push(b);
     }
-    if (!needle && S.models.length > 1 && !S.models.some((m) => m.kind === 'climb')) {
+    if (!pick && !needle && S.models.length > 1 && !S.models.some((m) => m.kind === 'climb')) {
       const b = h('button', { type: 'button', class: 'mi', onclick: () => { closeMenu(); openSettings('models'); } },
         h('span', { html: ICON.climb }), h('span', { class: 'txt' }, h('span', { class: 'id' }, 'Set up Climb…'), h('span', { class: 'sub' }, 'Start cheap, move up only when the tests fail')));
       rows.push(b);
@@ -1200,6 +1202,7 @@ const str = (v) => (typeof v === 'string' ? v : v == null ? '' : JSON.stringify(
 
 function toolArg(p) {
   const i = p.input || {};
+  if (p.name === 'Agent' && i.agent) return `${str(i.agent)}: ${str(i.description)}`;
   return str(i.command || i.file_path || i.pattern || i.path || i.url || i.description) || (p.summary || '').replace(/^\w+\((.*)\)$/, '$1');
 }
 
@@ -1651,11 +1654,12 @@ function stopStream() {
   setBusy(false);
 }
 
-/// What the saved chat doesn't have: errors, and notices after the last text ("Stopped.").
+/// What the saved chat doesn't have: errors, notices after the last text ("Stopped."),
+/// and why another model went on.
 function unsavedParts(item) {
   let k = item.parts.length;
   while (k && ['error', 'notice'].includes(item.parts[k - 1].type)) k--;
-  return item.parts.slice(k);
+  return item.parts.filter((p, i) => i >= k || (p.type === 'notice' && / - falling back to /.test(p.text)));
 }
 
 /// The chat that the address names. Until it is loaded the page shows the one before it.
@@ -1799,6 +1803,7 @@ function newChat() {
   S.view = 'chat';
   S.project = null;
   if (S.draft.project) resetDraft();
+  S.draft.agent = ''; // that was chosen for the last chat
   if (location.hash !== '#/') location.hash = '#/';
   renderHeader();
   renderSidebar();
@@ -1812,7 +1817,7 @@ async function ensureChat() {
   await saving; // the chat's last settings count for this message
   if (S.chat) return S.chat;
   const d = S.draft, nav = S.nav;
-  const meta = await api('/api/chats', { method: 'POST', body: { model: d.model, mode: d.mode, cwd: d.cwd, permission_mode: d.permission_mode, project: d.project || null } });
+  const meta = await api('/api/chats', { method: 'POST', body: { model: d.model, agent: d.agent || null, mode: d.mode, cwd: d.cwd, permission_mode: d.permission_mode, project: d.project || null } });
   if (nav !== S.nav) return meta;
   S.nav++;
   S.chat = meta;
@@ -1925,6 +1930,7 @@ function applyEvent(item, ev) {
       renderHeader();
       break;
   }
+  agentNews(ev);
 }
 
 /// Put text back in the composer when a send never got through, so a chat that
@@ -2505,8 +2511,10 @@ function userMenu(anchor) {
 async function quitNoesys() {
   if (!(await confirm2('Quit Noesys?', 'Replies and commands that are still running end too. If you only close this tab, Noesys keeps running.', 'Quit'))) return;
   try { await api('/api/quit', { method: 'POST' }); } catch (e) { toast(e.message, true); return; }
-  stopStream();
-  document.body.replaceChildren(h('div', { class: 'quit-note' }, h('b', {}, 'Noesys has quit'), h('span', {}, 'You can close this tab.')));
+  // On a page of its own: nothing of this one goes on, asking a server that is gone.
+  const { color, backgroundColor } = getComputedStyle(document.body);
+  const bye = `<!DOCTYPE html><title>Noesys</title><body style="margin:0;height:100vh;display:grid;place-content:center;text-align:center;font:15px/1.7 system-ui;color:${color};background:${backgroundColor}"><b>Noesys has quit</b>You can close this tab.`;
+  location.replace(URL.createObjectURL(new Blob([bye], { type: 'text/html' })));
 }
 
 // --- small building blocks
@@ -2933,7 +2941,7 @@ async function modelsTab(el, m) {
     hr(),
     section('Default Models',
       h('div', { class: 'field' }, h('label', {}, 'Default Model'), def, h('div', { class: 'help' }, 'Used for new chats.')),
-      h('div', { class: 'field' }, h('label', {}, 'Task Model'), fast, h('div', { class: 'help' }, 'Used for chat titles, sub-agents and summarising long conversations. A fast, cheap model works well.'))),
+      h('div', { class: 'field' }, h('label', {}, 'Task Model'), fast, h('div', { class: 'help' }, 'Used for chat titles, summarising long conversations, and agents without a model of their own (see Agents in the panel on the right). A fast, cheap model works well.'))),
     hr(),
     section('Models', h('div', { class: 'st-help', style: 'margin-bottom:6px' }, 'Turn a model off to hide it from the model selector. The number is its context size in tokens: Noesys summarises a long conversation before it gets there. Set it for models with a small context, such as local ones (8192, 32k).'), q, list),
     saveBar(async () => {
@@ -4189,6 +4197,7 @@ function bind() {
   $('#search').oninput = (e) => { clearTimeout(searchTimer); searchTimer = setTimeout(() => { S.search = e.target.value.trim(); loadChats(); }, 200); };
 
   $('#model-btn').onclick = (e) => ($('#menu-root').firstChild ? closeMenu() : modelPicker(e.currentTarget));
+  $('#role-btn').onclick = (e) => ($('#menu-root').firstChild ? closeMenu() : agentMenu(e.currentTarget));
   $('#set-default').onclick = async () => {
     const model = current().model;
     try {

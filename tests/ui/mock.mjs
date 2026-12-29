@@ -11,10 +11,18 @@ import http from 'node:http';
 export const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/// What a service answers that has nothing left to give (DeepSeek, Groq).
+export const NO_CREDIT = { status: 402, message: 'Insufficient Balance' };
+export const LIMIT = { status: 429, headers: { 'retry-after': '1200' }, message: 'Rate limit reached for this model' };
+
 /// Start it on a free port. `cancelled` holds the prompts whose client left early,
 /// `systems` the system prompt that came with each prompt, `limits` its max_tokens,
 /// `anthropic` every request made to it as an Anthropic server, `searches` every search.
+/// Models in `refusing` only give the answer that is set for them there, some of them
+/// `after` so many good ones. `asked` lists the model and the prompt of every request.
 export async function startMock() {
+  const refusing = new Map();
+  const asked = [];
   const attempts = new Map();
   const cancelled = new Set();
   const systems = new Map();
@@ -73,6 +81,13 @@ export async function startMock() {
     if (!req.url.endsWith('/chat/completions')) return json(404, {});
 
     const { model, messages, max_tokens } = JSON.parse(raw);
+    const said = messages.findLast((m) => m.role === 'user')?.content ?? '';
+    asked.push([model, Array.isArray(said) ? said.map((p) => p.text || '').join('\n') : said]);
+    const no = refusing.get(model);
+    if (no && !(no.after-- > 0)) {
+      res.writeHead(no.status, { 'content-type': 'application/json', ...no.headers });
+      return res.end(JSON.stringify({ error: { message: no.message } }));
+    }
     // Real providers refuse this too.
     if (messages.some((m) => m.role === 'assistant' && m.content === null && !m.tool_calls)) return fail('assistant content is null');
     // The images of tools come in a user message of their own, after the results.
@@ -103,7 +118,9 @@ export async function startMock() {
     if (text.includes('#by ')) return say('A title'); // the request to write one quotes the prompt
 
     let m;
-    if ((m = /#steps (\[[\s\S]*\]) #then ([\s\S]*)/.exec(text))) {
+    // The steps of a sub-agent are part of the call that starts it.
+    const calls = /^[^#]*#tool /.test(text);
+    if (!calls && (m = /#steps (\[[\s\S]*\]) #then ([\s\S]*)/.exec(text))) {
       const since = messages.slice(messages.findLastIndex((x) => x.role === 'user'));
       const step = JSON.parse(m[1])[since.filter((x) => x.role === 'tool').length];
       if (!step) return say(m[2]);
@@ -154,6 +171,8 @@ export async function startMock() {
     anthropic,
     searches,
     shown,
+    refusing,
+    asked,
     close() { server.closeAllConnections(); server.close(); },
   };
 }

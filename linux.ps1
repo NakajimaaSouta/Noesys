@@ -1,8 +1,10 @@
-# Builds Noesys for Linux on this Windows PC: one program that needs nothing else, for any
-# x86-64 distribution -> .\dist\Noesys-<version>-linux-x86_64.tar.gz
-# Needs what build.ps1 needs. The first run also downloads Rust's Linux library (40 MB) and OpenSSL (14 MB).
+# Builds Noesys for Linux (x86-64) on this Windows PC:
+#   .\dist\noesys_<version>_amd64.deb        for Debian, Ubuntu, Mint and others made from them
+#   .\dist\Noesys-<version>-x86_64.AppImage  one file that runs on any distribution
+# Needs what build.ps1 needs. The first run also downloads Rust's Linux library (40 MB), OpenSSL
+# (14 MB) and the AppImage runtime (1 MB).
 
-# Not 'Stop': see build.ps1.
+# Not 'Stop': cargo writes its progress to stderr, which Windows PowerShell would take for an error.
 $ErrorActionPreference = 'Continue'
 $target = 'x86_64-unknown-linux-musl'
 $mingw = Join-Path $env:USERPROFILE 'winlibs\mingw64\bin'
@@ -12,7 +14,8 @@ $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
 
 function Stop-OnError($what) { if ($LASTEXITCODE) { Write-Host "$what failed."; exit 1 } }
 
-# The same folder as build.ps1 uses, which explains it.
+# The same folder as build.ps1 uses, inside the app's data folder, under whichever of its names that
+# has. A new .noesys next to an older one would hide the user's chats.
 if (-not $env:CARGO_TARGET_DIR) {
     $data = '.noesys', '.lumen', '.orion', '.relay' | ForEach-Object { Join-Path $env:USERPROFILE $_ } | Where-Object { Test-Path $_ } | Select-Object -First 1
     if (-not $data) { $data = Join-Path $env:USERPROFILE '.noesys' }
@@ -44,6 +47,19 @@ if (-not (Test-Path "$ssl\done")) {
     New-Item -ItemType File "$ssl\done" | Out-Null
 }
 
+# Every AppImage starts with this small program, which opens the rest. Always this version, checked by its fingerprint.
+$runtime = Join-Path $env:CARGO_TARGET_DIR 'appimage-runtime-20251108'
+if (-not (Test-Path $runtime)) {
+    & $curl -fL --progress-bar --retry 5 --retry-all-errors 'https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64' -o "$runtime.part"
+    Stop-OnError 'Downloading the AppImage runtime'
+    if ((Get-FileHash "$runtime.part" -Algorithm SHA256).Hash -ne '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d') {
+        Remove-Item "$runtime.part"
+        Write-Host 'The downloaded AppImage runtime is not the expected file.'
+        exit 1
+    }
+    Move-Item "$runtime.part" $runtime
+}
+
 $env:OPENSSL_STATIC = '1'
 $env:OPENSSL_LIB_DIR = "$ssl\usr\lib"
 $env:OPENSSL_INCLUDE_DIR = "$ssl\usr\include"
@@ -55,17 +71,10 @@ try {
     cargo build --release --locked --target $target --bin noesys
     Stop-OnError 'The build'
     $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "(.+?)"').Groups[1].Value
-    $name = "Noesys-$version-linux-x86_64"
-    $files = Join-Path $env:CARGO_TARGET_DIR 'linux-package'
-    New-Item -ItemType Directory -Force $files, dist | Out-Null
-    Copy-Item (Join-Path $env:CARGO_TARGET_DIR "$target\release\noesys"), README.md, LICENSE $files -Force
-    # Windows can't mark a file as a program, so this list for tar says which one is.
-    [IO.File]::WriteAllText("$files\list", "#mtree`n" + (-join ('noesys', 'README.md', 'LICENSE' | ForEach-Object {
-        "$name/$_ type=file mode=$(if ($_ -eq 'noesys') { '0755' } else { '0644' }) uid=0 gid=0 contents=$_`n"
-    })))
-    & $tar -czf "dist\$name.tar.gz" -C $files '@list'
+    New-Item -ItemType Directory -Force dist | Out-Null
+    # Makes both files, see linux\src\main.rs.
+    cargo run --release --locked --quiet --manifest-path linux\Cargo.toml -- "$env:CARGO_TARGET_DIR\$target\release\noesys" $runtime $version "$PSScriptRoot\dist"
     Stop-OnError 'Packing'
-    Write-Host "Built $PSScriptRoot\dist\$name.tar.gz"
 } finally {
     Pop-Location
 }

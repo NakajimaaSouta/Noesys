@@ -70,7 +70,7 @@ Next to the folder you choose when the agent has to ask you:
 
 ### Agent and Chat
 
-In **Agent** mode the model works in your folder. Each step is a line you can open, and edits are shown as a diff. Longer jobs get a task list, and research can go to sub-agents. **Chat** mode is a plain conversation that can't touch your files or run commands.
+In **Agent** mode the model works in your folder. Each step is a line you can open, and edits are shown as a diff. Longer jobs get a task list, and pieces of the work can go to [agents](#agents). **Chat** mode is a plain conversation that can't touch your files or run commands.
 
 - Write while a reply is running: the agent reads it before its next step. Esc stops the reply.
 - Edit an earlier message, regenerate a reply, or choose **Branch from here** to try another direction in a new chat.
@@ -114,6 +114,17 @@ Noesys keeps the copies for 30 days. They always cover the agent's own edits. To
 If you or another chat save a file in the folder while a command runs, it counts as the reply's change.
 
 </details>
+
+### Agents
+
+The main model can hand pieces of the work to agents. Each has a job, its own tools and its own models, so a cheap or free model does what it is good enough for. Open **Agents** in the side panel:
+
+- Turn agents on and off. Noesys comes with `explorer`, `researcher`, `helper`, `builder`, `reviewer` and `advisor`; **New agent** adds your own.
+- Click an agent to list its models. The first one does the work; the others stand in for it. Without any it uses the task model (**Settings → Models**).
+- **Answers this chat** lets you choose an agent yourself: it answers instead of the main model, with its own models and tools.
+- **Backup models** go on with any chat.
+
+When a model is at its limit, out of credit or can't be reached, the work doesn't stop: the next model in line goes on from the same point, and what was done so far stays. Noesys leaves the empty one alone until its limit is over, or tries it again after a few minutes. The panel shows which model is in use and why; after topping up, click **Try again now**. If nobody is left, Noesys waits for a limit that ends within two minutes, and otherwise tells you what each service said.
 
 ### Climb
 
@@ -162,7 +173,7 @@ noesys app                              # opens the app
 noesys serve                            # web UI and API on http://127.0.0.1:4141
 ```
 
-The terminal uses the same connections as the app. Type `/help` to see the commands. Ctrl+C interrupts a reply, and `\` at the end of a line lets you go on in the next one.
+The terminal uses the same connections as the app. Type `/help` to see the commands; `/agent` lists the agents and lets one of them answer. Ctrl+C interrupts a reply, and `\` at the end of a line lets you go on in the next one.
 
 - With `-p` Noesys can't ask you anything. What needs your approval is refused, unless a rule or `--permission-mode` allows it.
 - Proof, Revert and moving up in Climb are only in the app.
@@ -182,7 +193,8 @@ Most settings are in the app. For the rest, `noesys init` writes `~/.noesys/conf
 
 ```toml
 model = "anthropic/claude-opus-5-5"         # connection/model, or an alias
-fast_model = "anthropic/claude-haiku-5-5"   # for sub-agents and summaries
+fast_model = "anthropic/claude-haiku-5-5"   # for summaries, titles and agents without a model of their own
+backup_models = ["openrouter/some-model"]   # go on when a chat's model has nothing left
 trusted_folders = ["C:/work/my-project"]    # see "A project's own settings" below
 
 [aliases]
@@ -190,6 +202,11 @@ local = "llamacpp/default"
 
 [fallbacks]   # tried in this order when a model can't be reached
 "anthropic/claude-opus-5-5" = ["openrouter/anthropic/claude-opus-5.5", "local"]
+
+[agents.builder]   # a built-in agent, or a name of your own with a `description`
+models = ["deepseek/deepseek-chat", "sonnet"]   # the first does the work, the others stand in
+# instructions = "Write tests first."
+# tools = "all"   # or "read", or "run": read, and run commands
 
 [climb]   # from cheap to strong
 models = ["haiku", "sonnet", "opus"]
@@ -266,7 +283,7 @@ Requests are marked for prompt caching, so long chats pay the lower cache price 
 | WebFetch, WebSearch | read a web page; search the web, when that is set up | yes |
 | PortScan, WebAudit | look for open ports and simple security problems; only for systems you may test | yes |
 | MCP tools | whatever the server offers | yes, unless marked read-only |
-| Agent | gives research to a sub-agent | no, but its tools do |
+| Agent | hands a piece of the work to an agent | no, but its tools do |
 | TodoWrite, Memory, Planner, Skill | the task list, memories, planner and skills | no |
 
 Rules in the settings file change that. `allow` skips the question; `deny` always blocks, also with *Never ask*.
@@ -354,6 +371,7 @@ src/
   agent.rs, tools/            what the agent does, and its tools
   permissions.rs              when it asks
   router.rs, providers/       aliases, retries and fallbacks; Anthropic and OpenAI
+  team.rs, rests.rs           the agents; models that have nothing left for now
   proof.rs, climb.rs          Proof and Climb
   changes.rs, checkpoint.rs   Revert
   spending.rs                 what model calls cost

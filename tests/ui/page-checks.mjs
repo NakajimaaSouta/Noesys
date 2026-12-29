@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { docx, lockedPdf, page as pageOf, pdf } from './documents.mjs';
+import { LIMIT, NO_CREDIT } from './mock.mjs';
 
 const { deepEqual, equal, ok, match } = assert;
 
@@ -888,7 +889,8 @@ export const pageChecks = {
         const i = $('[aria-label="Context size of mock/m2"]');
         i.value = v;
         i.dispatchEvent(new Event('change'));
-        await T.sleep(300);
+        // Each of them is rewritten once it is saved or refused.
+        await (v ? T.until(() => i.value !== v, 'the answer to ' + v) : T.sleep(500));
         return i.value;
       };
       await T.until(() => S.models.length, 'the model list');
@@ -1291,7 +1293,7 @@ export const pageChecks = {
       return { start, full, context, diff, output, chat, hidden: $('#panel').hidden, saved: localStorage.getItem('noesys.panel') };
     }, cwd, `#steps ${JSON.stringify(steps)} #then Done.`);
     deepEqual(r.start, { open: true, changes: false });
-    match(r.full, /Environment\s+Local\s+panel · [\s\S]*topic\s+Instructions\s+Add\s+Memory\s+Context\s+\d+%\s+Connectors\s+None\s+Outputs\s+made\.txt\s+Changes\s+\+3 −1\s+2 files/);
+    match(r.full, /Environment\s+Local\s+panel · [\s\S]*topic\s+Instructions\s+Add\s+Memory\s+Agents\s+3 on\s+Answers this chat\s+Main model ▾\s+explorer · m1[\s\S]*Backup models\s+Add\s+New agent\s+Context\s+\d+%\s+Connectors\s+None\s+Outputs\s+made\.txt\s+Changes\s+\+3 −1\s+2 files/);
     match(r.context, /In use\s+[\d.]+k? of [\d.]+k tokens/);
     match(r.diff[0], /old\.txt[\s\S]*\+1 −1[\s\S]*-two\s+\+TWO/);
     equal(r.output, 'x\ny');
@@ -1300,6 +1302,80 @@ export const pageChecks = {
     deepEqual([r.hidden, r.saved], [true, '0']);
     await page.load();
     equal(await page.run(() => $('#panel').hidden), true, 'it stays closed');
+  },
+
+  async 'Agents in the side panel: choose, change, and what happens when one has nothing left'({ page, mock }) {
+    mock.refusing.set('page-coder', LIMIT).set('page-main', NO_CREDIT);
+    const r = await page.run(async (task) => {
+      const r = {};
+      const part = (k) => $(`#panel [data-k="${k}"]`);
+      const line = (name) => part('agent:' + name).innerText.trim();
+      const dot = (name) => part('agent:' + name).querySelector('.mcp-status').className.split(' ')[1] || '';
+      const pick = async (id) => { T.button('.modal', 'Add a model').click(); const q = $('.model-menu input'); q.value = id; q.oninput(); $(`.model-menu [data-id="${id}"]`).click(); await T.sleep(30); };
+      await T.until(() => part('agent:builder'), 'the agents');
+      r.start = [line('explorer'), line('builder')];
+      // Give one its models: that turns it on.
+      part('agent:builder').click();
+      r.none = $('.modal .model-list').innerText;
+      await pick('mock/page-coder');
+      await pick('mock/m2');
+      T.button('.modal', 'Save').click();
+      await T.until(() => /page-coder/.test(line('builder')), 'its model');
+      r.builder = [line('builder'), dot('builder')];
+      // One of the user's own.
+      part('new-agent').click();
+      $('.modal [aria-label="Name"]').value = 'Doc Writer';
+      $('.modal [aria-label="What it is for"]').value = 'Writes the manual';
+      T.button('.modal', 'Save').click();
+      await T.until(() => part('agent:doc-writer'), 'the new agent');
+      // Backup models, and a main model without credit.
+      part('backups').click();
+      await pick('mock/m2');
+      T.button('.modal', 'Save').click();
+      await T.until(() => /1 model/.test(part('backups').innerText), 'the backup');
+      await setField('model', 'mock/page-main');
+      await setField('permission_mode', 'bypass');
+      await send(task);
+      await T.until(() => !S.busy && dot('builder') === 'wait' && $('.pl-note'), 'the reply');
+      r.reply = [...document.querySelectorAll('.msg.assistant .notice, .msg.assistant .md')].map((e) => e.innerText);
+      r.tool = $('.msg.assistant .tool .arg').innerText;
+      r.after = [line('builder'), $('.pl-note').innerText.replace(/\d+ min/, 'N min')];
+      part('agent:builder').click();
+      r.why = $('.modal .st-help').innerText.replace(/\d+ min/, 'N min');
+      $('.modal [aria-label="Close"]').click();
+      // Choose who answers; it stays with this chat only.
+      part('role').click();
+      await T.until(() => $('.role-menu'), 'the menu');
+      [...document.querySelectorAll('.role-menu button')].find((b) => b.innerText.startsWith('reviewer')).click();
+      await T.until(() => S.chat.agent === 'reviewer' && /not for/.test(line('builder')), 'the reviewer');
+      r.role = [part('role').innerText, $('#role-label').innerText, $('#role-btn').hidden, line('builder')];
+      return { ...r, id: S.chat.id };
+    }, '#tool Agent ' + JSON.stringify({ agent: 'builder', description: 'build it', prompt: 'please PAGE' }));
+    deepEqual(r.start, ['explorer · m1', 'builder · off']);
+    match(r.none, /None of its own, so it uses the Task Model \(mock\/m1\)/);
+    deepEqual(r.builder, ['builder · page-coder', 'ready']);
+    match(r.reply[0], /TOOLSAID echo: please PAGE/);
+    deepEqual(r.reply.slice(1), ['mock/page-main is out of credit (Insufficient Balance) - falling back to mock/m2', 'builder: mock/page-coder is at its limit (Rate limit reached for this model) - falling back to mock/m2'], 'it still says why when the reply is over');
+    equal(r.tool, 'builder: build it');
+    deepEqual(r.after, ['builder · m2', 'page-main is out of credit, next try in N min. m2 goes on. Try again now']);
+    equal(r.why, 'is at its limit, next try in N min Try again now');
+    deepEqual(r.role, ['Answers this chat\nreviewer ▾', 'reviewer', false, 'builder · not for reviewer']);
+    await page.load('#/c/' + r.id);
+    const later = await page.run(async () => {
+      const part = (k) => $(`#panel [data-k="${k}"]`);
+      await T.until(() => part('agent:doc-writer') && !$('#role-btn').hidden, 'the chat again');
+      const again = $('#role-label').innerText;
+      newChat();
+      const fresh = $('#role-btn').hidden;
+      part('agent:doc-writer').click();
+      T.button('.modal', 'Delete').click();
+      [...document.querySelectorAll('.modal .danger')].at(-1).click();
+      await T.until(() => !part('agent:doc-writer'), 'it to go');
+      for (const name of ['builder', 'reviewer']) await api('/api/agents/' + name, { method: 'DELETE' });
+      await api('/api/settings', { method: 'PUT', body: { backup_models: [] } });
+      return { again, fresh };
+    });
+    deepEqual(later, { again: 'reviewer', fresh: true });
   },
 
   async 'Climb from the page'({ page, ws }) {
@@ -1883,7 +1959,7 @@ export const pageChecks = {
     deepEqual([r.app, r.settings], [true, true]);
   },
 
-  async 'Quit Noesys, where the page is all there is to see of it'({ page }) {
+  async 'Quit Noesys, where the page is all there is to see of it'({ page, base }) {
     const r = await page.run(async () => {
       const entry = () => { closeMenu(); $('#user-btn').click(); return T.button('.user-menu', 'Quit Noesys'); };
       const quit = async () => {
@@ -1898,9 +1974,13 @@ export const pageChecks = {
       const stays = !!$('#input');
       T.rules.push([/POST \/api\/quit/, { status: 200 }]);
       await quit();
-      await T.until(() => !$('#input'), 'the end');
-      return { usually, stays, page: document.body.innerText.trim() };
+      return { usually, stays };
     });
-    deepEqual(r, { usually: false, stays: true, page: 'Noesys has quit\nYou can close this tab.' });
+    deepEqual(r, { usually: false, stays: true });
+    // Another page then, with nothing of the app in it.
+    const now = () => page.run(() => [typeof S, location.href, document.body.innerText.trim()]).catch(() => []);
+    let shown;
+    for (let i = 0; i < 40 && !/has quit/.test(shown); i++) { await new Promise((r) => setTimeout(r, 100)); shown = (await now()).join(' '); }
+    match(shown, new RegExp(`^undefined blob:${base}/\\S+ Noesys has quit\\s+You can close this tab\\.$`));
   },
 };

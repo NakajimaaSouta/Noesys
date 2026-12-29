@@ -601,6 +601,8 @@ static EXTRA_ENV: OnceLock<BTreeMap<String, String>> = OnceLock::new();
 /// stop removed or turned-off ones. Needs a Tokio runtime.
 pub fn sync(env: &BTreeMap<String, String>) {
     let _ = EXTRA_ENV.set(env.clone());
+    // Locked before the file is read: who read it before a change must not undo that.
+    let mut map = servers().lock().unwrap();
     let file = match load_config() {
         Ok(f) => f,
         Err(e) => {
@@ -609,7 +611,6 @@ pub fn sync(env: &BTreeMap<String, String>) {
             return;
         }
     };
-    let mut map = servers().lock().unwrap();
     map.retain(|name, _| file.servers.contains_key(name));
     for (name, cfg) in file.servers {
         let changed = map.get(&name).is_none_or(|s| s.config != cfg);

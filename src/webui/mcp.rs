@@ -18,6 +18,9 @@ fn view() -> Value {
 
 /// Change mcp.json, apply it to the running servers and answer with the new state.
 fn change(st: &Shared, f: impl FnOnce(&mut McpFile) -> anyhow::Result<()>) -> Response {
+    // One at a time: of two changes at the same moment, the file would only keep one.
+    static CHANGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     let mut file = match m::load_config() {
         Ok(f) => f,
         Err(e) => return err(StatusCode::CONFLICT, format!("{e:#}")),

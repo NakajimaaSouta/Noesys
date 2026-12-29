@@ -3,7 +3,7 @@
 //! that the agent runs need it, so ask that shell, like VS Code does.
 
 use crate::tools::ProcessTree;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{IsTerminal, Read};
 use std::os::unix::{ffi::OsStringExt, process::CommandExt};
 use std::process::{Command, Stdio};
@@ -19,16 +19,35 @@ pub fn use_environment() {
         return;
     }
     let Some(shell) = std::env::var_os("SHELL").filter(|s| !s.is_empty()) else { return };
+    let path = std::env::var_os("PATH").unwrap_or_default();
     for (name, value) in ask(Command::new(shell), Duration::from_secs(5)).unwrap_or_default() {
+        let value = if name == "PATH" { both(&value, &path) } else { value };
         std::env::set_var(name, value);
     }
+}
+
+/// The folders of the shell's PATH, then those that only the desktop's has: a login shell may
+/// start its PATH anew.
+fn both(shell: &OsStr, desktop: &OsStr) -> OsString {
+    let mut all: Vec<_> = std::env::split_paths(shell).collect();
+    for dir in std::env::split_paths(desktop) {
+        if !all.contains(&dir) {
+            all.push(dir);
+        }
+    }
+    std::env::join_paths(all).unwrap_or_else(|_| shell.into())
 }
 
 /// The variables that `shell` has after its startup files, or None if it doesn't tell in time.
 fn ask(mut shell: Command, wait: Duration) -> Option<Vec<(OsString, OsString)>> {
     let script = format!("printf '{MARK}\\0'; command env -0; printf '{MARK}\\0'");
     shell.args(["-l", "-i", "-c", &script]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-    let mut child = shell.process_group(0).spawn().ok()?;
+    // In a session of its own it has no terminal. With the one of a `nohup noesys app &`, it
+    // would stop until it is brought to the front.
+    unsafe {
+        shell.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+    }
+    let mut child = shell.spawn().ok()?;
     let mut tree = ProcessTree::new(Some(child.id()));
     let mut out = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -102,5 +121,7 @@ mod tests {
         assert_eq!(ask(shell("ends", "exit 0"), long), None);
         assert_eq!(ask(Command::new("/no/such/shell"), long), None);
         std::fs::remove_dir_all(base).unwrap();
+
+        assert_eq!(both("/node:/usr/bin".as_ref(), "/usr/bin:/snap/bin".as_ref()), "/node:/usr/bin:/snap/bin");
     }
 }

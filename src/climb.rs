@@ -104,6 +104,11 @@ pub fn cost(router: &Router, model: &str, calls: &[Usage]) -> Option<f64> {
     Some(calls.iter().map(call).sum())
 }
 
+/// The same for the calls of a reply that several models may have worked on.
+pub fn cost_of(router: &Router, calls: &[(String, Usage)]) -> Option<f64> {
+    calls.iter().map(|(model, tokens)| cost(router, model, &[*tokens])).sum()
+}
+
 // ---------------------------------------------------------------- what happened
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

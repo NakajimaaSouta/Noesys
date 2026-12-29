@@ -2,29 +2,62 @@
 //! streams the response, and assembles a neutral `Completion`.
 
 pub mod anthropic;
+pub(crate) mod needs;
 pub mod openai;
+pub mod refusal;
 pub(crate) mod sse;
 
 use crate::config::{ProviderConfig, ProviderKind};
 use crate::types::{Completion, OnEvent, Request};
+use serde::Serialize;
 use std::fmt;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-#[derive(Debug)]
+/// Why a model has nothing to give for now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Why {
+    /// Too much was asked of it, for this minute or for this day.
+    Limit,
+    /// No credit is left, or a spending limit set at the provider is reached.
+    Credit,
+    /// The key is missing, wrong or blocked.
+    Key,
+    /// It doesn't answer, or only with errors of its own.
+    Down,
+}
+
+impl Why {
+    /// What to say of the model: "groq/llama is at its limit".
+    pub fn said(self) -> &'static str {
+        match self {
+            Why::Limit => "is at its limit",
+            Why::Credit => "is out of credit",
+            Why::Key => "refused the key",
+            Why::Down => "does not answer",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub enum ProviderError {
-    /// Worth retrying or falling back (429, 5xx, overloaded, network).
+    /// Worth asking again soon (5xx, overloaded, network).
     Retryable(String),
-    /// Request is wrong or unauthorised; retrying won't help.
+    /// The request is wrong for this model; asking again won't help.
     Fatal(String),
+    /// The conversation is longer than this model can take.
+    TooLong(String),
+    /// Whatever is asked, this model gives nothing for now. `wait`: until when, if it says so.
+    Spent { why: Why, message: String, wait: Option<Duration> },
     Cancelled,
 }
 
 impl fmt::Display for ProviderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ProviderError::Retryable(m) => write!(f, "{m}"),
-            ProviderError::Fatal(m) => write!(f, "{m}"),
+            ProviderError::Retryable(m) | ProviderError::Fatal(m) | ProviderError::TooLong(m) => write!(f, "{m}"),
+            ProviderError::Spent { message, .. } => write!(f, "{message}"),
             ProviderError::Cancelled => write!(f, "cancelled"),
         }
     }
@@ -41,19 +74,18 @@ impl From<reqwest::Error> for ProviderError {
     }
 }
 
-pub fn classify_status(status: u16, body: &str) -> ProviderError {
-    let snippet: String = body.chars().take(800).collect();
-    let msg = format!("HTTP {status}: {snippet}");
-    match status {
-        408 | 409 | 425 | 429 | 500..=599 => ProviderError::Retryable(msg),
-        _ => ProviderError::Fatal(msg),
-    }
+/// Does a refused one-token request leave the model usable? At its limit or not
+/// answering just now, it can be asked another time.
+pub(crate) fn usable(status: u16) -> bool {
+    let refused = refusal::read(status, &Default::default(), "");
+    matches!(refused, ProviderError::Retryable(_) | ProviderError::Spent { why: Why::Limit, .. })
 }
 
 pub struct Provider {
     pub name: String,
     pub cfg: ProviderConfig,
     pub http: reqwest::Client,
+    needs: needs::Needs,
 }
 
 impl Provider {
@@ -65,7 +97,7 @@ impl Provider {
             .read_timeout(Duration::from_secs(cfg.timeout_secs.unwrap_or(600)))
             .user_agent(concat!("noesys/", env!("CARGO_PKG_VERSION")))
             .build()?;
-        Ok(Provider { name: name.to_string(), cfg, http })
+        Ok(Provider { name: name.to_string(), cfg, http, needs: Default::default() })
     }
 
     pub async fn complete(
@@ -75,9 +107,15 @@ impl Provider {
         on: &mut OnEvent<'_>,
         cancel: &AtomicBool,
     ) -> Result<Completion, ProviderError> {
-        match self.cfg.kind {
-            ProviderKind::Openai => openai::complete(self, model, req, on, cancel).await,
-            ProviderKind::Anthropic => anthropic::complete(self, model, req, on, cancel).await,
+        loop {
+            let result = match self.cfg.kind {
+                ProviderKind::Openai => openai::complete(self, model, req, on, cancel).await,
+                ProviderKind::Anthropic => anthropic::complete(self, model, req, on, cancel).await,
+            };
+            match result {
+                Err(ProviderError::Fatal(m)) if self.needs.learn(&m) => {}
+                result => return result,
+            }
         }
     }
 
@@ -109,7 +147,8 @@ pub(crate) async fn check(resp: reqwest::Response) -> Result<reqwest::Response, 
     if status < 400 {
         return Ok(resp);
     }
-    Err(classify_status(status, &resp.text().await.unwrap_or_default()))
+    let headers = resp.headers().clone();
+    Err(refusal::read(status, &headers, &resp.text().await.unwrap_or_default()))
 }
 
 /// A connection can also close early without an error of its own.
@@ -166,14 +205,26 @@ pub(crate) mod testing {
         events.iter().fold(head.to_string(), |all, e| all + &if *e == PAUSE { PAUSE.to_string() } else { format!("data: {e}\n\n") })
     }
 
+    /// A refusal with this status; `headers` end with "\r\n" each.
+    pub fn refuse(status: u16, headers: &str, message: &str) -> String {
+        let body = serde_json::json!({"error": {"message": message}});
+        format!("HTTP/1.1 {status} No\r\n{headers}connection: close\r\n\r\n{body}")
+    }
+
     /// Answers its n-th request with `replies[n]`. Returns its address and what it was asked.
     pub async fn serve(replies: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>) {
+        let mut replies = replies.into_iter();
+        play(move |_| replies.next()).await
+    }
+
+    /// Like `serve`, with a reply made for each request, as long as there is one.
+    pub async fn play(mut reply: impl FnMut(&str) -> Option<String> + Send + 'static) -> (String, Arc<Mutex<Vec<String>>>) {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
         let asked = Arc::new(Mutex::new(Vec::new()));
         let log = asked.clone();
         tokio::spawn(async move {
-            for r in replies {
+            loop {
                 let (mut s, _) = l.accept().await.unwrap();
                 let mut got = Vec::new();
                 loop {
@@ -188,7 +239,9 @@ pub(crate) mod testing {
                         _ => break,
                     }
                 }
-                log.lock().unwrap().push(String::from_utf8_lossy(&got).into_owned());
+                let got = String::from_utf8_lossy(&got).into_owned();
+                let Some(r) = reply(&got) else { break };
+                log.lock().unwrap().push(got);
                 for part in r.split_inclusive(PAUSE) {
                     let _ = s.write_all(part.trim_end_matches(PAUSE).as_bytes()).await;
                     if part.ends_with(PAUSE) {

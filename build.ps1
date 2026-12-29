@@ -53,6 +53,9 @@ function Copy-BuildFile {
     }
 }
 
+# Rust's setup may not have put its folder there.
+$env:Path = "$cargoBin;$mingwBin;$env:Path"
+
 if (-not (Test-Path $mingwAssembler)) {
     Fail "MinGW-w64 was not found at $mingwBin. Install WinLibs from https://winlibs.com."
 }
@@ -61,7 +64,6 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     Fail 'Cargo was not found. Install Rust from https://rustup.rs.'
 }
 
-$env:Path = "$cargoBin;$mingwBin;$env:Path"
 $targetDirectory = Get-TargetDirectory
 $profile = if ($Release) { 'release' } else { 'debug' }
 

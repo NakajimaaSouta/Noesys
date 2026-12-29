@@ -4,6 +4,7 @@ use crate::agent::Agent;
 use crate::config::PermissionMode;
 use crate::permissions::{Approver, Permissions};
 use crate::session::{self, Session};
+use crate::team;
 use crate::tools;
 use crate::ui;
 use anyhow::Result;
@@ -15,6 +16,7 @@ pub static BUSY: AtomicBool = AtomicBool::new(false);
 const HELP: &str = "Commands:
   /help                 this help
   /model [spec]         show or switch model (provider/model or alias)
+  /agent [name]         list the agents, or let one of them answer (`main`: none of them)
   /models               list providers, aliases and live models
   /clear                start a new conversation
   /compact [focus]      summarise the conversation to free context
@@ -79,6 +81,7 @@ fn new_chat(old: &tools::ToolCtx) -> Arc<tools::ToolCtx> {
         todos: Default::default(),
         changes: Default::default(),
         planned: Default::default(),
+        asker: Default::default(),
     })
 }
 
@@ -140,6 +143,27 @@ async fn list_models(agent: &Agent) {
     }
 }
 
+/// Everyone who can do some of the work, with the models each of them has.
+fn list_agents(agent: &Agent) {
+    let (cfg, router, chat) = (&agent.ctx.config, agent.ctx.router(), agent.models());
+    let state = |m: &String| match router.canonical(m).map(|target| router.rests.of(&target)) {
+        Ok(None) => m.clone(),
+        Ok(Some(rest)) => format!("{m} ({})", rest.why.said()),
+        Err(_) => format!("{m} (can't be used)"),
+    };
+    let line = |models: Vec<String>| models.iter().map(state).collect::<Vec<_>>().join(" → ");
+    let answers = agent.role.as_ref().map(|r| r.name.as_str());
+    let show = |name: &str, about: &str, models: String| {
+        let mark = if name == answers.unwrap_or("main") { "*" } else { " " };
+        println!("{mark} {}{name:<12}{} {about}\n    {}{models}{}", ui::BOLD, ui::RESET, ui::DIM, ui::RESET);
+    };
+    show("main", "Does any work with the chat's model.", line(team::in_line(cfg, None, &agent.model, &cfg.backup_models)));
+    for m in team::all(cfg) {
+        let models = if m.enabled { line(team::in_line(cfg, Some(&m), cfg.fast_model(), &chat)) } else { "off".into() };
+        show(&m.name, &m.description, models);
+    }
+}
+
 pub async fn repl(mut agent: Agent, mut session_id: String) -> Result<()> {
     println!(
         "{}{}noesys{} {} · model {}{}{} · {}\n{}Type /help for commands. Ctrl+C interrupts; Ctrl+C when idle exits.{}",
@@ -176,6 +200,9 @@ pub async fn repl(mut agent: Agent, mut session_id: String) -> Result<()> {
                             Ok(chain) => println!("route: {}", chain.join(" → ")),
                             Err(e) => println!("{}{e}{}", ui::RED, ui::RESET),
                         }
+                        if !agent.ctx.config.backup_models.is_empty() {
+                            println!("backups: {}", agent.ctx.config.backup_models.join(" → "));
+                        }
                     } else {
                         match agent.ctx.router().canonical(arg) {
                             Ok(c) => {
@@ -186,6 +213,18 @@ pub async fn repl(mut agent: Agent, mut session_id: String) -> Result<()> {
                         }
                     }
                 }
+                "agent" | "agents" => match (arg, team::find(&agent.ctx.config, arg)) {
+                    ("", _) => list_agents(&agent),
+                    ("main", _) => {
+                        agent.set_role(None);
+                        println!("agent → none of them; {} answers", agent.model);
+                    }
+                    (_, Some(member)) => {
+                        agent.set_role(Some(member));
+                        println!("agent → {arg} ({})", agent.first_model());
+                    }
+                    (_, None) => println!("{}there is no agent `{arg}`, or it is turned off{}", ui::RED, ui::RESET),
+                },
                 "models" => list_models(&agent).await,
                 "compact" => {
                     agent.ctx.cancel.store(false, Ordering::Relaxed);
@@ -201,7 +240,7 @@ pub async fn repl(mut agent: Agent, mut session_id: String) -> Result<()> {
                     let u = agent.usage;
                     println!(
                         "input {} tokens (cache read {}), output {} tokens; context ≈ {} / {}",
-                        u.input_tokens, u.cache_read_tokens, u.output_tokens, agent.context_used(), agent.ctx.config.context_window_for(&agent.model)
+                        u.input_tokens, u.cache_read_tokens, u.output_tokens, agent.context_used(), agent.ctx.config.context_window_for(&agent.next_model())
                     );
                     println!("all of Noesys this month: about {} (Settings → Spending in the web UI)", crate::spending::money(crate::spending::spent_this_month()));
                 }

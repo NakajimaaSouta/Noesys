@@ -5,7 +5,8 @@
 //! - Handles `stop_reason: "refusal"` and opts into server-side fallbacks on
 //!   models that support them.
 
-use super::{check, classify_status, cut_off, merge_extra, parse_tool_input, sse, Provider, ProviderError};
+use super::needs::plain_id;
+use super::{check, cut_off, merge_extra, parse_tool_input, refusal, sse, usable, Provider, ProviderError};
 use crate::types::{Block, Completion, Event, Message, OnEvent, Request, Role, StopReason, Usage};
 use serde_json::{json, Value};
 use std::sync::atomic::AtomicBool;
@@ -48,11 +49,11 @@ fn to_wire_messages(provider: &str, messages: &[Message]) -> Vec<Value> {
                 Block::Text { text } if !text.trim().is_empty() => content.push(json!({"type": "text", "text": text})),
                 Block::Text { .. } => {}
                 Block::ToolUse { id, name, input } => {
-                    content.push(json!({"type": "tool_use", "id": id, "name": name, "input": input}))
+                    content.push(json!({"type": "tool_use", "id": plain_id(id), "name": name, "input": input}))
                 }
                 Block::ToolResult { tool_use_id, content: c, is_error, images } => {
                     let text = if c.is_empty() { "(no output)" } else { c.as_str() };
-                    let mut result = json!({"type": "tool_result", "tool_use_id": tool_use_id, "content": text, "is_error": is_error});
+                    let mut result = json!({"type": "tool_result", "tool_use_id": plain_id(tool_use_id), "content": text, "is_error": is_error});
                     let images = images.iter().map(|i| image(&i.media_type, &i.data));
                     if *is_error {
                         after.extend(images);
@@ -263,10 +264,18 @@ pub async fn complete(
             "error" => {
                 let et = v["error"]["type"].as_str().unwrap_or("");
                 let msg = format!("{et}: {}", v["error"]["message"].as_str().unwrap_or(""));
-                return Err(match et {
-                    "overloaded_error" | "api_error" | "rate_limit_error" => ProviderError::Retryable(msg),
-                    _ => ProviderError::Fatal(msg),
-                });
+                // The status it would have had before the reply began.
+                let status = match et {
+                    "overloaded_error" => 529,
+                    "api_error" | "timeout_error" => 500,
+                    "rate_limit_error" => 429,
+                    "billing_error" => 402,
+                    "authentication_error" => 401,
+                    "permission_error" => 403,
+                    "request_too_large" => 413,
+                    _ => 400,
+                };
+                return Err(refusal::in_stream(status, &v["error"], msg));
             }
             _ => {}
         }
@@ -309,10 +318,7 @@ pub async fn probe(p: &Provider, model: &str) -> Result<bool, ProviderError> {
     let url = format!("{}/v1/messages", p.cfg.base_url.trim_end_matches('/'));
     let resp = p.apply_headers(auth(p, p.http.post(&url).json(&body))).send().await?;
     let status = resp.status().as_u16();
-    if status >= 400 {
-        return Ok(matches!(classify_status(status, ""), ProviderError::Retryable(_)));
-    }
-    Ok(true)
+    Ok(status < 400 || usable(status))
 }
 
 pub async fn list_models(p: &Provider) -> Result<Vec<String>, ProviderError> {

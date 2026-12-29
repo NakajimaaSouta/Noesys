@@ -18,7 +18,7 @@ pub enum ProviderKind {
     Anthropic,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct ProviderConfig {
     pub kind: ProviderKind,
     pub base_url: String,
@@ -127,9 +127,12 @@ fn default_port() -> u16 {
 pub struct Config {
     /// Main model: "provider/model" or an alias.
     pub model: String,
-    /// Model for sub-agents and conversation compaction (defaults to `model`).
+    /// Model for agents without one of their own and conversation compaction (defaults to `model`).
     #[serde(default)]
     pub fast_model: Option<String>,
+    /// Stand in for a chat's model, in this order, when it has nothing left to give.
+    #[serde(default)]
+    pub backup_models: Vec<String>,
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
     /// Compact the conversation when the prompt grows past this many tokens.
@@ -147,6 +150,9 @@ pub struct Config {
     pub max_steps: u32,
     #[serde(default)]
     pub aliases: BTreeMap<String, String>,
+    /// The agents that a chat's model hands work to (see team.rs).
+    #[serde(default)]
+    pub agents: BTreeMap<String, crate::team::AgentConfig>,
     /// The models that the model "climb" tries, cheapest first (see climb.rs).
     #[serde(default)]
     pub climb: crate::climb::Ladder,
@@ -196,6 +202,15 @@ fast_model = "anthropic/claude-haiku-5-5"
 max_tokens = 32000
 context_window = 180000
 retries = 2
+
+# These go on with the work, in this order, when the chat's model is at its limit or
+# out of credit. Also in the web UI: Agents, in the panel on the right.
+# backup_models = ["openrouter/deepseek/deepseek-chat", "local"]
+
+# The agents that the chat's model hands work to. The first model does it, the others
+# stand in for it. Built in: explorer, researcher, helper, builder, reviewer, advisor.
+# [agents.builder]
+# models = ["openrouter/deepseek/deepseek-chat", "sonnet"]
 
 # Models with another context size, such as a local one (tokens):
 # [context_windows]

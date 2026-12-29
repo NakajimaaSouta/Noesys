@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { docx, endlessPdf, hugePdf, lockedPdf, page, pdf, recursivePdf } from './documents.mjs';
-import { PIXEL } from './mock.mjs';
+import { LIMIT, NO_CREDIT, PIXEL } from './mock.mjs';
 
 const { deepEqual, equal, ok, match } = assert;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -110,6 +110,9 @@ function ledger(home, id) {
 /// "model: millionths of a dollar" of each call.
 const booked = (home, id) => ledger(home, id).map((e) => `${e.model}: ${e.usd == null ? 'unknown' : Math.round(e.usd * 1e6)}`);
 
+/// What went wrong in a turn; '' when nothing did.
+const errors = (events) => events.filter((e) => e.type === 'error').map((e) => e.message).join();
+
 /// What a call costs here: 10 tokens in and 5 out.
 const m1 = 'mock/m1: 20', m2 = 'mock/m2: 200';
 
@@ -133,7 +136,190 @@ async function anotherNoesys({ exe, env, home, ws }) {
   };
 }
 
+/// A Noesys with a home of its own, for checks that change what every chat uses. Its
+/// config.toml is `config` with the connection "mock" added; `body` gets its API.
+async function ownNoesys(t, name, config, body) {
+  const home = path.join(t.root, name);
+  fs.mkdirSync(home);
+  fs.writeFileSync(path.join(home, 'config.toml'), `${config}\n[providers.mock]\nkind = "openai"\nbase_url = "${t.mock.url}"\nmodels = ["m1", "m2"]\n`);
+  const { other, stop } = await (await anotherNoesys({ ...t, home }))();
+  try {
+    return await body(other, home);
+  } finally {
+    await stop();
+  }
+}
+const noticed = (events) => events.filter((e) => e.type === 'notice').map((e) => e.text);
+const saidBy = (events) => events.filter((e) => e.type === 'text').map((e) => e.text).join('');
+/// The models that were asked with a prompt that contains `tag`.
+const askedFor = (mock, tag) => mock.asked.filter(([, text]) => text.includes(tag)).map(([model]) => model);
+
 export const serverChecks = {
+  // ---- Agents, and models that stand in for each other
+
+  async 'A task goes on with a backup when the credit runs out in the middle'(t) {
+    const { mock } = t;
+    await ownNoesys(t, 'backups', 'model = "mock/purse"\nfast_model = "mock/m1"\nbackup_models = ["mock/m2"]', async (api, home) => {
+      const id = await api.chat({ model: 'mock/purse', permission_mode: 'bypass' });
+      const task = steps([['Write', { file_path: 'half.txt', content: 'one' }], ['Read', { file_path: 'half.txt' }]], 'All done.');
+      // The account is empty after the first step.
+      mock.refusing.set('purse', { ...NO_CREDIT, after: 1 });
+      const events = await api.turn(id, task);
+      deepEqual(events.filter((e) => e.type === 'tool_call').map((e) => e.name), ['Write', 'Read'], 'nothing is done twice');
+      deepEqual([saidBy(events), noticed(events)], ['All done.', ['mock/purse is out of credit (Insufficient Balance) - falling back to mock/m2']]);
+      deepEqual([events.some((e) => e.type === 'error'), booked(home, id).map((l) => l.split(':')[0])], [false, ['mock/purse', 'mock/m2', 'mock/m2', 'mock/m1']]);
+
+      // From then on it isn't asked in vain, also after settings were saved.
+      const state = async () => (await api.call('/api/agents?model=mock/purse')).value.chat;
+      await api.call('/api/settings', 'PUT', { permission_mode: 'ask' });
+      const { line, now } = await state();
+      deepEqual([now, line.map((m) => [m.model, m.rest?.why, m.rest?.said])], ['mock/m2', [['mock/purse', 'credit', 'Insufficient Balance'], ['mock/m2', undefined, undefined]]]);
+      deepEqual(noticed(await api.turn(id, 'again PURSE')), ['mock/purse is out of credit - falling back to mock/m2']);
+      deepEqual(askedFor(mock, 'again PURSE'), ['m2']);
+
+      // Topped up: "Try again now", and the chat's own model answers as before.
+      mock.refusing.delete('purse');
+      equal((await api.call('/api/agents-wake', 'POST', { model: 'mock/purse' })).status, 200);
+      equal((await state()).now, 'mock/purse');
+      deepEqual([noticed(await api.turn(id, 'topped up')), askedFor(mock, 'topped up')], [[], ['purse']]);
+      equal((await api.call('/api/chats/' + id)).value.meta.model, 'mock/purse');
+
+      // A changed connection gets a new chance by itself.
+      mock.refusing.set('purse', NO_CREDIT);
+      await api.turn(id, 'empty again');
+      equal((await state()).now, 'mock/m2');
+      await api.call('/api/connections/mock', 'PUT', { kind: 'openai', base_url: mock.url, api_key: 'another' });
+      equal((await state()).now, 'mock/purse');
+
+      // Without backups the reply ends, and says what would have helped.
+      await api.call('/api/settings', 'PUT', { backup_models: [] });
+      const failed = (await api.turn(id, 'nobody left')).find((e) => e.type === 'error').message;
+      match(failed, /^mock\/purse is out of credit: Insufficient Balance\n\nAnother model can go on when this happens: add one under Agents/);
+    });
+  },
+
+  async 'An agent uses its own model, and goes on with the next one at a limit'(t) {
+    const { mock } = t;
+    const agents = '[agents.builder]\nmodels = ["mock/coder", "mock/coder2"]\n[agents.explorer]\nmodels = ["mock/scout"]';
+    await ownNoesys(t, 'agents', `model = "mock/m1"\nfast_model = "mock/m2"\n${agents}`, async (api) => {
+      const id = await api.chat({ permission_mode: 'bypass' });
+      const hand = (agent, prompt) => tool('Agent', { agent, description: 'a piece', prompt });
+      const first = await api.turn(id, hand('builder', steps([['Write', { file_path: 'built.txt', content: 'x' }]], 'Built it.')));
+      deepEqual([result(first), noticed(first)], ['Built it.\n\n[builder: mock/coder]', []]);
+      equal(first.find((e) => e.type === 'tool_call').summary, 'Agent(builder: a piece)');
+      mock.refusing.set('coder', LIMIT);
+      const second = await api.turn(id, hand('builder', 'and more BUILDER'));
+      deepEqual([result(second), noticed(second)], [
+        'echo: and more BUILDER\n\n[builder: mock/coder2]',
+        ['builder: mock/coder is at its limit (Rate limit reached for this model) - falling back to mock/coder2'],
+      ]);
+      // When all of its own are used up, the Task Model does it.
+      mock.refusing.set('coder2', NO_CREDIT);
+      match(result(await api.turn(id, hand('builder', 'the rest BUILDER'))), /\[builder: mock\/m2\]$/);
+      deepEqual([askedFor(mock, 'and more BUILDER').slice(1), askedFor(mock, 'the rest BUILDER').slice(1, -1)], [['coder', 'coder2', 'm1'], ['coder2', 'm2']]);
+      // One that only reads has nothing to write with, and nobody else is there.
+      const reader = await api.turn(id, hand('explorer', tool('Write', { file_path: 'no.txt', content: 'x' })));
+      match(result(reader), /the tool `Write` is not available[\s\S]*\[explorer: mock\/scout\]$/);
+      match(result(await api.turn(id, hand('reviewer', 'x'))), /there is no agent `reviewer` here; choose one of: explorer, researcher, helper, builder/);
+
+      const { agents, fast_model } = (await api.call('/api/agents?model=mock/m1')).value;
+      const show = (name) => { const a = agents.find((x) => x.name === name); return [a.enabled, a.now, a.line.map((m) => m.rest?.why ?? 'ok')]; };
+      deepEqual([show('builder'), show('explorer'), show('advisor'), fast_model], [
+        [true, 'mock/m2', ['limit', 'credit', 'ok', 'ok']], [true, 'mock/scout', ['ok', 'ok', 'ok']], [false, 'mock/m2', ['ok', 'ok']], 'mock/m2',
+      ]);
+      const wait = agents.find((a) => a.name === 'builder').line[0].rest.until - Date.now();
+      ok(wait > 1100e3 && wait <= 1200e3, `it says for how long: ${wait} ms`);
+    });
+  },
+
+  async 'An agent can answer a chat, with its models and only its tools'(t) {
+    const { mock, ws } = t;
+    await ownNoesys(t, 'role', 'model = "mock/m1"\nfast_model = "mock/m1"\n[agents.advisor]\nmodels = ["mock/deep"]\n[climb]\nmodels = ["mock/m1", "mock/m2"]', async (api) => {
+      equal((await api.call('/api/chats', 'POST', { agent: 'reviewer', cwd: ws })).status, 400, 'it is turned off');
+      const id = await api.chat({ agent: 'advisor', permission_mode: 'bypass' });
+      const meta = async () => (await api.call('/api/chats/' + id)).value.meta;
+      match(result(await api.turn(id, tool('Write', { file_path: 'advice.txt', content: 'x' }))), /the tool `Write` is not available/);
+      deepEqual([(await meta()).agent, (await meta()).model], ['advisor', 'mock/m1']);
+      await api.turn(id, 'ADVICE please');
+      deepEqual(askedFor(mock, 'ADVICE please'), ['deep']);
+      match(mock.systems.get('ADVICE please'), /# Your job\nThe user has chosen the agent `advisor`/);
+      ok(!/Prefer Edit|Run the tests/.test(mock.systems.get('ADVICE please')), 'nothing about tools that it does not have');
+
+      // Climb is a model of the chat, not of the agent. A plain chat has no agents.
+      await api.call('/api/chats/' + id, 'PATCH', { model: 'climb' });
+      ok(!(await api.turn(id, 'ADVICE again')).some((e) => e.type === 'climb'));
+      await api.call('/api/chats/' + id, 'PATCH', { model: 'mock/m2', mode: 'chat' });
+      await api.turn(id, 'just chat ROLE');
+      await api.call('/api/chats/' + id, 'PATCH', { mode: 'agent' });
+      await api.turn(id, 'work again ROLE');
+      // Turned off meanwhile, then on again, then not wanted any more.
+      await api.call('/api/agents/advisor', 'PUT', { enabled: false });
+      await api.turn(id, 'off ROLE');
+      await api.call('/api/agents/advisor', 'PUT', { enabled: true });
+      await api.turn(id, 'on ROLE');
+      equal((await api.call('/api/chats/' + id, 'PATCH', { agent: '' })).value.agent, undefined);
+      await api.turn(id, 'main ROLE');
+      deepEqual(mock.asked.filter(([, text]) => / ROLE$/.test(text)).map(([m, text]) => `${text.split(' ')[0]} ${m}`), ['just m2', 'work deep', 'off m2', 'on deep', 'main m2']);
+    });
+  },
+
+  async 'Agents and backup models are saved, checked and deleted'(t) {
+    await ownNoesys(t, 'agents-saved', 'model = "mock/m1"\n[agents.docs]\ndescription = "Writes the manual"', async (api, home) => {
+      const list = async () => (await api.call('/api/agents')).value;
+      const one = async (name) => (await list()).agents.find((a) => a.name === name);
+      const put = (name, body) => api.call('/api/agents/' + name, 'PUT', body);
+      const refused = async (name, body, why) => { const r = await put(name, body); equal(r.status, 400); match(r.value.error.message, why); };
+      const saved = () => (fs.existsSync(path.join(home, 'webui.toml')) ? fs.readFileSync(path.join(home, 'webui.toml'), 'utf8') : '');
+      deepEqual((await list()).agents.map((a) => a.name), ['explorer', 'researcher', 'helper', 'builder', 'reviewer', 'advisor', 'docs']);
+
+      await refused('Tester', { description: 'x' }, /small letters/);
+      await refused('tester', { instructions: 'x' }, /say in a few words what the agent is for/);
+      await refused('tester', { description: 'Tests', models: ['nowhere/x'] }, /unknown provider/);
+      await refused('tester', { description: 'Tests', models: ['climb'] }, /Climb can't be used here/);
+      await refused('tester', { description: 'Tests', models: ['mock/m1', 'mock/m1'] }, /twice/);
+      await refused('tester', { description: 'x'.repeat(301) }, /300 characters/);
+      equal(saved(), '', 'nothing was saved');
+
+      equal((await put('tester', { description: 'Tests', instructions: 'Test it.', tools: 'run', models: ['mock/m2'] })).status, 200);
+      const { line, now, called, ...tester } = await one('tester');
+      deepEqual(tester, { name: 'tester', description: 'Tests', instructions: 'Test it.', tools: 'run', models: ['mock/m2'], enabled: true, builtin: false, edited_in_ui: true });
+      // Only what was changed is written down, so the rest can get better with an update.
+      await put('builder', { models: ['mock/m2'] });
+      match(saved(), /\[agents\.builder\]\nmodels = \["mock\/m2"\]\n/);
+      deepEqual([(await one('builder')).enabled, (await one('builder')).tools], [true, 'all']);
+      await put('docs', { enabled: false });
+
+      const gone = async (name) => { const r = await api.call('/api/agents/' + name, 'DELETE'); return [r.status, r.value.left]; };
+      deepEqual([await gone('tester'), await gone('builder'), await gone('docs'), (await gone('docs'))[0]], [[200, false], [200, true], [200, true], 404]);
+      deepEqual([await one('tester'), (await one('builder')).models, (await one('docs')).enabled, saved().includes('agents')], [undefined, [], true, false]);
+
+      equal((await api.call('/api/settings', 'PUT', { backup_models: ['climb'] })).status, 400);
+      deepEqual((await api.call('/api/settings', 'PUT', { backup_models: ['mock/m2'] })).value.backup_models, ['mock/m2']);
+      deepEqual((await list()).backups, [{ model: 'mock/m2', target: 'mock/m2', rest: null }]);
+      // The default model's connection is turned off: a backup of another one takes its place.
+      await api.call('/api/connections/spare', 'PUT', { kind: 'openai', base_url: t.mock.url, models: ['a', 'b'] });
+      await api.call('/api/settings', 'PUT', { backup_models: ['spare/b'] });
+      await api.call('/api/connections/mock/enabled', 'POST', { enabled: false });
+      equal((await api.call('/api/settings')).value.model, 'spare/b');
+    });
+  },
+
+  async 'Climb goes on with its next model when one is out of credit'(t) {
+    const { mock, ws } = t;
+    await ownNoesys(t, 'climb-credit', 'model = "climb"\nfast_model = "mock/m1"\nbackup_models = ["mock/m2"]\n[climb]\nmodels = ["mock/climb-a", "mock/climb-b"]', async (api) => {
+      const cwd = climbProject(ws, 'climb-credit');
+      const id = await api.chat({ model: 'climb', cwd, permission_mode: 'bypass' });
+      mock.refusing.set('climb-a', LIMIT).set('climb-b', NO_CREDIT);
+      const events = await api.turn(id, '#by ' + JSON.stringify({ m2: steps(FIX, 'Fixed.') }));
+      match(calc(cwd), /a \+ b/);
+      const [c] = await climbs(api, id);
+      deepEqual(c.attempts.map((a) => [a.model, a.ended]), [['mock/climb-a', 'error'], ['mock/climb-b', 'passed']]);
+      match(c.attempts[0].why, /^mock\/climb-a is at its limit/);
+      // Only the last one has the backups behind it.
+      deepEqual(noticed(events), ['mock/climb-b is out of credit (Insufficient Balance) - falling back to mock/m2']);
+    });
+  },
+
   async 'PortScan finds an open port on this machine'({ api }) {
     // A listener of our own: nothing outside this test is touched.
     const server = net.createServer((s) => s.end('NOESYS-TEST\r\n'));
@@ -231,6 +417,8 @@ export const serverChecks = {
   async 'Stop works while the model hangs'({ api }) {
     const id = await api.chat();
     const turn = api.turn(id, '#hang').then(() => true);
+    // All checks start at once, so it can take a while until the reply has begun.
+    while (!(await api.call('/api/chats/' + id)).value.busy) await sleep(50);
     await sleep(500);
     await api.call(`/api/chats/${id}/stop`, 'POST');
     ok(await Promise.race([turn, sleep(5000)]), 'still running 5 s after Stop');
@@ -383,6 +571,19 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     } finally {
       await api.call('/api/mcp/servers/writer', 'DELETE');
     }
+  },
+
+  async 'MCP servers saved at the same moment are all kept'({ api }) {
+    const names = Array.from({ length: 12 }, (_, i) => `same-moment-${i}`);
+    const listed = async () => (await api.call('/api/mcp')).value.servers.map((s) => s.name).filter((n) => names.includes(n)).sort();
+    const each = (method, body) => Promise.all(names.flatMap((n) => [api.call('/api/mcp/servers/' + n, method, body), api.call('/api/mcp')]));
+    await each('PUT', { config: { command: 'nope', disabled: true } });
+    try {
+      deepEqual(await listed(), [...names].sort());
+    } finally {
+      await each('DELETE');
+    }
+    deepEqual(await listed(), []);
   },
 
   async 'An MCP server is stopped, renewed and read as it should be'({ api, ws, root }) {
@@ -961,14 +1162,14 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   async 'Spending: every call is booked once, under the model that answered'({ api, home }) {
     // A first message is followed by a request for a title, by the task model m1.
     const plain = await api.chat({ model: 'mock/m2' });
-    await api.turn(plain, 'SECRET question');
+    equal(errors(await api.turn(plain, 'SECRET question')), '');
     deepEqual(booked(home, plain), [m2, m1]);
     const [line] = ledger(home, plain);
     deepEqual([line.input_tokens, line.output_tokens, line.cache_read_tokens, line.cache_write_tokens], [10, 5, 0, 0]);
     ok(!JSON.stringify(ledger(home, plain)).includes('SECRET'), 'no message text');
 
     const failover = await api.chat({ model: 'mock/gone' });
-    await api.turn(failover, '#by ' + JSON.stringify({ gone: '#fail', m2: 'here' }));
+    equal(errors(await api.turn(failover, '#by ' + JSON.stringify({ gone: '#fail', m2: 'here' }))), '');
     deepEqual(booked(home, failover), [m2, m1]);
   },
 
@@ -1570,7 +1771,6 @@ export const damageChecks = {
     const spent = async () => (await api.call('/api/spending')).value.total.usd;
     // Room for `n` more calls to m1; the next one after those is refused.
     const limit = async (n, stop = true) => api.call('/api/spending/limit', 'PUT', { dollars: (await spent()) + (n - 0.5) * 2e-5, stop });
-    const errors = (events) => events.filter((e) => e.type === 'error').map((e) => e.message).join();
     try {
       const id = await api.chat({ permission_mode: 'bypass' });
       await limit(1);

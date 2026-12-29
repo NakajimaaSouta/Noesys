@@ -4,10 +4,12 @@
 //! Output goes through a `Sink` of `AgentEvent`s so the same loop drives the
 //! terminal REPL and the web UI.
 
+use crate::router::{Lineup, NoAnswer};
+use crate::team::{self, Access, Asker, Member};
 use crate::tools::{self, ToolCtx, ToolOutput};
 use crate::types::{Block, Event, Message, Params, Request, Role, StopReason, ToolSpec, Usage};
 use crate::ui;
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use serde::Serialize;
 use serde_json::Value;
 use std::future::Future;
@@ -46,6 +48,8 @@ pub enum AgentEvent {
     /// The reply streamed since the last step is void; the model starts it over.
     Restart,
     Notice { text: String },
+    /// A sub-agent has gone on with another model. Its caller tells the user.
+    Routing { text: String },
 }
 
 pub type Sink = Arc<dyn Fn(AgentEvent) + Send + Sync>;
@@ -104,7 +108,7 @@ pub fn terminal_sink() -> Sink {
                 st.1 = false;
             }
             AgentEvent::Notice { text } => println!("{}[{text}]{}", ui::YELLOW, ui::RESET),
-            AgentEvent::Permission { .. } | AgentEvent::PermissionResolved { .. } => {}
+            AgentEvent::Permission { .. } | AgentEvent::PermissionResolved { .. } | AgentEvent::Routing { .. } => {}
         }
         ui::flush();
     })
@@ -119,10 +123,17 @@ pub struct Agent {
     pub climbs: Vec<crate::climb::Climb>,
     /// Index of the message the current reply answers.
     pub turn_start: usize,
+    /// The model that was chosen for the chat. See `models` for who answers.
     pub model: String,
+    /// The agent whose job this one does: the one the user chose for the chat, or the one
+    /// that a chat's model called.
+    pub role: Option<Member>,
+    /// Who stands in for `model`; None: the backup models of the settings. With an empty
+    /// list somebody else takes over when it fails, so it doesn't wait for a limit either.
+    pub backups: Option<Vec<String>>,
     pub usage: Usage,
-    /// The tokens of each call the current reply made to `model`.
-    pub calls: Vec<Usage>,
+    /// The model and the tokens of each call the current reply made.
+    pub calls: Vec<(String, Usage)>,
     pub last_prompt_tokens: u64,
     /// Decode speed of the last turn's output, in tokens per second.
     pub last_tps: Option<f64>,
@@ -142,6 +153,8 @@ pub struct Agent {
     sub_agent: bool,
     /// Chat mode: the model that rejected tools (Memory and Planner). It gets none.
     no_tools: Option<String>,
+    /// Chat mode: a model that stands in rejected them, so this reply does without.
+    toolless: bool,
     /// After a failed compaction: how full the context gets before the next try.
     compact_from: u64,
 }
@@ -211,9 +224,11 @@ pub fn chat_system_prompt(model: &str) -> String {
     )
 }
 
-pub fn system_prompt(cwd: &Path, model: &str, sub_agent: bool) -> String {
+/// `helpers`: there are agents to hand work to.
+pub fn system_prompt(cwd: &Path, model: &str, sub_agent: bool, job: Option<&Member>, helpers: bool) -> String {
     let is_git = cwd.ancestors().any(|d| d.join(".git").exists());
     let date = chrono::Local::now().format("%Y-%m-%d");
+    let access = job.map_or(Access::All, |j| j.tools);
     let role = if sub_agent {
         "You are a sub-agent working for a coding agent. Complete the delegated task using your tools, \
          then reply with a concise, factual report: what you found, with file paths and line numbers. \
@@ -222,26 +237,59 @@ pub fn system_prompt(cwd: &Path, model: &str, sub_agent: bool) -> String {
         "You are Noesys, an autonomous software engineering agent. You help with coding tasks: reading and \
          explaining code, fixing bugs, implementing features, refactoring, running builds and tests, and using git."
     };
+    let job = match job.filter(|j| !j.instructions.trim().is_empty()) {
+        Some(j) if sub_agent => format!("\n\n# Your job\n{}", j.instructions.trim()),
+        Some(j) => format!("\n\n# Your job\nThe user has chosen the agent `{}` for this conversation. {}", j.name, j.instructions.trim()),
+        None => String::new(),
+    };
+    // It hears nothing about tools that it doesn't have.
+    let mut how: Vec<&str> = match access {
+        Access::All => vec![
+            "Understand before changing: use Glob/Grep/Read to find the relevant code; read files before editing them.",
+            "Make focused changes that match the surrounding style. Prefer Edit for existing files; don't create files you don't need.",
+            "Verify your work: build, run tests or run the program when it is feasible, and fix what fails. \
+             Run the tests after your last edit, as a command of their own without pipes or redirects (they hide the exit code, \
+             and long output is shortened for you), and say that something passes only when you saw it pass.",
+        ],
+        Access::Run | Access::Read => vec!["Use Glob/Grep/Read to find the relevant code, and read it before you judge it."],
+    };
+    if access == Access::Run {
+        how.push(
+            "Run tests as a command of their own without pipes or redirects (they hide the exit code, and long output is \
+             shortened for you), and say that something passes only when you saw it pass.",
+        );
+    }
+    if !sub_agent {
+        how.push("For multi-step work keep a task list with TodoWrite and keep it current.");
+    }
+    if helpers {
+        how.push(team::HAND_OVER);
+    }
+    how.push("Run independent read-only tool calls in the same response when you can.");
+    how.push("Never invent file contents, command output or APIs; check with tools.");
+    if access != Access::Read {
+        how.push(if sub_agent {
+            "Be careful with destructive or outward-facing actions (deleting data, force-pushing, publishing, sending messages): \
+             leave them to the caller unless your task explicitly asks for them."
+        } else {
+            "Be careful with destructive or outward-facing actions (deleting data, force-pushing, publishing, sending messages): \
+             ask the user first unless they explicitly asked for it."
+        });
+    }
+    how.push("If a tool call is denied, adapt; don't retry the same call unchanged.");
+    let finish = match access {
+        Access::All => "When you finish, say what you changed and how you verified it; say plainly if something failed or was skipped.",
+        Access::Run | Access::Read => "Say plainly if something failed or was skipped.",
+    };
     let mut s = format!(
-        "{role}
+        "{role}{job}
 
 # How to work
-- Understand before changing: use Glob/Grep/Read to find the relevant code; read files before editing them.
-- Make focused changes that match the surrounding style. Prefer Edit for existing files; don't create files you don't need.
-- Verify your work: build, run tests or run the program when it is feasible, and fix what fails. \
-  Run the tests after your last edit, as a command of their own without pipes or redirects (they hide the exit code, \
-  and long output is shortened for you), and say that something passes only when you saw it pass.
-- For multi-step work keep a task list with TodoWrite and keep it current.
-- Use the Agent tool to delegate broad searches so your own context stays focused.
-- Run independent read-only tool calls in the same response when you can.
-- Never invent file contents, command output or APIs; check with tools.
-- Be careful with destructive or outward-facing actions (deleting data, force-pushing, publishing, sending messages): \
-  ask the user first unless they explicitly asked for it.
-- If a tool call is denied, adapt; don't retry the same call unchanged.
+- {how}
 
 # Communicating
 - Be concise and direct. Use GitHub-flavoured Markdown; refer to code as `path:line`.
-- When you finish, say what you changed and how you verified it; say plainly if something failed or was skipped.
+- {finish}
 
 # Environment
 - Working directory: {cwd}
@@ -250,6 +298,7 @@ pub fn system_prompt(cwd: &Path, model: &str, sub_agent: bool) -> String {
 - Date: {date}
 - Model: {model}
 ",
+        how = how.join("\n- "),
         cwd = cwd.display(),
         git = if is_git { "yes" } else { "no" },
         os = std::env::consts::OS,
@@ -274,6 +323,8 @@ impl Agent {
             climbs: Vec::new(),
             turn_start: 0,
             model,
+            role: None,
+            backups: None,
             usage: Usage::default(),
             calls: Vec::new(),
             last_prompt_tokens: 0,
@@ -288,19 +339,50 @@ impl Agent {
             thinking_for: None,
             sub_agent,
             no_tools: None,
+            toolless: false,
             compact_from: 0,
         };
         a.rebuild_prompt();
         a
     }
 
+    /// Who may give the next reply, the first choice in front.
+    pub fn models(&self) -> Vec<String> {
+        let cfg = &self.ctx.config;
+        team::in_line(cfg, self.role.as_ref(), &self.model, self.backups.as_ref().unwrap_or(&cfg.backup_models))
+    }
+
+    /// The model that answers as long as it can.
+    pub fn first_model(&self) -> String {
+        self.models().swap_remove(0)
+    }
+
+    fn lineup(&self) -> Result<Lineup> {
+        let mut line = Lineup::new(&self.ctx.router(), &self.ctx.config, self.models().iter().map(String::as_str))?;
+        line.patient = self.backups.as_ref().is_none_or(|b| !b.is_empty());
+        Ok(line)
+    }
+
+    /// The model that would be asked now. It isn't the first one while that has nothing left.
+    pub fn next_model(&self) -> String {
+        match self.lineup() {
+            Ok(line) => self.ctx.router().next(&line).to_string(),
+            Err(_) => self.first_model(),
+        }
+    }
+
     fn rebuild_prompt(&mut self) {
+        let model = self.first_model();
         if self.chat_mode {
-            self.system = chat_system_prompt(&self.model);
+            self.system = chat_system_prompt(&model);
             self.tools = Vec::new();
         } else {
-            self.system = system_prompt(&self.ctx.cwd, &self.model, self.sub_agent);
+            let helpers = if self.sub_agent { Vec::new() } else { team::helpers(&self.ctx.config, self.role.as_ref()) };
+            self.system = system_prompt(&self.ctx.cwd, &model, self.sub_agent, self.role.as_ref(), !helpers.is_empty());
             self.tools = tools::specs(self.sub_agent, &self.ctx.config.search);
+            if !helpers.is_empty() {
+                self.tools.push(team::tool_spec(&helpers));
+            }
             if !self.sub_agent {
                 // Skills the model may load by itself (the user runs any with /name).
                 let section = crate::skills::prompt_section(&self.ctx.cwd);
@@ -313,7 +395,7 @@ impl Agent {
             }
         }
         if !self.sub_agent {
-            let takes_tools = !(self.chat_mode && self.no_tools.as_ref() == Some(&self.model));
+            let takes_tools = !(self.chat_mode && (self.toolless || self.no_tools.as_ref() == Some(&model)));
             // What Noesys remembers about the user, in every chat.
             let tool = crate::memory::tool_enabled() && takes_tools;
             self.system.push_str(&crate::memory::prompt_section(tool));
@@ -326,6 +408,9 @@ impl Agent {
                 self.system.push_str(&crate::planner::prompt_section(access, crate::planner::reminds()));
                 self.tools.push(crate::planner::tool_spec(access));
             }
+        }
+        if let Some(role) = &self.role {
+            self.tools.retain(|t| role.tools.allows(&t.name));
         }
         let custom = self.user_system.trim();
         if !custom.is_empty() {
@@ -348,6 +433,15 @@ impl Agent {
         self.rebuild_prompt();
     }
 
+    /// Do the job of `role` from now on, with its models and tools; None: any, with the
+    /// chat's model.
+    pub fn set_role(&mut self, role: Option<Member>) {
+        if self.role != role {
+            self.role = role;
+            self.rebuild_prompt();
+        }
+    }
+
     pub fn set_chat_mode(&mut self, chat: bool) {
         self.chat_mode = chat;
         self.rebuild_prompt();
@@ -355,6 +449,11 @@ impl Agent {
 
     fn emit(&self, ev: AgentEvent) {
         (self.sink)(ev)
+    }
+
+    /// News about the models, for the user. A sub-agent's report is not the place for it.
+    fn tell(&self, text: String) {
+        self.emit(if self.sub_agent { AgentEvent::Routing { text } } else { AgentEvent::Notice { text } })
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -419,9 +518,14 @@ impl Agent {
         estimate.max(counted)
     }
 
+    /// From how many tokens on the conversation is summarised. That depends on the model
+    /// that is asked next, which can be one with less room than the first choice.
+    fn limit(&self, line: &Lineup) -> u64 {
+        self.ctx.config.compact_at(self.ctx.router().next(line))
+    }
+
     /// `adding`: the tokens about to be added to the conversation.
-    fn should_compact(&self, adding: u64) -> bool {
-        let limit = self.ctx.config.compact_at(&self.model);
+    fn should_compact(&self, adding: u64, limit: u64) -> bool {
         self.messages.len() > 2
             && self.context_used() + adding > limit.max(self.compact_from)
             // Otherwise it's the instructions and tools that fill a small
@@ -458,21 +562,28 @@ impl Agent {
             Some(m) if m.role == Role::User => m.content.push(Block::Text { text: ask }),
             _ => history.push(Message::user_text(ask)),
         }
-        // The task model writes the summary, unless only the chat's own model has
-        // room for the whole conversation.
-        let (cfg, router, own) = (self.ctx.config.clone(), self.ctx.router(), self.model.clone());
+        // The task model writes the summary, unless only others have room for the whole
+        // conversation. When it can't, one of them does: it may have no key or no credit
+        // left, or not see the user's images.
+        let (cfg, router, size) = (self.ctx.config.clone(), self.ctx.router(), self.context_used());
         let room = |model: &str| cfg.context_window_for(model).saturating_sub(cfg.max_tokens_for(model).min(8000) as u64);
-        let (fast, size) = (cfg.fast_model(), self.context_used());
-        let model = if size <= room(fast) || room(fast) >= room(&own) { fast } else { &own };
-        let mut summary = self.summarize(model, &history, room(model)).await;
-        // The task model may have no key, or not see the user's images. The chat's own
-        // model can do it: it answers here.
-        if let Err(e) = &summary {
-            let other = router.canonical(model).ok() != router.canonical(&own).ok();
-            if other && !self.ctx.cancel.load(Ordering::Relaxed) && crate::spending::refusal().is_none() {
-                self.emit(AgentEvent::Notice { text: format!("{e:#} - asking the chat's own model for the summary") });
-                summary = self.summarize(&own, &history, room(&own)).await;
+        let mut writers: Vec<(String, String)> = Vec::new();
+        for model in std::iter::once(cfg.fast_model().to_string()).chain(self.models()) {
+            match router.canonical(&model) {
+                Ok(target) if writers.iter().all(|(_, t)| *t != target) => writers.push((model, target)),
+                _ => {}
             }
+        }
+        writers.sort_by_key(|(model, target)| (router.rests.of(target).is_some(), size.saturating_sub(room(model))));
+        let mut summary = Err(anyhow!("none of the models can be used (Settings → Connections)"));
+        for (i, (model, _)) in writers.iter().enumerate() {
+            let next = writers.get(i + 1);
+            summary = self.summarize(model, &history, room(model), next.is_none()).await;
+            let (Err(e), Some((next, _))) = (&summary, next) else { break };
+            if self.ctx.cancel.load(Ordering::Relaxed) || crate::spending::refusal().is_some() {
+                break;
+            }
+            self.tell(format!("{e:#} - asking {next} for the summary"));
         }
         let summary = summary?;
         self.messages = vec![
@@ -489,12 +600,31 @@ impl Agent {
     }
 
     /// What `model` answers to `history`, which ends with the request for a summary.
-    async fn summarize(&mut self, model: &str, history: &[Message], room: u64) -> Result<String> {
+    /// `last`: nobody else is left to ask, so a limit that ends soon is waited for.
+    async fn summarize(&mut self, model: &str, history: &[Message], room: u64, last: bool) -> Result<String> {
         let mut history = history.to_vec();
-        shorten_results(&mut history, room.saturating_sub((self.system.len() / 4) as u64));
-        let max_tokens = self.ctx.config.max_tokens_for(model).min(8000);
-        let req = Request { system: &self.system, messages: &history, tools: &[], max_tokens, params: None, cache: false };
-        let c = self.ctx.router().complete(model, &req, &mut |_| {}, &self.ctx.cancel).await?;
+        let mut room = room.saturating_sub((self.system.len() / 4) as u64);
+        let router = self.ctx.router();
+        let mut line = Lineup::new(&router, &self.ctx.config, [model])?;
+        line.patient = last;
+        shorten_results(&mut history, room);
+        let c = loop {
+            let req = Request { system: &self.system, messages: &history, tools: &[], max_tokens: 8000, params: None, cache: false };
+            let result = router.ask(&mut line, &req, &mut |_| {}, &self.ctx.cancel).await;
+            let size = message_tokens(&history);
+            match result {
+                // It has less room than the settings say.
+                Err(e) if e.downcast_ref::<NoAnswer>().is_some_and(NoAnswer::too_long) => {
+                    room = room.min(size) / 2;
+                    shorten_results(&mut history, room);
+                    if message_tokens(&history) == size {
+                        return Err(e);
+                    }
+                    line.changed();
+                }
+                result => break result?,
+            }
+        };
         self.usage.add(&c.usage);
         // What was written until then must not replace the conversation.
         if matches!(c.stop, StopReason::Refusal(_)) {
@@ -522,8 +652,8 @@ impl Agent {
 
     /// Compact when the context is nearly full. A failure is not the end of the
     /// turn (the next request may still fit), a Stop is.
-    async fn compact_if_needed(&mut self, adding: u64) -> Result<bool> {
-        if !self.should_compact(adding) {
+    async fn compact_if_needed(&mut self, adding: u64, limit: u64) -> Result<bool> {
+        if !self.should_compact(adding, limit) {
             return Ok(false);
         }
         match self.compact(None).await {
@@ -531,10 +661,37 @@ impl Agent {
             Err(_) if self.ctx.cancel.load(Ordering::Relaxed) => bail!("interrupted"),
             Err(e) => {
                 // A try can cost the whole conversation, so not one at every step.
-                self.compact_from = self.context_used() + adding + self.ctx.config.compact_at(&self.model) / 20;
+                self.compact_from = self.context_used() + adding + limit / 20;
                 self.emit(AgentEvent::Notice { text: format!("could not compact the conversation: {e:#}") });
                 Ok(false)
             }
+        }
+    }
+
+    /// Compact because those who are left to answer have too little room, except for what
+    /// the user has just written: the last `new` blocks. False when that didn't work.
+    async fn make_room(&mut self, new: usize) -> Result<bool> {
+        let Some(last) = self.messages.last_mut() else { return Ok(false) };
+        let kept = last.content.split_off(last.content.len().saturating_sub(new));
+        if last.content.is_empty() {
+            self.messages.pop();
+        }
+        let worked = if self.messages.is_empty() { Ok(false) } else { self.compact(None).await.map(|_| true) };
+        if !kept.is_empty() {
+            self.push_user(kept);
+        } else if matches!(worked, Ok(true)) {
+            self.push_user(vec![Block::Text { text: "Continue the task where you left off.".into() }]);
+        }
+        if matches!(worked, Ok(true)) && new > 0 {
+            self.turn_start = self.messages.len() - 1;
+        }
+        match worked {
+            Err(_) if self.ctx.cancel.load(Ordering::Relaxed) => bail!("interrupted"),
+            Err(e) => {
+                self.emit(AgentEvent::Notice { text: format!("could not compact the conversation: {e:#}") });
+                Ok(false)
+            }
+            worked => worked,
         }
     }
 
@@ -546,9 +703,11 @@ impl Agent {
         self.last_tps = None;
         self.calls.clear();
         self.compact_from = 0;
+        self.toolless = false;
         self.turn_start = self.messages.len();
         if !self.sub_agent {
             self.ctx.planned.lock().unwrap().clear();
+            *self.ctx.asker.lock().unwrap() = Asker { role: self.role.clone(), models: self.models() };
             // MCP servers still starting (e.g. right after launch) get a moment.
             tokio::select! {
                 _ = crate::mcp::wait_starting(std::time::Duration::from_secs(15)) => {}
@@ -563,7 +722,18 @@ impl Agent {
             None => None,
         };
         let message = Message { role: Role::User, content: user_blocks(input, images, skill) };
-        let compacted = self.compact_if_needed(message_tokens(std::slice::from_ref(&message))).await;
+        let mut router = self.ctx.router();
+        let mut line = match self.lineup() {
+            Ok(line) => line,
+            Err(e) => {
+                self.push_user(message.content);
+                self.turn_start = self.messages.len() - 1;
+                return Err(e);
+            }
+        };
+        // How many blocks of the last message the user has just written.
+        let mut new = message.content.len();
+        let compacted = self.compact_if_needed(message_tokens(std::slice::from_ref(&message)), self.limit(&line)).await;
         // An earlier turn that got no answer left its message open; this one joins it.
         let open = self.messages.last().filter(|m| m.role == Role::User).map_or(0, |m| m.content.len());
         self.push_user(message.content);
@@ -573,6 +743,11 @@ impl Agent {
         let mut final_text = String::new();
 
         for step in 0..max_steps {
+            // The user can change the connections while this runs.
+            let now = self.ctx.router();
+            if !Arc::ptr_eq(&now, &router) {
+                (router, line) = (now, self.lineup()?);
+            }
             if step > 0 {
                 // What the user wrote meanwhile goes along with the results. It is taken
                 // here, where an answer follows, and kept out of a summary of the rest.
@@ -583,8 +758,9 @@ impl Agent {
                     });
                     added.content.extend(user_blocks(text, images, skill));
                 }
+                new = added.content.len();
                 // The pending tool results get summarised too.
-                let compacted = self.compact_if_needed(message_tokens(std::slice::from_ref(&added))).await;
+                let compacted = self.compact_if_needed(message_tokens(std::slice::from_ref(&added)), self.limit(&line)).await;
                 if !added.content.is_empty() {
                     self.push_user(added.content);
                 } else if matches!(compacted, Ok(true)) {
@@ -607,6 +783,9 @@ impl Agent {
                     _ => {}
                 }
                 if quiet {
+                    if let Event::Notice(n) = ev {
+                        sink(AgentEvent::Routing { text: n.to_string() });
+                    }
                     return;
                 }
                 match ev {
@@ -634,55 +813,73 @@ impl Agent {
                     Event::ToolStart(_) => {}
                 }
             };
-            let req = Request {
-                system: &self.system,
-                messages: &self.messages,
-                tools: &self.tools,
-                max_tokens: self.ctx.config.max_tokens_for(&self.model),
-                params: if self.params.is_empty() { None } else { Some(&self.params) },
-                cache: true,
-            };
-            let router = self.ctx.router();
             let call_start = std::time::Instant::now();
-            let mut result = router.complete(&self.model, &req, &mut on, &self.ctx.cancel).await;
-            // Chat mode only offers Memory and Planner; a model without tool support gets none.
-            if let Err(e) = &result {
-                if self.chat_mode && !self.tools.is_empty() && !self.ctx.cancel.load(Ordering::Relaxed) && format!("{e:#}").to_lowercase().contains("tool") {
-                    self.no_tools = Some(self.model.clone());
+            // The conversation without the images of tools, once a model has refused those.
+            let mut without: Option<Vec<Message>> = None;
+            let mut made_room = false;
+            let result = loop {
+                line.size = self.context_used();
+                // No room, although summarising was tried or can't help: it has to do as it is.
+                line.regardless = made_room || line.size > self.limit(&line);
+                let messages = without.as_ref().unwrap_or(&self.messages);
+                let optional_tools = self.chat_mode && !self.tools.is_empty();
+                let optional_images = without.is_none() && has_tool_images(messages);
+                // The first choice goes on without them rather than leave the work to another
+                // model, which may cost more.
+                line.fixable = Box::new(move |first, target, error| {
+                    optional_tools && refuses_tools(error) || first && optional_images && refuses_images(error, &[target.to_string()])
+                });
+                let req = Request {
+                    system: &self.system,
+                    messages,
+                    tools: &self.tools,
+                    max_tokens: self.ctx.config.max_tokens,
+                    params: if self.params.is_empty() { None } else { Some(&self.params) },
+                    cache: true,
+                };
+                let e = match router.ask(&mut line, &req, &mut on, &self.ctx.cancel).await {
+                    Ok(c) => break Ok(c),
+                    Err(e) => e,
+                };
+                let Some(said) = e.downcast_ref::<NoAnswer>().filter(|_| !self.ctx.cancel.load(Ordering::Relaxed)) else { break Err(e) };
+                let words = said.words();
+                // Chat mode only offers Memory and Planner; a model without tool support gets none.
+                if optional_tools && refuses_tools(&words) {
+                    if said.0.iter().any(|(target, _)| router.canonical(&self.first_model()).is_ok_and(|m| m == *target)) {
+                        self.no_tools = Some(self.first_model());
+                    }
+                    self.toolless = true;
                     self.rebuild_prompt(); // drops the tool and its instructions
-                    let req = Request {
-                        system: &self.system,
-                        messages: &self.messages,
-                        tools: &[],
-                        max_tokens: self.ctx.config.max_tokens_for(&self.model),
-                        params: if self.params.is_empty() { None } else { Some(&self.params) },
-                        cache: true,
-                    };
-                    result = router.complete(&self.model, &req, &mut on, &self.ctx.cancel).await;
+                    line.changed();
+                    continue;
                 }
-            }
-            // A model that can't see images refuses every request that holds one. The
-            // user didn't choose to send those of tools, so go on without them.
-            if let Err(e) = &result {
-                let mut without = self.messages.clone();
-                if !self.ctx.cancel.load(Ordering::Relaxed)
-                    && refuses_images(&format!("{e:#}"), &router.route(&self.model).unwrap_or_default())
-                    && drop_tool_images(&mut without, 0, "the model could not be shown images")
-                {
-                    self.emit(AgentEvent::Notice { text: "the model did not accept the images from tools; going on without them".into() });
-                    let req = Request {
-                        system: &self.system,
-                        messages: &without,
-                        tools: &self.tools,
-                        max_tokens: self.ctx.config.max_tokens_for(&self.model),
-                        params: if self.params.is_empty() { None } else { Some(&self.params) },
-                        cache: true,
-                    };
-                    result = router.complete(&self.model, &req, &mut on, &self.ctx.cancel).await;
-                    if result.is_ok() {
-                        self.messages = without;
+                // A model that can't see images refuses every request that holds one. The
+                // user didn't choose to send those of tools, so go on without them.
+                if optional_images && refuses_images(&words, &line.models().map(String::from).collect::<Vec<_>>()) {
+                    let mut messages = self.messages.clone();
+                    drop_tool_images(&mut messages, 0, "the model could not be shown images");
+                    without = Some(messages);
+                    self.tell("the model did not accept the images from tools; going on without them".into());
+                    line.changed();
+                    continue;
+                }
+                if said.too_long() && !made_room {
+                    made_room = true;
+                    // The size is an estimate: when it can't be made smaller, ask all the same.
+                    let unasked = line.passed_over(said);
+                    if self.make_room(new).await? {
+                        without = None;
+                        line.changed();
+                        continue;
+                    }
+                    if unasked {
+                        continue;
                     }
                 }
+                break Err(e);
+            };
+            if let (Ok(_), Some(messages)) = (&result, without) {
+                self.messages = messages;
             }
             drop(on);
             if !quiet {
@@ -702,7 +899,11 @@ impl Agent {
                 }
             };
             self.usage.add(&completion.usage);
-            self.calls.push(completion.usage);
+            // Claude names itself with a date, and prices can be set for an alias.
+            let first = self.first_model();
+            let same = |m: &str| crate::climb::undated(m) == crate::climb::undated(&completion.served_by);
+            let by = if router.canonical(&first).is_ok_and(|m| same(&m)) { first } else { completion.served_by.clone() };
+            self.calls.push((by, completion.usage));
             self.last_prompt_tokens = completion.usage.input_tokens + completion.usage.output_tokens;
             // Decode speed: output tokens over the time from the first streamed
             // token to the end of the call. When a server sends everything in
@@ -913,6 +1114,14 @@ fn drop_tool_images(messages: &mut [Message], mut keep: usize, why: &str) -> boo
     dropped
 }
 
+fn has_tool_images(messages: &[Message]) -> bool {
+    messages.iter().flat_map(|m| &m.content).any(|b| matches!(b, Block::ToolResult { images, .. } if !images.is_empty()))
+}
+
+fn refuses_tools(error: &str) -> bool {
+    error.to_lowercase().contains("tool")
+}
+
 /// Does this error of a provider say that it doesn't take images? `asked`: the
 /// models it can be about. A name like "llama-3.2-vision" is in every error.
 fn refuses_images(error: &str, asked: &[String]) -> bool {
@@ -958,24 +1167,36 @@ pub fn run_sub_agent(ctx: Arc<ToolCtx>, input: Value, parent: Sink) -> Pin<Box<d
         if prompt.is_empty() {
             bail!("missing `prompt`");
         }
-        let model = ctx.config.fast_model().to_string();
+        let asker = ctx.asker.lock().unwrap().clone();
+        let named = input["agent"].as_str().map(str::trim).filter(|n| !n.is_empty());
+        let who = team::choose(team::helpers(&ctx.config, asker.role.as_ref()), named).map_err(|e| anyhow!(e))?;
         // What went wrong (declined, cut off, no steps left): without it the last
         // words so far look like the finished report.
         let notes: Arc<Mutex<Vec<String>>> = Arc::default();
         let notes_in = notes.clone();
+        let name = who.name.clone();
         // Forward only the sub-agent's tool calls, compactly.
         // Approval requests must reach the user too.
         let sink: Sink = Arc::new(move |ev| match ev {
             AgentEvent::ToolCall { summary, .. } => parent(AgentEvent::SubTool { summary }),
             AgentEvent::Notice { text } => notes_in.lock().unwrap().push(text),
+            AgentEvent::Routing { text } => parent(AgentEvent::Notice { text: format!("{name}: {text}") }),
             ev @ (AgentEvent::Permission { .. } | AgentEvent::PermissionResolved { .. }) => parent(ev),
             _ => {}
         });
-        let mut sub = Agent::new(ctx.clone(), model, true, sink);
+        let mut sub = Agent::new(ctx.clone(), ctx.config.fast_model().to_string(), true, sink);
+        sub.backups = Some(asker.models);
+        sub.set_role(Some(who.clone()));
         let report = sub.run_turn(prompt).await?;
         let mut report = if report.trim().is_empty() { "(sub-agent returned no text)".to_string() } else { report };
         for note in notes.lock().unwrap().iter() {
             report.push_str(&format!("\n\n[{note}]"));
+        }
+        // Who did it, when that isn't what the caller expects.
+        let mut models: Vec<String> = sub.calls.iter().map(|(m, _)| m.clone()).collect();
+        models.dedup();
+        if named.is_some() || models != [sub.first_model()] {
+            report.push_str(&format!("\n\n[{}: {}]", who.name, models.join(" → ")));
         }
         Ok(ToolOutput::ok(report))
     })
@@ -1239,6 +1460,186 @@ mod tests {
         let (a, dir) = with_claude("sub-agent-cut", "", |_| (200, claude_says("So far I found", "max_tokens"))).await;
         let out = run_sub_agent(a.ctx.clone(), serde_json::json!({"prompt": "look"}), Arc::new(|_| {})).await.unwrap();
         assert_eq!(out.content, "So far I found\n\n[response hit max_tokens]");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn no_credit() -> (u16, String) {
+        (400, r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low"}}"#.into())
+    }
+
+    #[tokio::test]
+    async fn a_task_goes_on_with_a_backup_when_the_credit_runs_out_in_the_middle() {
+        let (mut a, dir) = with_claude("backup", "backup_models = [\"a/spare\"]", |body| {
+            let begun = body["messages"].to_string().contains("tool_result");
+            match (body["model"] == "m", begun) {
+                (true, false) => (200, claude_calls("LS", r#"{"path": "."}"#, "tool_use")),
+                (true, true) => no_credit(),
+                // The other one gets all that was done so far.
+                (false, true) => (200, claude_says("done", "end_turn")),
+                (false, false) => (500, "it was asked too early".into()),
+            }
+        })
+        .await;
+        let notices = notices(&mut a);
+        assert_eq!(a.run_turn("look".into()).await.unwrap(), "done");
+        assert_eq!(*notices.lock().unwrap(), ["a/m is out of credit (Your credit balance is too low) - falling back to a/spare"]);
+        assert_eq!(a.calls.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["a/m", "a/spare"]);
+        assert_eq!(a.model, "a/m", "the chat stays with the model that was chosen for it");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_agent_goes_on_with_the_models_behind_its_own() {
+        let settings = "fast_model = \"a/small\"\n[agents.builder]\nmodels = [\"a/code\"]";
+        let (mut a, dir) = with_claude("agent-backup", settings, |body| {
+            let sub = body["system"].to_string().contains("You are a sub-agent");
+            match body["model"] == "m" {
+                // The chat's own model is the last in line.
+                true if sub && body.to_string().contains("Make the change you are asked for") => (200, claude_says("I built it", "end_turn")),
+                true if body["messages"].to_string().contains("I built it") => (200, claude_says("done", "end_turn")),
+                true => (200, claude_calls("Agent", r#"{"agent": "builder", "description": "build", "prompt": "Build it"}"#, "tool_use")),
+                false => no_credit(),
+            }
+        })
+        .await;
+        let notices = notices(&mut a);
+        assert_eq!(a.run_turn("go".into()).await.unwrap(), "done");
+        let Block::ToolResult { content, .. } = &a.messages[2].content[0] else { panic!("no result") };
+        assert_eq!(content, "I built it\n\n[builder: a/m]");
+        assert_eq!(
+            *notices.lock().unwrap(),
+            [
+                "builder: a/code is out of credit (Your credit balance is too low) - falling back to a/small",
+                "builder: a/small is out of credit (Your credit balance is too low) - falling back to a/m",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_agent_that_answers_a_chat_has_its_own_models_and_tools() {
+        let settings = "backup_models = [\"a/spare\"]\n[agents.advisor]\nmodels = [\"a/deep\", \"a/deeper\"]\n[agents.builder]\nenabled = true";
+        let (mut a, dir) = with_claude("role", settings, |body| (200, claude_says(body["model"].as_str().unwrap(), "end_turn"))).await;
+        let has = |a: &Agent, tool: &str| a.tools.iter().any(|t| t.name == tool);
+        assert!(has(&a, "Edit") && has(&a, "Bash") && a.system.contains("Hand work to your agents"));
+        a.set_role(team::find(&a.ctx.config, "advisor"));
+        assert_eq!(a.models(), ["a/deep", "a/deeper", "a/m", "a/spare"]);
+        assert!(!has(&a, "Edit") && !has(&a, "Bash") && has(&a, "Read") && has(&a, "TodoWrite"));
+        assert!(a.system.contains("the agent `advisor`") && a.system.contains("Think the problem through") && a.system.contains("- Model: a/deep\n"));
+        let agents = a.tools.iter().find(|t| t.name == "Agent").unwrap().input_schema["properties"]["agent"]["enum"].to_string();
+        assert_eq!(agents, r#"["explorer","researcher"]"#, "not one that may do more");
+        assert_eq!((a.run_turn("hi".into()).await.unwrap().as_str(), a.model.as_str()), ("deep", "a/m"));
+        // Agents that it calls stay as limited as it is, and its models stand in for theirs.
+        let ask = |input: Value| run_sub_agent(a.ctx.clone(), input, Arc::new(|_| {}));
+        let no = ask(serde_json::json!({"agent": "builder", "prompt": "x"})).await.err().unwrap().to_string();
+        assert_eq!(no, "there is no agent `builder` here; choose one of: explorer, researcher");
+        assert_eq!(a.ctx.asker.lock().unwrap().models, ["a/deep", "a/deeper", "a/m", "a/spare"]);
+        a.set_role(None);
+        assert_eq!((a.first_model().as_str(), has(&a, "Edit")), ("a/m", true));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_conversation_is_shortened_for_a_stand_in_and_the_question_stays() {
+        let settings = "backup_models = [\"a/spare\"]\ncontext_windows = { \"a/spare\" = 8000 }";
+        let (mut a, dir) = with_claude("shorten", settings, |body| {
+            let messages = body["messages"].to_string();
+            match (body["model"] == "spare", body["tools"].is_array()) {
+                (false, _) => no_credit(),
+                (true, false) => (200, claude_says("We looked.", "end_turn")),
+                (true, true) if messages.contains("xxxx") => (400, "it got the whole conversation".into()),
+                (true, true) => (200, claude_says("done", "end_turn")),
+            }
+        })
+        .await;
+        a.messages = vec![Message::user_text("x".repeat(40_000)), Message::assistant_text("ok")];
+        assert_eq!(a.run_turn("and now?".into()).await.unwrap(), "done");
+        let said: Vec<String> = a.messages.iter().map(Message::text).collect();
+        assert!(said[0].contains("We looked."), "{said:?}");
+        assert_eq!((&said[2..], a.turn_start), (&["and now?".to_string(), "done".into()][..], 2));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_stand_in_that_seems_too_small_is_asked_when_nothing_can_be_shortened() {
+        // The tools alone seem to take more than it holds, and there is nothing to summarise.
+        let settings = "backup_models = [\"a/spare\"]\ncontext_windows = { \"a/spare\" = 2000 }";
+        let (mut a, dir) = with_claude("small-backup", settings, |body| match body["model"] == "spare" {
+            true if body["messages"].to_string().contains("too much") => (400, r#"{"error":{"message":"prompt is too long: 3000 tokens > 2000 maximum"}}"#.into()),
+            true => (200, claude_says("done", "end_turn")),
+            false => no_credit(),
+        })
+        .await;
+        assert_eq!(a.run_turn("hi".into()).await.unwrap(), "done");
+        assert_eq!(a.calls.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["a/spare"], "and no summary was written");
+        // When it really is too small, that is what the user gets to read.
+        a.messages.clear();
+        let e = a.run_turn("too much".into()).await.unwrap_err().to_string();
+        assert!(e.contains("a/m is out of credit") && e.contains("3000 tokens > 2000 maximum"), "{e}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_model_that_holds_less_than_the_settings_say_gets_a_summary() {
+        let (mut a, dir) = with_claude("too-long", "", |body| {
+            let long = body["messages"].to_string().len() > 20_000;
+            match (long, body["tools"].is_array()) {
+                (true, _) => (400, r#"{"error":{"message":"prompt is too long: 9000 tokens > 8000 maximum"}}"#.into()),
+                (false, true) => (200, claude_says("done", "end_turn")),
+                (false, false) => (200, claude_says("We read it.", "end_turn")),
+            }
+        })
+        .await;
+        let call = Block::ToolUse { id: "t".into(), name: "Read".into(), input: serde_json::json!({"file_path": "a.txt"}) };
+        let result = Block::ToolResult { tool_use_id: "t".into(), content: "x".repeat(60_000), is_error: false, images: Vec::new() };
+        let history = vec![
+            Message::user_text("read a.txt"),
+            Message { role: Role::Assistant, content: vec![call] },
+            Message { role: Role::User, content: vec![result] },
+            Message::assistant_text("I did"),
+        ];
+        a.messages = history.clone();
+        assert_eq!(a.run_turn("and now?".into()).await.unwrap(), "done");
+        assert!(a.messages[0].text().contains("We read it.") && a.messages[2].text() == "and now?");
+        // Nothing is left to summarise: the message itself is too long.
+        a.messages.clear();
+        let e = a.run_turn("x".repeat(30_000)).await.unwrap_err();
+        assert!(e.to_string().contains("prompt is too long"), "{e}");
+        assert_eq!(a.messages.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_first_choice_goes_on_without_images_rather_than_a_backup_with_them() {
+        let (mut a, dir) = with_claude("images-backup", "backup_models = [\"a/eyes\"]", |body| {
+            match (body["model"] == "eyes", body["messages"].to_string().contains("\"image\"")) {
+                (true, _) => (200, claude_says("I see", "end_turn")),
+                (false, true) => (400, "this model does not support image input".into()),
+                (false, false) => (200, claude_says("ok", "end_turn")),
+            }
+        })
+        .await;
+        let call = Block::ToolUse { id: "t".into(), name: "Read".into(), input: serde_json::json!({"file_path": "a.png"}) };
+        a.messages = vec![Message::user_text("look"), Message { role: Role::Assistant, content: vec![call] }, Message { role: Role::User, content: vec![shot("x")] }, Message::assistant_text("done")];
+        assert_eq!(a.run_turn("go on".into()).await.unwrap(), "ok");
+        assert!(shown(&a.messages).is_empty());
+        // The user's own image is what the question is about, so there the backup answers.
+        let mine = vec![Block::Image { media_type: "image/png".into(), data: "x".into() }];
+        assert_eq!(a.run_turn_with("what is this?".into(), mine).await.unwrap(), "I see");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_plain_chat_drops_its_tools_before_it_changes_models() {
+        let (mut a, dir) = with_claude("chat-tools", "backup_models = [\"a/other\"]", |body| match (body["model"] == "m", body["tools"].is_array()) {
+            (true, true) => (400, "m does not support tools".into()),
+            (true, false) => (200, claude_says("ok", "end_turn")),
+            (false, _) => (200, claude_says("not me", "end_turn")),
+        })
+        .await;
+        a.set_chat_mode(true);
+        assert!(!a.tools.is_empty(), "Memory and Planner");
+        assert_eq!(a.run_turn("hi".into()).await.unwrap(), "ok");
         let _ = std::fs::remove_dir_all(dir);
     }
 

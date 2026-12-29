@@ -106,6 +106,10 @@ async fn extract_apart(bytes: Vec<u8>) -> Result<Extracted, String> {
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
     let failed = |e: std::io::Error| format!("the file could not be read: {e}");
+    // On Linux not by its path, where an update may have put another version meanwhile.
+    #[cfg(target_os = "linux")]
+    let exe = format!("/proc/{}/exe", std::process::id());
+    #[cfg(not(target_os = "linux"))]
     let exe = std::env::current_exe().map_err(failed)?;
     #[cfg(windows)]
     let mut cmd = {

@@ -8,8 +8,9 @@ use crate::climb::{self, Attempt, Climb, Ended};
 use crate::config;
 use crate::permissions::{self, Answer, Approver, Permissions};
 use crate::proof;
-use crate::router::Router;
+use crate::router::{Lineup, NoAnswer, Router};
 use crate::server::{err, AppState, Shared};
+use crate::team;
 use crate::tools::{self, ToolCtx};
 use crate::types::{Block, Message, Request, Role, Usage};
 use axum::extract::{Path as UrlPath, Query, State};
@@ -30,6 +31,7 @@ use tokio_stream::StreamExt;
 
 const INDEX_HTML: &str = include_str!("webui/index.html");
 const APP_JS: &str = include_str!("webui/app.js");
+const TEAM_JS: &str = include_str!("webui/team.js");
 const APP_CSS: &str = include_str!("webui/app.css");
 const PLANNER_CSS: &str = include_str!("webui/planner/planner.css");
 /// The scripts of the planner page by name, see index.html.
@@ -61,6 +63,7 @@ macro_rules! tri {
     };
 }
 
+mod agents;
 mod projects;
 pub use projects::names as project_names;
 mod skills;
@@ -77,6 +80,9 @@ pub struct ChatMeta {
     pub id: String,
     pub title: String,
     pub model: String,
+    /// The agent that answers instead of `model` (see crate::team).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     /// "agent" (tools) or "chat" (plain conversation).
     pub mode: String,
     pub cwd: String,
@@ -334,6 +340,7 @@ pub fn routes() -> axum::Router<Shared> {
         // no-cache: the browser revalidates, so a new noesys build shows its new UI at once.
         .route("/", get(|| async { ([(header::CONTENT_SECURITY_POLICY, CSP), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], asset("text/html; charset=utf-8", INDEX_HTML)) }))
         .route("/assets/app.js", get(|| async { asset("text/javascript; charset=utf-8", APP_JS) }))
+        .route("/assets/team.js", get(|| async { asset("text/javascript; charset=utf-8", TEAM_JS) }))
         .route("/assets/app.css", get(|| async { asset("text/css; charset=utf-8", APP_CSS) }))
         .route("/assets/planner/planner.css", get(|| async { asset("text/css; charset=utf-8", PLANNER_CSS) }))
         .route("/assets/planner/:script", get(|UrlPath(name): UrlPath<String>| async move {
@@ -378,6 +385,7 @@ pub fn routes() -> axum::Router<Shared> {
         .route("/api/chats-import", post(import_chats).layer(axum::extract::DefaultBodyLimit::max(1024 * 1024 * 1024)))
         .route("/api/chats-bulk", post(bulk_chats))
         .merge(projects::routes())
+        .merge(agents::routes())
         .merge(skills::routes())
         .merge(memory::routes())
         .merge(planner::routes())
@@ -548,12 +556,21 @@ fn make_ctx(st: &AppState, meta: &ChatMeta, cancel: Arc<AtomicBool>) -> Arc<Tool
         todos: Mutex::new(Vec::new()),
         changes: Default::default(),
         planned: Default::default(),
+        asker: Default::default(),
     })
+}
+
+/// The agent that the user chose for the chat, or its own model. That also answers when
+/// the agent was turned off or deleted since.
+fn set_role(agent: &mut Agent, meta: &ChatMeta) {
+    // A plain chat has no tools, and no job to do with them.
+    let name = meta.agent.as_deref().filter(|_| !agent.chat_mode);
+    agent.set_role(name.and_then(|name| team::find(&agent.ctx.config, name)));
 }
 
 /// Give a chat that is already loaded the settings and permission rules saved
 /// since; its mode, "always" grants, files read and tasks stay.
-fn refresh_config(st: &AppState, agent: &mut Agent) {
+fn refresh_config(st: &AppState, agent: &mut Agent, meta: &ChatMeta) {
     let config = st.config();
     let old = agent.ctx.clone();
     if Arc::ptr_eq(&old.config, &config) {
@@ -571,7 +588,9 @@ fn refresh_config(st: &AppState, agent: &mut Agent) {
         todos: Mutex::new(todos),
         changes: Default::default(),
         planned: Default::default(),
+        asker: Default::default(),
     });
+    set_role(agent, meta);
 }
 
 fn build_agent(st: &AppState, meta: &ChatMeta, cancel: Arc<AtomicBool>, messages: Vec<Message>, usage: Usage) -> Agent {
@@ -580,6 +599,7 @@ fn build_agent(st: &AppState, meta: &ChatMeta, cancel: Arc<AtomicBool>, messages
     a.messages = messages;
     a.usage = usage;
     a.set_chat_mode(meta.mode == "chat");
+    set_role(&mut a, meta);
     a
 }
 
@@ -1142,10 +1162,19 @@ async fn list_chats(Query(q): Query<ListQuery>) -> Response {
 #[derive(Deserialize, Default)]
 struct CreateBody {
     model: Option<String>,
+    agent: Option<String>,
     mode: Option<String>,
     cwd: Option<String>,
     permission_mode: Option<String>,
     project: Option<String>,
+}
+
+/// The agent named in a request; "" is none.
+fn chosen_agent(cfg: &config::Config, name: Option<String>) -> Result<Option<String>, Response> {
+    match name.filter(|n| !n.is_empty()) {
+        Some(n) if team::find(cfg, &n).is_none() => Err(err(StatusCode::BAD_REQUEST, format!("there is no agent `{n}`, or it is turned off"))),
+        name => Ok(name),
+    }
 }
 
 async fn create_chat(State(st): State<Shared>, Json(b): Json<CreateBody>) -> Response {
@@ -1160,6 +1189,7 @@ async fn create_chat(State(st): State<Shared>, Json(b): Json<CreateBody>) -> Res
     if let Err(e) = st.router().canonical(&model) {
         return err(StatusCode::BAD_REQUEST, e.to_string());
     }
+    let agent = tri!(chosen_agent(&cfg, b.agent));
     let cwd = match b.cwd.filter(|c| !c.trim().is_empty()).or_else(|| pdef(|p| &p.cwd)) {
         Some(c) => tri!(check_dir(&c)),
         None => st.cwd.display().to_string(),
@@ -1177,6 +1207,7 @@ async fn create_chat(State(st): State<Shared>, Json(b): Json<CreateBody>) -> Res
         id: crate::providers::new_id("c"),
         title: NEW_TITLE.into(),
         model,
+        agent,
         mode: mode.into(),
         cwd,
         permission_mode: pm,
@@ -1304,7 +1335,7 @@ async fn get_chat_view(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -
     let (items, usage, tps, todos) = match h.agent.try_lock() {
         Ok(mut a) => {
             if !busy {
-                refresh_config(&st, &mut a); // the context size may have been changed
+                refresh_config(&st, &mut a, &meta); // the context size may have been changed
             }
             context = context_view(&a);
             (transcript(&a.messages, change_views(&id, &a.turns, &meta.cwd), &a.climbs), a.usage, a.last_tps, a.ctx.todos.lock().unwrap().clone())
@@ -1319,9 +1350,9 @@ async fn get_chat_view(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -
     .into_response()
 }
 
-/// How full the model's context is.
+/// How full the context is of the model that answers next.
 fn context_view(agent: &Agent) -> Value {
-    json!({"used": agent.context_used(), "window": agent.ctx.config.context_window_for(&agent.model)})
+    json!({"used": agent.context_used(), "window": agent.ctx.config.context_window_for(&agent.next_model())})
 }
 
 #[derive(Deserialize, Default)]
@@ -1330,6 +1361,8 @@ struct PatchBody {
     pinned: Option<bool>,
     archived: Option<bool>,
     model: Option<String>,
+    /// The agent that answers from now on; "": the chat's own model.
+    agent: Option<String>,
     mode: Option<String>,
     cwd: Option<String>,
     permission_mode: Option<String>,
@@ -1339,7 +1372,7 @@ struct PatchBody {
 
 async fn patch_chat(State(st): State<Shared>, UrlPath(id): UrlPath<String>, Json(b): Json<PatchBody>) -> Response {
     let h = tri!(get_chat(&st, &id).await);
-    let needs_agent = b.model.is_some() || b.mode.is_some() || b.cwd.is_some() || b.permission_mode.is_some();
+    let needs_agent = b.model.is_some() || b.agent.is_some() || b.mode.is_some() || b.cwd.is_some() || b.permission_mode.is_some();
     if needs_agent && h.busy.load(Ordering::Relaxed) {
         return err(StatusCode::CONFLICT, "wait for the current reply to finish");
     }
@@ -1348,6 +1381,10 @@ async fn patch_chat(State(st): State<Shared>, UrlPath(id): UrlPath<String>, Json
             return err(StatusCode::BAD_REQUEST, e.to_string());
         }
     }
+    let role = match b.agent {
+        Some(name) => Some(tri!(chosen_agent(&st.config(), Some(name)))),
+        None => None,
+    };
     let cwd = match &b.cwd {
         Some(c) => Some(tri!(check_dir(c))),
         None => None,
@@ -1390,6 +1427,11 @@ async fn patch_chat(State(st): State<Shared>, UrlPath(id): UrlPath<String>, Json
                 meta.mode = if mode == "chat" { "chat".into() } else { "agent".into() };
                 agent.set_chat_mode(meta.mode == "chat");
             }
+            if let Some(role) = role {
+                meta.agent = role;
+                refresh_config(&st, agent, &meta); // it can be newer than the chat's settings
+            }
+            set_role(agent, &meta);
             if let Some(p) = b.permission_mode {
                 if let Some(m) = permissions::parse_mode(&p) {
                     agent.ctx.perms.set_mode(m);
@@ -1656,7 +1698,8 @@ async fn compact(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -> Resp
     if agent.messages.len() <= 2 {
         return err(StatusCode::BAD_REQUEST, "this chat is too short to compact");
     }
-    refresh_config(&st, &mut agent);
+    let meta = h.meta.lock().unwrap().clone();
+    refresh_config(&st, &mut agent, &meta);
     if let Err(e) = crate::spending::scope(&id, agent.compact(None)).await {
         return match h.cancel.load(Ordering::SeqCst) {
             true => err(StatusCode::CONFLICT, "Stopped. The chat was not changed."),
@@ -1836,14 +1879,17 @@ fn clip_chars(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
-async fn generate_title(router: Arc<Router>, model: &str, user: &str, answer: &str, cancel: &AtomicBool) -> Option<String> {
+async fn generate_title(agent: &Agent, user: &str, answer: &str, cancel: &AtomicBool) -> Option<String> {
+    let (cfg, router, others) = (&agent.ctx.config, agent.ctx.router(), agent.models());
+    let mut line = Lineup::new(&router, cfg, [cfg.fast_model()].into_iter().chain(others.iter().map(String::as_str))).ok()?;
+    line.patient = false;
     let msgs = vec![Message::user_text(format!(
         "Write a short title (3-6 words, no quotes, no final punctuation) for a conversation that starts like this.\n\nUser: {}\n\nAssistant: {}",
         clip_chars(user, 1200),
         clip_chars(answer, 1200)
     ))];
     let req = Request { system: "You write concise chat titles. Reply with the title only.", messages: &msgs, tools: &[], max_tokens: 2000, params: None, cache: false };
-    let c = tokio::time::timeout(Duration::from_secs(20), router.complete(model, &req, &mut |_| {}, cancel))
+    let c = tokio::time::timeout(Duration::from_secs(20), router.ask(&mut line, &req, &mut |_| {}, cancel))
         .await
         .ok()?
         .ok()?;
@@ -1910,6 +1956,8 @@ async fn climb_up(h: &Arc<ChatHandle>, agent: &mut Agent, ladder: &[String], sys
     let mut notes = String::new();
     let result = loop {
         let model = ladder[attempts.len()].clone();
+        // The next model takes over when one fails, and the backups when the last one does.
+        agent.backups = if attempts.len() + 1 < ladder.len() { Some(Vec::new()) } else { None };
         agent.set_user_system(format!("{system}\n\n{notes}").trim());
         agent.set_model(model.clone());
         h.emit(json!({"type": "climb", "attempts": attempts, "model": model}));
@@ -1917,6 +1965,7 @@ async fn climb_up(h: &Arc<ChatHandle>, agent: &mut Agent, ladder: &[String], sys
         let before = agent.messages.len();
         let result = agent.run_turn_with(text.to_string(), images.clone()).await;
         if result.is_err() && agent.messages.len() == before {
+            agent.backups = None;
             agent.set_model(climb::NAME.into());
             return result; // no model was asked: a broken skill, for example
         }
@@ -1928,7 +1977,7 @@ async fn climb_up(h: &Arc<ChatHandle>, agent: &mut Agent, ladder: &[String], sys
             Err(_) if stopped() || at_limit.is_some() => climb::Verdict { ended: Ended::Stopped, why: String::new(), output: String::new() },
             Err(e) => climb::Verdict { ended: Ended::Error, why: format!("{e:#}"), output: String::new() },
         };
-        let cost = climb::cost(&router, &model, &agent.calls);
+        let cost = climb::cost_of(&router, &agent.calls);
         attempts.push(Attempt { model: model.clone(), ended: verdict.ended, why: verdict.why.clone(), cost });
         let next = matches!(verdict.ended, Ended::Failed | Ended::Error) && attempts.len() < ladder.len() && !stopped();
         if let Some(why) = at_limit.as_ref().filter(|_| next) {
@@ -1953,15 +2002,31 @@ async fn climb_up(h: &Arc<ChatHandle>, agent: &mut Agent, ladder: &[String], sys
         }
     };
     let end = agent.messages.len().saturating_sub(1);
-    agent.climbs.push(Climb::new(&router, ladder, attempts, &agent.calls, agent.turn_start, end));
+    let calls: Vec<Usage> = agent.calls.iter().map(|(_, tokens)| *tokens).collect();
+    agent.climbs.push(Climb::new(&router, ladder, attempts, &calls, agent.turn_start, end));
+    agent.backups = None;
     agent.set_model(climb::NAME.into());
     result
+}
+
+/// What went wrong, for the user.
+fn explain(agent: &Agent, e: &anyhow::Error) -> String {
+    let msg = format!("{e:#}");
+    let spent = e.downcast_ref::<NoAnswer>().is_some_and(NoAnswer::spent);
+    match msg.as_str() {
+        "interrupted" => "Stopped.".into(),
+        _ if spent && agent.models().len() == 1 => {
+            format!("{msg}\n\nAnother model can go on when this happens: add one under Agents → Backup models, in the panel on the right.")
+        }
+        _ => msg,
+    }
 }
 
 /// Answer one message and save the chat. False when the reply failed or was stopped.
 async fn answer(st: &Shared, h: &Arc<ChatHandle>, id: &str, text: &str, images: Vec<Block>, rewind_to: Option<usize>) -> bool {
     let mut agent = h.agent.lock().await;
-    refresh_config(st, &mut agent);
+    let meta = h.meta.lock().unwrap().clone();
+    refresh_config(st, &mut agent, &meta);
     agent.sink = {
         let h = h.clone();
         Arc::new(move |ev: AgentEvent| h.emit(serde_json::to_value(&ev).unwrap_or(Value::Null)))
@@ -1982,11 +2047,7 @@ async fn answer(st: &Shared, h: &Arc<ChatHandle>, id: &str, text: &str, images: 
     agent.params = settings.params;
     // The user's system prompt, then the project's instructions and knowledge.
     let mut system = settings.system.clone();
-    let (project, branched) = {
-        let meta = h.meta.lock().unwrap();
-        (meta.project.clone(), meta.branched.clone())
-    };
-    if let Some(ctx) = project.as_deref().and_then(projects::context) {
+    if let Some(ctx) = meta.project.as_deref().and_then(projects::context) {
         if !system.trim().is_empty() {
             system.push_str("\n\n");
         }
@@ -1995,7 +2056,7 @@ async fn answer(st: &Shared, h: &Arc<ChatHandle>, id: &str, text: &str, images: 
     let dropped = rewind_to.map(|idx| rewind(&mut agent, idx)).unwrap_or_default();
     let reverted = changes::note(&changes::chat_dir(id), &agent.turns, &agent.ctx.cwd);
     // Without tools the files don't matter.
-    let copied = branched.filter(|_| !agent.chat_mode).map(|b| changes::branch_note(&b.reverted, &agent.ctx.cwd)).unwrap_or_default();
+    let copied = meta.branched.filter(|_| !agent.chat_mode).map(|b| changes::branch_note(&b.reverted, &agent.ctx.cwd)).unwrap_or_default();
     for note in [copied, reverted].iter().filter(|n| !n.is_empty()) {
         if !system.trim().is_empty() {
             system.push_str("\n\n");
@@ -2004,7 +2065,8 @@ async fn answer(st: &Shared, h: &Arc<ChatHandle>, id: &str, text: &str, images: 
     }
     agent.set_user_system(&system);
     start_recording(h, &agent, id, &dropped);
-    let ladder = st.router().ladder(&agent.model);
+    // An agent has models of its own; the chat's only stands in for them.
+    let ladder = if agent.role.is_none() { st.router().ladder(&agent.model) } else { Vec::new() };
     let result = match ladder.is_empty() {
         true => agent.run_turn_with(text.to_string(), images).await,
         false => climb_up(h, &mut agent, &ladder, &system, text, images, &joined).await,
@@ -2023,9 +2085,7 @@ async fn answer(st: &Shared, h: &Arc<ChatHandle>, id: &str, text: &str, images: 
         Ok(t) => t.clone(),
         Err(e) => {
             agent.repair_after_interrupt();
-            let msg = format!("{e:#}");
-            let msg = if msg == "interrupted" { "Stopped.".to_string() } else { msg };
-            h.emit(json!({"type": "error", "message": msg}));
+            h.emit(json!({"type": "error", "message": explain(&agent, e)}));
             String::new()
         }
     };
@@ -2047,8 +2107,7 @@ async fn answer(st: &Shared, h: &Arc<ChatHandle>, id: &str, text: &str, images: 
     // Before the title, which can take a while: the reply is safe from here on.
     let mut saved = h.persist(Some(&agent));
     if untitled && result.is_ok() && settings.title_generation {
-        let cfg = st.config();
-        if let Some(t) = generate_title(st.router(), cfg.fast_model(), text, &answer, &h.cancel).await {
+        if let Some(t) = generate_title(&agent, text, &answer, &h.cancel).await {
             let renamed = {
                 let mut meta = h.meta.lock().unwrap();
                 let ours = meta.title == stand_in;
@@ -2321,7 +2380,7 @@ async fn test_connection(State(st): State<Shared>, UrlPath(name): UrlPath<String
 
 async fn get_settings(State(st): State<Shared>) -> Response {
     let cfg = st.config();
-    Json(json!({"model": cfg.model, "fast_model": cfg.fast_model(),
+    Json(json!({"model": cfg.model, "fast_model": cfg.fast_model(), "backup_models": cfg.backup_models,
                 "permission_mode": permissions::mode_name(&cfg.permissions.mode),
                 "context_window": cfg.context_window, "context_windows": cfg.context_windows,
                 "climb": climb_view(&cfg, &st.router())}))
@@ -2348,6 +2407,8 @@ struct SettingsBody {
     permission_mode: Option<String>,
     /// The models of Climb, cheapest first.
     climb: Option<Vec<String>>,
+    /// Those that stand in for a chat's model, in this order.
+    backup_models: Option<Vec<String>>,
     /// Dollars per million tokens per model; null goes back to the known price.
     #[serde(default)]
     prices: std::collections::BTreeMap<String, Option<climb::Price>>,
@@ -2393,6 +2454,10 @@ async fn put_settings(State(st): State<Shared>, Json(b): Json<SettingsBody>) -> 
         if sizes.is_empty() {
             t.remove("context_windows");
         }
+    }
+    if let Some(models) = b.backup_models {
+        tri!(agents::check_models(&router, &models, &st.config().backup_models));
+        t.insert("backup_models".into(), toml::Value::Array(models.into_iter().map(toml::Value::String).collect()));
     }
     if let Some(models) = b.climb {
         for (i, m) in models.iter().enumerate() {

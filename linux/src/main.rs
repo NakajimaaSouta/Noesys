@@ -23,9 +23,6 @@ const CONTROL: &str = include_str!("../control");
 const ICON: &[u8] = include_bytes!("../../assets/noesys-256.png");
 const LICENSE: &str = include_str!("../../LICENSE");
 
-/// The largest block SquashFS knows: it makes the smallest file.
-const BLOCK: u32 = 1024 * 1024;
-
 struct File {
     path: &'static str,
     /// Something to run, rather than to read.
@@ -140,7 +137,6 @@ fn app_image(files: impl IntoIterator<Item = File>, runtime: &[u8], built: u64) 
     let header = |permissions| NodeHeader { permissions, uid: 0, gid: 0, mtime: built };
     let mut image = FilesystemWriter::default();
     image.set_compressor(FilesystemCompressor::new(Compressor::Gzip, None)?);
-    image.set_block_size(BLOCK);
     image.set_time(built);
     image.set_root_mode(0o755);
     for folder in folders(&files) {

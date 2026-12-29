@@ -1,9 +1,9 @@
 //! OpenAI-compatible Chat Completions adapter (streaming + function tools).
 
-use super::{check, classify_status, cut_off, merge_extra, new_id, parse_tool_input, sse, Provider, ProviderError};
+use super::{check, cut_off, merge_extra, new_id, parse_tool_input, refusal, sse, usable, Provider, ProviderError};
 use crate::types::{Block, Completion, Event, Message, OnEvent, Request, Role, StopReason, Usage};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::AtomicBool;
 
 async fn send(p: &Provider, mut rb: reqwest::RequestBuilder) -> Result<reqwest::Response, ProviderError> {
@@ -13,7 +13,7 @@ async fn send(p: &Provider, mut rb: reqwest::RequestBuilder) -> Result<reqwest::
     Ok(p.apply_headers(rb).send().await?)
 }
 
-fn to_wire_messages(system: &str, messages: &[Message]) -> Vec<Value> {
+fn to_wire_messages(provider: &str, system: &str, messages: &[Message]) -> Vec<Value> {
     let mut out = Vec::new();
     if !system.is_empty() {
         out.push(json!({"role": "system", "content": system}));
@@ -66,6 +66,20 @@ fn to_wire_messages(system: &str, messages: &[Message]) -> Vec<Value> {
                 if !calls.is_empty() {
                     msg["tool_calls"] = Value::Array(calls);
                 }
+                // What this service wants back as it was (see `kept`).
+                for b in &m.content {
+                    let Block::Opaque { provider: p, value } = b else { continue };
+                    if p != provider {
+                        continue;
+                    }
+                    if let Some(r) = value.get("reasoning_content") {
+                        msg["reasoning_content"] = r.clone();
+                    }
+                    let calls = msg.get_mut("tool_calls").and_then(Value::as_array_mut);
+                    if let Some(call) = calls.and_then(|c| c.iter_mut().find(|c| c["id"] == value["tool_call_id"])) {
+                        call["extra_content"] = value["extra_content"].clone();
+                    }
+                }
                 out.push(msg);
             }
         }
@@ -78,6 +92,8 @@ struct PartialCall {
     id: String,
     name: String,
     args: String,
+    /// Gemini's signature of the call.
+    extra: Value,
 }
 
 /// Which call a streamed piece belongs to. Some servers leave `index` out: a new
@@ -95,6 +111,17 @@ fn call_slot(calls: &BTreeMap<u64, PartialCall>, index: Option<u64>, id: Option<
     }
 }
 
+/// The HTTP status that an error inside a reply stands for. OpenRouter gives it as the
+/// code, others a word; without either, asking again is worth a try.
+fn stream_status(err: &Value) -> u16 {
+    let number = err["code"].as_u64().or_else(|| err["code"].as_str()?.parse().ok());
+    match number.and_then(|n| u16::try_from(n).ok()) {
+        Some(n) if (400..600).contains(&n) => n,
+        _ if [&err["code"], &err["type"]].iter().any(|c| c.as_str().is_some_and(|c| c.contains("rate_limit"))) => 429,
+        _ => 500,
+    }
+}
+
 pub async fn complete(
     p: &Provider,
     model: &str,
@@ -102,9 +129,11 @@ pub async fn complete(
     on: &mut OnEvent<'_>,
     cancel: &AtomicBool,
 ) -> Result<Completion, ProviderError> {
+    let mut messages = to_wire_messages(&p.name, req.system, req.messages);
+    p.needs.meet(&mut messages);
     let mut body = json!({
         "model": model,
-        "messages": to_wire_messages(req.system, req.messages),
+        "messages": messages,
         "stream": true,
         "stream_options": {"include_usage": true},
     });
@@ -150,6 +179,7 @@ pub async fn complete(
     let resp = check(send(p, p.http.post(&url).json(&body)).await?).await?;
 
     let mut text = String::new();
+    let mut reasoning = String::new();
     let mut calls: BTreeMap<u64, PartialCall> = BTreeMap::new();
     let mut finish: Option<String> = None;
     let mut usage = Usage::default();
@@ -165,7 +195,7 @@ pub async fn complete(
             Err(_) => return Ok(true),
         };
         if let Some(err) = v.get("error") {
-            return Err(ProviderError::Retryable(format!("provider error: {err}")));
+            return Err(refusal::in_stream(stream_status(err), err, format!("provider error: {err}")));
         }
         if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
             usage.input_tokens = u["prompt_tokens"].as_u64().unwrap_or(usage.input_tokens);
@@ -179,6 +209,9 @@ pub async fn complete(
             if let Some(r) = delta[key].as_str() {
                 if !r.is_empty() {
                     on(Event::Thinking(r));
+                }
+                if key == "reasoning_content" && p.needs.reasoning() {
+                    reasoning.push_str(r);
                 }
             }
         }
@@ -200,6 +233,9 @@ pub async fn complete(
                         entry.name = name.to_string();
                         on(Event::ToolStart(name));
                     }
+                }
+                if let Some(extra) = tc.get("extra_content") {
+                    entry.extra = extra.clone();
                 }
                 match &tc["function"]["arguments"] {
                     Value::String(a) => entry.args.push_str(a),
@@ -223,10 +259,20 @@ pub async fn complete(
         blocks.push(Block::Text { text });
     }
     let has_calls = !calls.is_empty();
+    let kept = |value: Value| Block::Opaque { provider: p.name.clone(), value };
+    // Some servers start with "call_0" in every reply. Claude, who may go on with this
+    // conversation, takes each id only once.
+    let mut ids: HashSet<String> = req.messages.iter().flat_map(|m| m.tool_uses()).map(|(id, _, _)| id).collect();
     for (_, c) in calls {
         let input = parse_tool_input(&c.args);
-        let id = if c.id.is_empty() { new_id("call") } else { c.id };
+        let id = if c.id.is_empty() || ids.contains(&c.id) { new_id("call") } else { c.id };
+        ids.insert(id.clone());
+        let extra = (!c.extra.is_null()).then(|| kept(json!({"tool_call_id": id, "extra_content": c.extra})));
         blocks.push(Block::ToolUse { id, name: c.name, input });
+        blocks.extend(extra);
+    }
+    if !reasoning.is_empty() && !blocks.is_empty() {
+        blocks.insert(0, kept(json!({"reasoning_content": reasoning})));
     }
     let stop = match finish.as_deref() {
         Some("length") => StopReason::MaxTokens,
@@ -264,10 +310,7 @@ pub async fn probe(p: &Provider, model: &str) -> Result<bool, ProviderError> {
     let body = json!({"model": model, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1});
     let url = format!("{}/chat/completions", p.cfg.base_url.trim_end_matches('/'));
     let status = send(p, p.http.post(&url).json(&body)).await?.status().as_u16();
-    if status >= 400 {
-        return Ok(matches!(classify_status(status, ""), ProviderError::Retryable(_)));
-    }
-    Ok(true)
+    Ok(status < 400 || usable(status))
 }
 
 #[cfg(test)]
@@ -292,7 +335,7 @@ mod tests {
     fn assistant_content_is_null_only_with_tool_calls() {
         let empty = Message { role: Role::Assistant, content: Vec::new() };
         let call = Message { role: Role::Assistant, content: vec![Block::ToolUse { id: "x".into(), name: "LS".into(), input: json!({}) }] };
-        let wire = to_wire_messages("", &[empty, call]);
+        let wire = to_wire_messages("p", "", &[empty, call]);
         assert_eq!(wire[0]["content"], "");
         assert!(wire[1]["content"].is_null());
     }
@@ -302,12 +345,82 @@ mod tests {
         let result = |id: &str, images| Block::ToolResult { tool_use_id: id.into(), content: "shot".into(), is_error: false, images };
         let png = crate::types::Image { media_type: "image/png".into(), data: "AA".into() };
         let m = Message { role: Role::User, content: vec![result("a", vec![png]), result("b", vec![]), Block::Text { text: "hi".into() }] };
-        let wire = to_wire_messages("", &[m]);
+        let wire = to_wire_messages("p", "", &[m]);
         assert_eq!(wire.iter().map(|m| m["role"].as_str().unwrap()).collect::<Vec<_>>(), ["tool", "tool", "user"]);
         assert_eq!(wire[0]["content"], "shot");
         let parts = wire[2]["content"].as_array().unwrap();
         assert!(parts[0]["text"].as_str().unwrap().contains("tool call a"));
         assert_eq!((&parts[1]["image_url"]["url"], &parts[2]["text"]), (&json!("data:image/png;base64,AA"), &json!("hi")));
+    }
+
+    /// The messages in a request that a test server got.
+    fn sent(request: &str) -> Vec<Value> {
+        let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        body["messages"].as_array().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn a_conversation_that_another_model_began_is_taken_over() {
+        use crate::providers::testing::*;
+        let refuse = |why: &str| refuse(400, "", why);
+        let done = stream(&[r#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#]);
+        let begun = [
+            Message::user_text("hi"),
+            Message { role: Role::Assistant, content: vec![Block::ToolUse { id: "toolu_01".into(), name: "LS".into(), input: json!({}) }] },
+            Message { role: Role::User, content: vec![Block::ToolResult { tool_use_id: "toolu_01".into(), content: "a".into(), is_error: false, images: vec![] }] },
+        ];
+        let (url, asked) = serve(vec![
+            refuse("Tool call id was toolu_01 but must be a-z, A-Z, 0-9, with a length of 9."),
+            refuse("Function call is missing a thought_signature in functionCall parts."),
+            refuse("The `reasoning_content` in the thinking mode must be passed back to the API."),
+            done.clone(),
+            done,
+            refuse("The `reasoning_content` is wrong."),
+        ])
+        .await;
+        let p = provider("openai", &url, "");
+        assert!(ask(&p, "m", &begun).await.is_ok());
+        // It stays known: no refusal before the next one.
+        assert!(ask(&p, "m", &begun).await.is_ok());
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 5);
+        let first = sent(&asked[0]);
+        assert_eq!((&first[1]["tool_calls"][0]["id"], first[1].get("reasoning_content")), (&json!("toolu_01"), None));
+        for request in &asked[3..] {
+            let m = sent(request);
+            let call = &m[1]["tool_calls"][0];
+            assert_eq!((call["id"].as_str().unwrap().len(), &call["id"]), (9, &m[2]["tool_call_id"]));
+            assert_eq!(call["extra_content"]["google"]["thought_signature"], "skip_thought_signature_validator");
+            assert_eq!(m[1]["reasoning_content"], "");
+        }
+        assert!(matches!(ask(&p, "m", &begun).await, Err(ProviderError::Fatal(_))), "what is met already isn't tried again");
+    }
+
+    #[tokio::test]
+    async fn signatures_and_thinking_go_back_to_the_service_they_came_from() {
+        use crate::providers::testing::*;
+        let call = r#"{"choices":[{"delta":{"reasoning_content":"hmm","tool_calls":[{"index":0,"id":"call_0","extra_content":{"google":{"thought_signature":"S"}},"function":{"name":"LS","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#;
+        let (url, asked) = serve(vec![stream(&[call]), stream(&[call]), stream(&[call])]).await;
+        let p = provider("openai", &url, "");
+        let mut chat = vec![Message::user_text("hi")];
+        for _ in 0..3 {
+            let c = ask(&p, "m", &chat).await.unwrap();
+            chat.push(Message { role: Role::Assistant, content: c.blocks });
+            let id = chat.last().unwrap().tool_uses()[0].0.clone();
+            chat.push(Message { role: Role::User, content: vec![Block::ToolResult { tool_use_id: id, content: "a".into(), is_error: false, images: vec![] }] });
+            // From the first refusal on, thinking is kept too.
+            p.needs.learn("reasoning_content");
+        }
+        let m = sent(asked.lock().unwrap().last().unwrap());
+        assert_eq!(m.len(), 5);
+        assert_eq!([&m[1]["reasoning_content"], &m[3]["reasoning_content"]], [&json!(""), &json!("hmm")]);
+        for (a, r) in [(1, 2), (3, 4)] {
+            assert_eq!(m[a]["tool_calls"][0]["extra_content"]["google"]["thought_signature"], "S");
+            assert_eq!(m[a]["tool_calls"][0]["id"], m[r]["tool_call_id"]);
+        }
+        assert_ne!(m[1]["tool_calls"][0]["id"], m[3]["tool_calls"][0]["id"], "each call has an id of its own");
+        let other = to_wire_messages("other", "", &chat);
+        assert!(!json!(other).to_string().contains("signature") && !json!(other).to_string().contains("hmm"));
     }
 
     #[test]

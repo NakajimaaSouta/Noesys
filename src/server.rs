@@ -47,16 +47,13 @@ impl AppState {
         let mut cfg = Config::load(&self.cwd, self.explicit_config.as_deref())?;
         // Keep CLI-level serve settings.
         cfg.serve = self.config().serve.clone();
-        let router = Router::from_config(&cfg)?;
+        let mut router = Router::from_config(&cfg)?;
+        router.inherit(&self.router());
         // The edit may have turned off the connection the default model lives
         // on; point it at one that is still on (or, failing that, one the
         // account can actually use).
         if router.canonical(&cfg.model).is_err() {
-            let fallback = match router.first_enabled_model(None) {
-                Some(m) => Some(m),
-                None => router.first_working_model(std::time::Duration::from_secs(5)).await,
-            };
-            if let Some(m) = fallback {
+            if let Some(m) = router.instead(&cfg.backup_models, std::time::Duration::from_secs(5)).await {
                 cfg.model = m;
             }
         }

@@ -54,19 +54,21 @@ function Get-NoesysTargetDirectory {
 $nodeExe = Test-Node
 
 if (-not $Exe) {
+    $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
+    $mingwBin = Join-Path $env:USERPROFILE 'winlibs\mingw64\bin'
+    # Rust's setup may not have put its folder there.
+    $env:Path = "$cargoBin;$mingwBin;$env:Path"
+
     $cargo = Get-Command cargo -ErrorAction SilentlyContinue
     if (-not $cargo) {
         Stop-WithError 'Rust/Cargo was not found. Install Rust from https://rustup.rs'
     }
 
-    $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
-    $mingwBin = Join-Path $env:USERPROFILE 'winlibs\mingw64\bin'
     $asExe = Join-Path $mingwBin 'as.exe'
     if (-not (Test-Path $asExe)) {
         Stop-WithError "MinGW-w64 was not found at $mingwBin. Install WinLibs at https://winlibs.com."
     }
 
-    $env:Path = "$cargoBin;$mingwBin;$env:Path"
     $targetDirectory = Get-NoesysTargetDirectory
 
     Push-Location $PSScriptRoot

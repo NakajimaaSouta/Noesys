@@ -53,6 +53,8 @@ pub struct ToolCtx {
     pub changes: Mutex<Option<crate::changes::Recorder>>,
     /// What the running reply changed in the planner, for Climb to undo.
     pub planned: Mutex<Vec<crate::planner::Change>>,
+    /// Who hands work to agents here.
+    pub asker: Mutex<crate::team::Asker>,
 }
 
 impl ToolCtx {
@@ -150,7 +152,7 @@ pub fn shell_name() -> &'static str {
     }
 }
 
-/// Tool specs. `sub_agent` excludes Agent and TodoWrite (no nesting).
+/// Tool specs. `sub_agent` excludes TodoWrite and GenerateImage.
 pub fn specs(sub_agent: bool, search: &search::SearchConfig) -> Vec<ToolSpec> {
     let mut v = vec![
         spec("Read",
@@ -228,12 +230,7 @@ pub fn specs(sub_agent: bool, search: &search::SearchConfig) -> Vec<ToolSpec> {
                 "status":{"type":"string","enum":["pending","in_progress","completed"]}},
                 "required":["content","status"],"additionalProperties":false}}},
                 "required":["todos"],"additionalProperties":false})));
-        v.push(spec("Agent",
-            "Delegate a self-contained research or search task to a sub-agent with its own context. It can read, search, fetch and run commands, and returns a written report. Use it for broad codebase exploration so your own context stays small. Give a complete, specific prompt.",
-            json!({"type":"object","properties":{
-                "description":{"type":"string","description":"3-5 word task name"},
-                "prompt":{"type":"string"}},
-                "required":["description","prompt"],"additionalProperties":false})));
+
         // Only offered when image generation is set up in the web UI settings.
         if crate::images::GenSettings::load().ready().is_ok() {
             v.push(spec("GenerateImage",
@@ -283,7 +280,10 @@ pub fn summarize(name: &str, input: &Value) -> String {
         "WebSearch" => s("query"),
         "PortScan" => format!("{} ports {}", s("host"), input["ports"].as_str().unwrap_or("(default)")),
         "WebAudit" => s("url"),
-        "Agent" => s("description"),
+        "Agent" => match input["agent"].as_str().map(str::trim).filter(|a| !a.is_empty()) {
+            Some(agent) => format!("{agent}: {}", s("description")),
+            None => s("description"),
+        },
         "Skill" => s("skill"),
         "Memory" => format!("{}: {}", s("action"), if input["text"].is_string() { s("text") } else { s("id") }),
         "Planner" => format!("{}: {}", s("action"), ["title", "id", "query", "from"].iter().map(|k| s(k)).find(|v| !v.is_empty()).unwrap_or_default()),
@@ -425,6 +425,7 @@ pub(crate) fn test_ctx(name: &str) -> (ToolCtx, PathBuf) {
         todos: Default::default(),
         changes: Default::default(),
         planned: Default::default(),
+        asker: Default::default(),
     };
     (ctx, dir)
 }

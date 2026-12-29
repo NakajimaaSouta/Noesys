@@ -20,11 +20,13 @@ mod planner;
 mod proof;
 mod providers;
 mod repl;
+mod rests;
 mod router;
 mod server;
 mod session;
 mod skills;
 mod spending;
+mod team;
 mod tools;
 mod types;
 mod ui;
@@ -190,11 +192,7 @@ async fn run() -> Result<()> {
         // project's or --config file's model stays their business.
         let own_is_broken = Config::load(&config::home_dir(), None)
             .is_ok_and(|own| router::Router::from_config(&own).is_ok_and(|r| r.canonical(&own.model).is_err()));
-        let fallback = match router.first_enabled_model(None) {
-            Some(m) => Some(m),
-            None => router.first_working_model(std::time::Duration::from_secs(12)).await,
-        };
-        if let Some(m) = fallback {
+        if let Some(m) = router.instead(&cfg.backup_models, std::time::Duration::from_secs(12)).await {
             cfg.model = m.clone();
             if own_is_broken {
                 let saved = config::read_overrides().and_then(|mut t| {
@@ -325,6 +323,7 @@ fn make_ctx(cwd: &std::path::Path, cfg: &Arc<Config>, router: &Arc<router::Route
         todos: Mutex::new(Vec::new()),
         changes: Default::default(),
         planned: Default::default(),
+        asker: Default::default(),
     })
 }
 
