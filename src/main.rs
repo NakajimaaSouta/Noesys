@@ -1,5 +1,6 @@
 //! noesys - a terminal coding agent with multi-provider model routing.
 
+mod activity;
 mod agent;
 mod backup;
 mod changes;
@@ -11,6 +12,7 @@ mod folder_picker;
 mod config;
 mod desktop;
 mod images;
+mod journal;
 #[cfg(unix)]
 mod login_shell;
 mod mcp;
@@ -310,6 +312,7 @@ fn progress_sink() -> agent::Sink {
 
 fn make_ctx(cwd: &std::path::Path, cfg: &Arc<Config>, router: &Arc<router::Router>, interactive: bool) -> Arc<tools::ToolCtx> {
     Arc::new(tools::ToolCtx {
+        chat: String::new(),
         cwd: cwd.to_path_buf(),
         config: cfg.clone(),
         router: Arc::new(RwLock::new(router.clone())),

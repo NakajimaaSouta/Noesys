@@ -51,6 +51,12 @@ const shell = (powershell, bash) => (process.platform === 'win32' ? powershell :
 const asked = (events) => events.some((e) => e.type === 'permission');
 const result = (events) => String(events.find((e) => e.type === 'tool_result')?.content);
 
+/// A command that waits until a file is there, and then runs `then`.
+export const once = (file, then) => shell(`while (-not (Test-Path ${file})) { Start-Sleep -Milliseconds 50 }; ${then}`, `while [ ! -e ${file} ]; do sleep 0.05; done; ${then}`);
+/// A command that writes something into a file.
+export const put = (file) => shell(`Set-Content ${file} 1`, `echo 1 > ${file}`);
+export const there = async (file) => { while (!fs.existsSync(file)) await sleep(50); };
+
 /// Stop what a chat is doing, once it does something: an earlier Stop has nothing to stop.
 async function stopOnceBusy(api, id) {
   while (!(await api.call('/api/chats/' + id)).value.busy) await sleep(50);
@@ -69,12 +75,14 @@ function unzipped(root, name, bytes) {
   return execFileSync(path.join(process.env.SystemRoot, 'System32', 'tar.exe'), ['-xOf', zip], { maxBuffer: 1e9 });
 }
 
-const steps = (list, text) => `#steps ${JSON.stringify(list)} #then ${text}`;
+export const steps = (list, text) => `#steps ${JSON.stringify(list)} #then ${text}`;
 
 /// A folder with a small program that adds wrongly.
 function calcProject(ws, name) {
-  const cwd = path.join(ws, name);
-  fs.mkdirSync(cwd);
+  // Beside `ws`, not in it: there the chats of other checks run commands at the same time, and
+  // what one of them may have changed can't be reverted here.
+  const cwd = path.join(path.dirname(ws), 'projects', name);
+  fs.mkdirSync(cwd, { recursive: true });
   fs.writeFileSync(path.join(cwd, 'calc.mjs'), 'export const add = (a, b) => a - b;\n');
   return cwd;
 }
@@ -670,6 +678,54 @@ export const serverChecks = {
     match(result(await api.turn(id, tool('Edit', { file_path: b, old_string: '0', new_string: '2' }))), /Read .* before editing/);
   },
 
+  async 'Revert of a command leaves alone what another chat wrote while it ran'({ api, ws }) {
+    const cwd = calcProject(ws, 'two-command');
+    const at = (f) => path.join(cwd, f);
+    const [a, b] = await Promise.all([1, 2].map(() => api.chat({ cwd, permission_mode: 'bypass' })));
+    const turn = api.turn(a, tool('Bash', { command: put('began.txt') + '; ' + once('by-b.txt', put('by-a.txt')) }));
+    await there(at('began.txt'));
+    await api.turn(b, steps([...FIX, ['Write', { file_path: 'by-b.txt', content: 'b' }]], 'Done.'));
+    await turn;
+    const [[c], [d]] = [await changes(api, a), await changes(api, b)];
+    deepEqual([c.files.map((f) => f.path), d.files.map((f) => f.path)], [['began.txt', 'by-a.txt'], ['calc.mjs', 'by-b.txt']]);
+    ok(![...c.files, ...d.files].some((f) => 'shared' in f), 'it is clear whose they are');
+    await api.call(`/api/chats/${a}/changes/${c.id}`, 'POST', { undo: false });
+    deepEqual(fs.readdirSync(cwd).sort(), ['by-b.txt', 'calc.mjs']);
+    match(calc(cwd), /a \+ b/);
+    // And the other one, with nothing in its way.
+    const { steps: done } = (await api.call(`/api/chats/${b}/changes/${d.id}`, 'POST', { undo: false })).value;
+    ok(done.every((s) => !s.skipped), JSON.stringify(done));
+    deepEqual(fs.readdirSync(cwd), ['calc.mjs']);
+    match(calc(cwd), /a - b/);
+  },
+
+  async 'Revert leaves alone what another chat changed before the reply ended'({ api, ws }) {
+    const cwd = calcProject(ws, 'two-files');
+    const read = (f) => fs.readFileSync(path.join(cwd, f), 'utf8');
+    const [a, b] = await Promise.all([1, 2].map(() => api.chat({ cwd, permission_mode: 'bypass' })));
+    const edit = (file_path, old_string, new_string) => [['Read', { file_path }], ['Edit', { file_path, old_string, new_string }]];
+    const turn = api.turn(a, steps([
+      ['Write', { file_path: 'once.txt', content: 'of a\n' }],
+      ['Write', { file_path: 'twice.txt', content: 'of a\n' }],
+      ['Bash', { command: put('began.txt') + '; ' + once('go.txt', put('own.txt')) }],
+      ...edit('twice.txt', 'of a', 'of a again'),
+    ], 'Done.'));
+    await there(path.join(cwd, 'began.txt'));
+    await api.turn(b, steps([...edit('once.txt', 'of a', 'of b'), ...edit('twice.txt', 'of a\n', 'of a\nof b\n'), ['Write', { file_path: 'go.txt', content: '' }]], 'Done.'));
+    await turn;
+    const [c] = await changes(api, a);
+    deepEqual(c.files.map((f) => [f.path, f.shared]), [['once.txt', undefined], ['twice.txt', true], ['began.txt', undefined], ['own.txt', undefined]]);
+    // What it changed is what it wrote itself.
+    const { files } = (await api.call(`/api/chats/${a}/diff`)).value;
+    match(files.find((f) => f.path === 'once.txt').diff, /\+of a$/m);
+    const url = `/api/chats/${a}/changes/${c.id}`;
+    const why = ['changed since, left as it is', 'another chat may have changed it too, left as it is', undefined, undefined];
+    deepEqual((await api.call(url + '?undo=false')).value.steps.map((s) => s.skipped), why, 'said before anything is done');
+    deepEqual((await api.call(url, 'POST', { undo: false })).value.steps.map((s) => s.skipped), why);
+    deepEqual([read('once.txt'), read('twice.txt')], ['of b\n', 'of a again\nof b\n']);
+    deepEqual(fs.readdirSync(cwd).sort(), ['calc.mjs', 'go.txt', 'once.txt', 'twice.txt']);
+  },
+
   async 'Reverting a regenerated reply also reverts the one before'({ api, ws }) {
     const [one, two] = ['regen-1.txt', 'regen-2.txt'].map((n) => path.join(ws, n));
     const id = await api.chat({ permission_mode: 'bypass' });
@@ -819,7 +875,8 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       await api.call('/api/mcp/servers/stuck', 'PUT', { config: { command: process.execPath, args: [server] } });
       await ready('stuck');
       const turn = api.turn(id, tool('mcp__stuck__hang', {}));
-      for (let i = 0; i < 100 && !fs.existsSync(log); i++) await sleep(100);
+      const written = () => fs.existsSync(log) && fs.statSync(log).size; // it exists before the number is in it
+      for (let i = 0; i < 100 && !written(); i++) await sleep(100);
       const pid = Number(fs.readFileSync(log, 'utf8'));
       // Turning the server off ends the call that runs, and the server.
       await api.call('/api/mcp/servers/stuck', 'PUT', { config: { command: process.execPath, args: [server], disabled: true } });
@@ -1185,6 +1242,28 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     await api.turn(id, 'hello');
     ok(!mock.systems.get('hello').includes('already worked on'));
     deepEqual((await climbs(api, id)).at(-1).attempts.map((a) => [a.model, a.ended]), [['mock/m1', 'answered']]);
+  },
+
+  async 'Climb: what another chat did during a failed attempt stays'({ api, ws, mock }) {
+    const cwd = climbProject(ws, 'climb-two');
+    const a = await api.chat({ model: 'climb', cwd, permission_mode: 'bypass' });
+    const b = await api.chat({ cwd, permission_mode: 'bypass' });
+    const bad = [...BAD_FIX, ['Write', { file_path: 'notes.txt', content: 'of a\n' }], ['Bash', { command: put('junk.txt') + '; ' + once('by-b.txt', put('more-junk.txt')) }]];
+    const text = by(steps(bad, 'Fixed.'), steps(FIX, 'Really fixed.'));
+    const turn = api.turn(a, text);
+    await there(path.join(cwd, 'junk.txt'));
+    await api.turn(b, steps([['Read', { file_path: 'notes.txt' }], ['Edit', { file_path: 'notes.txt', old_string: 'of a', new_string: 'of a and b' }], ['Write', { file_path: 'by-b.txt', content: 'b' }]], 'Done.'));
+    const events = await turn;
+    deepEqual((await climbs(api, a))[0].attempts.map((x) => x.ended), ['failed', 'passed']);
+    match(calc(cwd), /a \+ b/, 'its own change was undone for the second model');
+    deepEqual(fs.readdirSync(cwd).sort(), ['by-b.txt', 'calc.mjs', 'calc.test.mjs', 'notes.txt', 'package.json']);
+    equal(fs.readFileSync(path.join(cwd, 'notes.txt'), 'utf8'), 'of a and b\n');
+    // The user and the next model hear that something is left.
+    const left = /notes\.txt was left as it is: another chat may have changed it since/;
+    match(noticed(events).join(), left);
+    match(mock.systems.get(text), left);
+    const [c] = await changes(api, a);
+    deepEqual(c.files.map((f) => f.path).sort(), ['calc.mjs', 'notes.txt']);
   },
 
   async 'Climb: what a failed attempt put in the planner is taken back'({ api, ws }) {

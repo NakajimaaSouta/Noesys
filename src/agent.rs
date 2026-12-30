@@ -125,6 +125,12 @@ pub struct Agent {
     pub turns: Vec<crate::changes::TurnMark>,
     /// How earlier replies came about when the chat's model is "climb" (web UI).
     pub climbs: Vec<crate::climb::Climb>,
+    /// What it was told about the other sessions of the project (web UI), and how far it has
+    /// looked for more.
+    pub told: Vec<crate::activity::Told>,
+    looked: i64,
+    /// Is the chat one of several sessions? Asked before every reply.
+    session: bool,
     /// Index of the message the current reply answers.
     pub turn_start: usize,
     /// The model that was chosen for the chat. See `models` for who answers.
@@ -176,6 +182,7 @@ pub struct Snapshot {
     messages: Vec<Message>,
     turns: Vec<crate::changes::TurnMark>,
     climbs: Vec<crate::climb::Climb>,
+    told: Vec<crate::activity::Told>,
     last_prompt_tokens: u64,
     thinking_for: Option<u64>,
     read_files: tools::ReadFiles,
@@ -361,6 +368,9 @@ impl Agent {
             messages: Vec::new(),
             turns: Vec::new(),
             climbs: Vec::new(),
+            told: Vec::new(),
+            looked: 0,
+            session: false,
             turn_start: 0,
             model,
             role: None,
@@ -451,6 +461,12 @@ impl Agent {
                 self.system.push_str(&crate::planner::prompt_section(access, crate::planner::reminds()));
                 self.tools.push(crate::planner::tool_spec(access));
             }
+            if self.session {
+                self.system.push_str(&crate::activity::prompt_section(!self.chat_mode, takes_tools));
+                if takes_tools {
+                    self.tools.push(tools::sessions::tool_spec());
+                }
+            }
         }
         if let Some(role) = &self.role {
             self.tools.retain(|t| role.tools.allows(&t.name));
@@ -508,6 +524,7 @@ impl Agent {
             messages: self.messages.clone(),
             turns: self.turns.clone(),
             climbs: self.climbs.clone(),
+            told: self.told.clone(),
             last_prompt_tokens: self.last_prompt_tokens,
             thinking_for: self.thinking_for,
             read_files: self.ctx.read_files.lock().unwrap().clone(),
@@ -520,6 +537,7 @@ impl Agent {
         self.messages = s.messages;
         self.turns = s.turns;
         self.climbs = s.climbs;
+        self.told = s.told;
         self.last_prompt_tokens = s.last_prompt_tokens;
         self.thinking_for = s.thinking_for;
         *self.ctx.read_files.lock().unwrap() = s.read_files;
@@ -643,7 +661,7 @@ impl Agent {
         let summary = summary?;
         self.messages = vec![
             Message::user_text(format!("{COMPACT_MARKER}\n\n{summary}{}", self.facts())),
-            Message::assistant_text("Understood. I have the context from the summary and will continue from there."),
+            Message::assistant_text(COMPACTED),
         ];
         if !self.sub_agent {
             // It has seen none of them any more, and an edit from memory misses.
@@ -655,6 +673,7 @@ impl Agent {
         self.turns.clear();
         self.climbs.clear();
         self.turn_start = 0;
+        self.looked = 0; // what it was told is gone as well
         Ok(())
     }
 
@@ -852,6 +871,7 @@ impl Agent {
                 _ = crate::mcp::wait_starting(std::time::Duration::from_secs(15)) => {}
                 _ = wait_cancel(&self.ctx.cancel) => {}
             }
+            self.session = crate::activity::is_session(&self.ctx.chat);
             self.rebuild_prompt(); // picks up skills and memory files added since the last turn
         }
         self.drop_outdated_thinking();
@@ -861,7 +881,7 @@ impl Agent {
             None => None,
         };
         let asked = input.clone();
-        let message = Message { role: Role::User, content: user_blocks(input, images, skill) };
+        let mut message = Message { role: Role::User, content: user_blocks(input, images, skill) };
         let mut router = self.ctx.router();
         let mut line = match self.lineup() {
             Ok(line) => line,
@@ -871,11 +891,15 @@ impl Agent {
                 return Err(e);
             }
         };
-        // How many blocks of the last message the user has just written.
-        let mut new = message.content.len();
         self.request.clear(); // the one before it is done
         let compacted = self.compact_if_needed(message_tokens(std::slice::from_ref(&message)), self.limit(&line)).await;
         self.request.push(asked);
+        if self.session && compacted.is_ok() {
+            let news = crate::activity::news(&self.ctx, &mut self.told, &self.messages, &mut self.looked);
+            message.content.splice(0..0, news.map(|text| Block::Text { text }));
+        }
+        // How many blocks of the last message are new.
+        let mut new = message.content.len();
         // An earlier turn that got no answer left its message open; this one joins it.
         let open = self.messages.last().filter(|m| m.role == Role::User).map_or(0, |m| m.content.len());
         self.push_user(message.content);
@@ -1196,6 +1220,12 @@ impl Agent {
                 if let Some(news) = Some(&self.ctx.background).filter(|_| !self.sub_agent).and_then(|b| b.news()) {
                     out.content.push_str(&news);
                 }
+                // What another session did meanwhile, or a note.
+                if self.session && i + 1 == count {
+                    if let Some(news) = crate::activity::more_news(&self.ctx, &mut self.told, &self.messages, &mut self.looked) {
+                        out.content.push_str(&news);
+                    }
+                }
                 self.emit(AgentEvent::ToolResult {
                     id: id.clone(),
                     name: name.clone(),
@@ -1390,6 +1420,8 @@ pub async fn wait_cancel(cancel: &std::sync::atomic::AtomicBool) {
     }
 }
 
+/// Stands after a summary, as if the model had said it.
+pub const COMPACTED: &str = "Understood. I have the context from the summary and will continue from there.";
 pub const COMPACT_MARKER: &str = "[This conversation was compacted. Summary of everything before this point:]";
 
 /// Entry point for the Agent tool. Boxed to break the async recursion

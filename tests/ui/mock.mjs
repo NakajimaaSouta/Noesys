@@ -2,6 +2,7 @@
 // what it does: #hang, #fail, #empty, #flaky, #slow N, #md text, or
 // #tool Name {json}, with #thenhang to hang once the tool has run, or
 // #steps [["Name", {json}], …] #then text, which ends with that text.
+// #until NAME goes on writing until a check puts that name into `enough`; a picture waits for it.
 // When Noesys asks it to go on, it has nothing to add and says the same again.
 // Images that a tool returned are collected in `shown`; a prompt with #blind refuses them.
 // #by {"m1": "…", "m2": "…"} gives each model words of its own.
@@ -31,6 +32,7 @@ export async function startMock() {
   const anthropic = [];
   const searches = [];
   const shown = [];
+  const enough = new Set();
 
   const server = http.createServer(async (req, res) => {
     let raw = '';
@@ -44,7 +46,9 @@ export async function startMock() {
     if (req.url.endsWith('/models')) return json(200, { data: [{ id: 'm1' }, { id: 'm2' }] });
     if (req.url.endsWith('/images/generations')) {
       if (!raw.includes('#imgslow')) return fail('mock image failure');
-      await sleep(2500);
+      const until = /#until (\w+)/.exec(raw)?.[1];
+      if (until) while (!enough.has(until) && !res.destroyed) await sleep(20);
+      else await sleep(2500);
       return json(200, { data: [{ b64_json: PIXEL }] });
     }
     if (req.url.endsWith('/messages')) {
@@ -91,6 +95,13 @@ export async function startMock() {
     }
     // Real providers refuse this too.
     if (messages.some((m) => m.role === 'assistant' && m.content === null && !m.tool_calls)) return fail('assistant content is null');
+    // What a session is told about the others comes in front of the user's words, and may quote
+    // a prompt of another check. In `asked` it is still there.
+    const plain = (text) => text.replace(/\[Note from Noesys, not from the user: news of the other sessions, no\. [^]*?\n\[End of the note\. What follows is from the user\.\]\n?/g, '');
+    for (const x of messages.filter((x) => x.role === 'user')) {
+      if (typeof x.content === 'string') x.content = plain(x.content);
+      else for (const p of x.content) if (p.text) p.text = plain(p.text);
+    }
     // The images of tools come in a user message of their own, after the results.
     const isShot = (x, i) => messages[i - 1]?.role === 'tool' && Array.isArray(x.content) && /^Returned by the tool call/.test(x.content[0].text);
     const shots = messages.filter(isShot);
@@ -164,6 +175,15 @@ export async function startMock() {
       }
       return done();
     }
+    if ((m = /#until (\w+)/.exec(text))) {
+      start();
+      for (let i = 0; !res.destroyed; i++) {
+        send({ content: `w${i} ` });
+        if (enough.has(m[1])) return done();
+        await sleep(100);
+      }
+      return;
+    }
     if ((m = /#md ([\s\S]*)/.exec(text))) return say(m[1]);
     say('echo: ' + text.slice(0, 200));
   });
@@ -179,6 +199,7 @@ export async function startMock() {
     shown,
     refusing,
     asked,
+    enough,
     close() { server.closeAllConnections(); server.close(); },
   };
 }

@@ -88,6 +88,31 @@ In **Agent** mode the model works in your folder. Each step is a line you can op
 - The side panel (top right) also shows the Git branch, the agents and their models, how full the model's context is, and a diff of everything the chat changed.
 - Put instructions for a project in a file named `NOESYS.md` in its folder. `AGENTS.md` and `CLAUDE.md` work too. `~/.noesys/NOESYS.md` counts for every project.
 
+### Several sessions at once
+
+One project, up to six chats that work on it at the same time: one on the user interface, one on the server, one that only tests. Open a project and choose **Multi-session workspace**.
+
+<p align="center"><img src="assets/sessions.png" width="900" alt="Three sessions of one project side by side: Main has a plan, Frontend is writing, Backend is done. The dock below also shows Testing, which waits for permission, and Research. The side panel lists what each session did."></p>
+
+- Each session is a chat of its own, with its own history, model, folder and permissions. All of them work at the same time, also the ones whose window is minimized.
+- The windows arrange themselves by how many are open. Drag the bars between them, drag a title onto another window to swap the two, or maximize one. The dock below shows what each session does and whether it waits for you, is done or failed.
+- When a session is done that you are not looking at, you hear a sound and see a notice. The loudspeaker at the top turns the sound off.
+- Sessions don't see each other's chats. Noesys tells them in short notes what the others work on, which files they changed and what they decided. **Activity** in the side panel shows all of it, also what each session was told, and there you can write to all of them.
+- A session that is about to change a file that another one changed since it last read it is stopped and has to read it again first. **Files** in the side panel shows who changed what.
+- Closing a session keeps its chat, and a chat you already have can be opened as a session.
+
+<details>
+<summary>Keys</summary>
+
+| | |
+|---|---|
+| Alt+1 to Alt+6 | go to a session |
+| Alt+N | new session |
+| Alt+Up, Alt+Down | maximize, minimize |
+| Ctrl+Shift+E | side panel |
+
+</details>
+
 ### Proof
 
 A reply that changed code ends with a card. Noesys writes it from what it saw, not from what the model says:
@@ -122,7 +147,7 @@ Noesys keeps the copies for 30 days. They always cover the agent's own edits. To
 - files over 10 MB, what goes beyond 300 MB in all, and folders with more than 30,000 files (Noesys says so when it matters);
 - what a program in the background writes after its command or the reply has ended.
 
-If you or another chat save a file in the folder while a command runs, it counts as the reply's change.
+If you save a file in the folder while a command runs, it counts as the reply's change. What other chats change is told apart. Only when two of them run commands in one folder at the same time can't Noesys always say whose change it is: such a file is marked as shared, and **Revert** leaves it alone.
 
 </details>
 
@@ -176,7 +201,7 @@ On Windows, a notification comes 15 minutes before something with a time, and on
 
 ### And also
 
-- **Projects:** chats that share instructions, files and a folder.
+- **Projects:** chats that share instructions, files and a folder, and can [work at the same time](#several-sessions-at-once).
 - **Memory:** say *remember that…* and Noesys knows it in every chat. You can see, change and delete all of it in **Settings → Personalization**.
 - **Skills:** instructions for one kind of task, in a `SKILL.md`. Type `/` to run one. Noesys also loads the skills in `~/.claude/skills`, and those in a project's `.noesys/skills` or `.claude/skills`.
 - **MCP servers:** local ones (stdio) and remote ones (Streamable HTTP). **Settings → MCP** also takes the `mcpServers` JSON you would paste into Claude Desktop or Cursor.
@@ -191,7 +216,7 @@ On Windows, a notification comes 15 minutes before something with a time, and on
 noesys                                  # the agent, in the folder you are in
 noesys -C path/to/project               # in another folder
 noesys -m local                         # with another model or alias
-noesys -c                               # go on with the last session in this folder
+noesys -c                               # go on with the last conversation in this folder
 noesys -p "why does the build fail?"    # one question, one answer
 noesys --permission-mode accept-edits   # ask only before commands and network access
 noesys models                           # your connections and their models
@@ -202,7 +227,7 @@ noesys serve                            # web UI and API on http://127.0.0.1:414
 The terminal uses the same connections as the app. Type `/help` to see the commands; `/agent` lists the agents and lets one of them answer, `/permissions plan` lets it only read and write a plan (then `/permissions ask` and a message like *go* start the work), and `/background` lists the commands in the background and stops them. Ctrl+C interrupts a reply, and `\` at the end of a line lets you go on in the next one.
 
 - With `-p` Noesys can't ask you anything. What needs your approval is refused, unless a rule or `--permission-mode` allows it.
-- Proof, Revert and moving up in Climb are only in the app.
+- Proof, Revert, moving up in Climb and several sessions at once are only in the app.
 - The AppImage takes the same options: `./Noesys-*.AppImage -C ~/project`. Without any, it opens the app.
 
 **On Windows**, the setup doesn't add `noesys` to your `PATH`. In PowerShell, start it like this:
@@ -312,6 +337,7 @@ Requests are marked for prompt caching, so long chats pay the lower cache price 
 | MCP tools | whatever the server offers | yes, unless marked read-only |
 | Agent | hands a piece of the work to an agent | no, but its tools do |
 | TodoWrite, Memory, Planner, Skill | the task list, memories, planner and skills | no |
+| Sessions | what the other [sessions](#several-sessions-at-once) of a project do, and notes to them; it can't give them tasks | no |
 
 Rules in the settings file change that. `allow` skips the question; `deny` always blocks, also with *Never ask*.
 
@@ -330,7 +356,7 @@ Everything is in `~/.noesys`. The environment variable `NOESYS_HOME` moves it so
 | `config.toml` | your settings file |
 | `webui.toml` | connections and models from the app, with API keys as plain text |
 | `webui/` | chats, images, projects and the app's settings |
-| `sessions/` | sessions in the terminal |
+| `sessions/` | conversations in the terminal |
 | `planner/`, `memory.json`, `skills/`, `mcp.json` | planner, memories, skills and MCP servers |
 | `usage/` | what each model call cost, without any text from your chats |
 | `changes/`, `checkpoints/` | copies of files for Revert |
@@ -394,7 +420,7 @@ On Linux: `cargo build`, then `node tests/ui/run.mjs target/debug/noesys`
 
 ```
 src/
-  main.rs, repl.rs            command line and terminal session
+  main.rs, repl.rs            command line and terminal
   agent.rs, tools/            what the agent does, and its tools
   notes.rs                    what it is told when it goes in circles or stops too early
   permissions.rs              when it asks
@@ -402,9 +428,12 @@ src/
   team.rs, rests.rs           the agents; models that have nothing left for now
   proof.rs, climb.rs          Proof and Climb
   changes.rs, checkpoint.rs   Revert
+  journal.rs                  which chat changed which file, when several work in one folder
+  activity.rs                 what the sessions of a project know of each other
   spending.rs                 what model calls cost
   server.rs, webui.rs         web server, API and what the page calls
   webui/                      the page: plain JavaScript and CSS, no build step
+  webui/workspace/            its windows, dock and side panel for several sessions
   desktop.rs                  the app's window
 installer/                    the setup for Windows
 linux/                        puts the .deb and the AppImage together

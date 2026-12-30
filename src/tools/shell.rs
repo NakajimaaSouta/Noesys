@@ -370,7 +370,7 @@ pub async fn bash(ctx: &Arc<ToolCtx>, input: &Value) -> Result<ToolOutput> {
     let cmd = input["command"].as_str().ok_or_else(|| anyhow!("missing `command`"))?;
     let timeout_ms = input["timeout_ms"].as_u64().unwrap_or(120_000).clamp(1_000, 600_000);
     let mut begun = Begun::now(ctx, cmd).await;
-    let mut running = Running::start(&real_result(&fitted(cmd)), &ctx.cwd, &ctx.config.env)?;
+    let mut running = begun.started(ctx, Running::start(&real_result(&fitted(cmd)), &ctx.cwd, &ctx.config.env)).await?;
     let ran = match running.over(Duration::from_millis(timeout_ms)).await? {
         Some(code) => running.ran(Some(code)).await,
         // Killed, it would only be started again from the beginning.
@@ -378,7 +378,7 @@ pub async fn bash(ctx: &Arc<ToolCtx>, input: &Value) -> Result<ToolOutput> {
         None => running.killed().await?,
     };
     // First, so that what a check changed itself doesn't make it look outdated.
-    ctx.after_command(begun.folder.take()).await;
+    ctx.after_command(begun.run.take()).await;
     let before = begun.reply.filter(|_| crate::proof::is_check(cmd)).map(|(_, state)| state);
     if let (Some(before), Some(r)) = (before, ctx.changes.lock().unwrap().as_mut()) {
         r.add_runs(crate::proof::runs(cmd, ran.code, &ran.text), before, &ran.text);

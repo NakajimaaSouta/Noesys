@@ -7,8 +7,8 @@
 //! installed packages and caches are left out. The copies are in
 //! ~/.noesys/checkpoints and last until Noesys closes.
 //!
-//! What someone else changes in the folder while a command runs can't be told
-//! apart from the command's own changes.
+//! What others change in the folder while a command runs is found as well. As far as that
+//! were other chats, journal.rs tells it apart.
 
 use crate::config;
 use crate::permissions::real_path;
@@ -75,9 +75,10 @@ impl Drop for Blob {
     }
 }
 
-type Look = (u64, Option<SystemTime>);
+/// How long a file is, and when it was written.
+pub type Look = (u64, Option<SystemTime>);
 
-fn look(m: &Metadata) -> Look {
+pub fn look(m: &Metadata) -> Look {
     (m.len(), m.modified().ok())
 }
 
@@ -90,6 +91,9 @@ struct Entry {
 
 /// A folder as it was at one moment.
 pub struct Checkpoint {
+    /// When it was begun and when it was ready, on the clock of journal.rs.
+    pub since: u64,
+    pub ready: u64,
     root: PathBuf,
     files: HashMap<PathBuf, Entry>,
     dirs: HashSet<PathBuf>,
@@ -164,7 +168,7 @@ impl Store {
 
     fn take(&mut self, cancel: &AtomicBool) -> Result<Arc<Checkpoint>> {
         static N: AtomicU64 = AtomicU64::new(0);
-        let (taken, rules) = (SystemTime::now(), rules(&self.root));
+        let (since, taken, rules) = (crate::journal::tick(), SystemTime::now(), rules(&self.root));
         let scan = scan(&self.root, Some(cancel))?;
         let mut files = HashMap::with_capacity(scan.files.len());
         let (mut todo, mut bytes) = (Vec::new(), 0);
@@ -203,7 +207,8 @@ impl Store {
         if cancel.load(Ordering::Relaxed) {
             bail!("interrupted");
         }
-        let c = Arc::new(Checkpoint { root: self.root.clone(), files, dirs: scan.dirs, rules, taken });
+        let ready = crate::journal::tick();
+        let c = Arc::new(Checkpoint { since, ready, root: self.root.clone(), files, dirs: scan.dirs, rules, taken });
         self.last = Some(c.clone());
         Ok(c)
     }
@@ -283,6 +288,8 @@ pub struct Changed {
 
 #[derive(Default)]
 pub struct Found {
+    /// When the folder was looked at, on the clock of journal.rs.
+    pub at: u64,
     pub changed: Vec<Changed>,
     /// Changed files that can't be recorded, and why.
     pub lost: Vec<(PathBuf, &'static str)>,
@@ -310,14 +317,30 @@ fn made(path: &Path) -> Option<SystemTime> {
 
 const NO_COPY: &str = "they are too large, or could not be read before";
 const NOT_A_FILE: &str = "they are no longer ordinary files";
-const UNSURE: &str = "the ignore rules changed too, and they may have been there before";
+pub const UNSURE: &str = "the ignore rules changed too, and they may have been there before";
 const TOO_MANY: &str = "too many files were changed at once";
 
 impl Checkpoint {
+    /// One that saw these files at that time, without copies.
+    #[cfg(test)]
+    pub fn of(root: &Path, files: &[(&str, Option<Look>)], (since, ready): (u64, u64)) -> Arc<Checkpoint> {
+        let files = files.iter().filter_map(|(p, look)| Some((p.into(), Entry { look: (*look)?, blob: None }))).collect();
+        Arc::new(Checkpoint { since, ready, root: root.into(), files, dirs: HashSet::new(), rules: Vec::new(), taken: SystemTime::now() })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// What a file looked like; None when it wasn't there, or was ignored.
+    pub fn look(&self, path: &Path) -> Option<Look> {
+        self.files.get(path).map(|e| e.look)
+    }
+
     /// What is different in the folder now.
     pub fn changes(&self) -> Result<Found> {
+        let mut out = Found { at: crate::journal::tick(), ..Found::default() };
         let now = scan(&self.root, None)?;
-        let mut out = Found::default();
         let mut created = Vec::new();
         let mut unseen: HashMap<&PathBuf, &Entry> = self.files.iter().collect();
         let mut same_rules = self.rules == rules(&self.root);
@@ -466,6 +489,21 @@ mod tests {
         let c = store.take(&GO).unwrap();
         write(ws.join(".gitignore"), "*.txt\n*.env\n");
         assert_eq!(seen(&ws, &c), [".gitignore: "]);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn it_knows_when_it_was_taken_and_what_a_file_looked_like() {
+        let (base, ws, mut store) = setup("look");
+        write(ws.join("a.txt"), "one");
+        let before = crate::journal::tick();
+        let c = store.take(&GO).unwrap();
+        assert!(before < c.since && c.since < c.ready && c.ready < c.changes().unwrap().at);
+        let now = || Some(look(&std::fs::metadata(ws.join("a.txt")).unwrap()));
+        assert_eq!((c.look(&ws.join("a.txt")), c.root()), (now(), ws.as_path()));
+        write(ws.join("a.txt"), "other");
+        assert_ne!(c.look(&ws.join("a.txt")), now());
+        assert_eq!(c.look(&ws.join("b.txt")), None);
         let _ = std::fs::remove_dir_all(base);
     }
 

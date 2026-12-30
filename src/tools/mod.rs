@@ -8,6 +8,7 @@ pub mod net;
 mod powershell;
 mod repair;
 pub mod search;
+pub mod sessions;
 mod shell;
 mod syntax;
 mod web;
@@ -17,8 +18,11 @@ pub use fs::listing;
 pub use repair::{knows, mend_json, repair};
 pub use shell::{kill_all, run_exact, ProcessTree};
 
-use crate::checkpoint::Checkpoint;
+use crate::activity::{self, Before};
+use crate::changes::{self, Recorder};
+use crate::checkpoint::Look;
 use crate::config::Config;
+use crate::journal::{self, Held, Kind, Run};
 use crate::permissions::{Action, Decision, Permissions};
 use crate::router::Router;
 use crate::types::{Image, ToolSpec};
@@ -28,8 +32,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use crate::agent::Sink;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -41,14 +44,22 @@ pub struct Todo {
 /// Shared, hot-swappable router (the web UI can edit connections).
 pub type RouterHandle = Arc<RwLock<Arc<Router>>>;
 
-/// When a file was written and how long it was, to see whether it has changed since.
-pub type ReadFiles = HashMap<PathBuf, (Option<SystemTime>, u64)>;
-
-fn stamp(p: &Path) -> (Option<SystemTime>, u64) {
-    std::fs::metadata(p).map(|m| (m.modified().ok(), m.len())).unwrap_or_default()
+/// A file as the model last saw it.
+#[derive(Clone, Default)]
+pub struct Seen {
+    /// What it looked like when it was read, to see whether it has changed since. None when
+    /// it doesn't count as read: Write and Edit must not change it then.
+    read: Option<Option<Look>>,
+    look: Option<Look>,
+    /// When that was, on the journal's clock.
+    tick: u64,
 }
 
+pub type ReadFiles = HashMap<PathBuf, Seen>;
+
 pub struct ToolCtx {
+    /// The id of the chat that works here; empty in the terminal.
+    pub chat: String,
     pub cwd: PathBuf,
     pub config: Arc<Config>,
     pub router: RouterHandle,
@@ -58,7 +69,8 @@ pub struct ToolCtx {
     pub read_files: Mutex<ReadFiles>,
     pub todos: Mutex<Vec<Todo>>,
     /// Records the running reply's file changes for "Revert" (web UI only).
-    pub changes: Mutex<Option<crate::changes::Recorder>>,
+    /// Lock it before a file (see journal.rs).
+    pub changes: Mutex<Option<Recorder>>,
     /// What the running reply changed in the planner, for Climb to undo.
     pub planned: Mutex<Vec<crate::planner::Change>>,
     /// Who hands work to agents here.
@@ -82,41 +94,51 @@ impl ToolCtx {
             self.cwd.join(path)
         }
     }
-    /// Call right before a tool writes to `p`.
-    pub fn before_change(&self, p: &Path) -> anyhow::Result<()> {
-        match self.changes.lock().unwrap().as_mut() {
-            Some(r) => r.touch(p).with_context(|| format!("{} was left unchanged, because no copy for Revert could be kept", p.display())),
-            None => Ok(()),
-        }
+    /// A tool changes `p`: what it finds out about the file from now on still counts when it
+    /// writes.
+    pub fn change(&self, p: &Path) -> Changing<'_> {
+        let changes = self.changes.lock().unwrap();
+        Changing { ctx: self, changes, file: self.still(p), kind: None }
+    }
+    /// No tool of another chat writes to `p` until the result is dropped. The terminal has
+    /// only one chat.
+    fn still(&self, p: &Path) -> Option<Held> {
+        (!self.chat.is_empty()).then(|| journal::hold(p))
+    }
+    /// Undo what the running reply did so far, and return what couldn't be undone.
+    pub fn roll_back(&self) -> Vec<String> {
+        let undone = self.changes.lock().unwrap().as_mut().map(|r| (r.rollback(), r.news()));
+        let (problems, news) = undone.unwrap_or_default();
+        changes::tell(&self.chat, news);
+        problems
     }
     /// Call right before a command or an MCP tool, which don't say what they write.
     /// Pass the result to `after_command`.
-    async fn before_command(&self) -> Option<Arc<Checkpoint>> {
-        self.changes.lock().unwrap().as_ref()?; // nothing is recorded in the terminal
+    async fn before_command(&self) -> Option<Arc<Run>> {
+        let run = self.changes.lock().unwrap().as_ref()?.command_comes(&self.cwd); // nothing is recorded in the terminal
         let (cwd, cancel) = (self.cwd.clone(), self.cancel.clone());
         let taken = tokio::task::spawn_blocking(move || crate::checkpoint::take(&cwd, &cancel)).await;
         let mut changes = self.changes.lock().unwrap();
         let recorder = changes.as_mut()?;
-        match taken.map_err(anyhow::Error::from).and_then(|r| r) {
-            Ok(folder) => {
-                recorder.command_starts(folder.clone()?);
-                folder
-            }
-            Err(e) => {
-                recorder.problem(format!("What commands change in this folder can't be reverted: {e:#}"));
-                None
-            }
-        }
+        let folder = taken.map_err(anyhow::Error::from).and_then(|r| r).unwrap_or_else(|e| {
+            recorder.problem(format!("What commands change in this folder can't be reverted: {e:#}"));
+            None
+        });
+        Some(recorder.command_begins(run, folder))
     }
 
     /// When it is never called, because of a Stop, the recorder looks by itself.
-    async fn after_command(&self, folder: Option<Arc<Checkpoint>>) {
-        let Some(folder) = folder else { return };
+    async fn after_command(&self, run: Option<Arc<Run>>) {
+        let Some(run) = run else { return };
+        let Some(folder) = run.folder.clone() else { return };
         let then = folder.clone();
         let found = tokio::task::spawn_blocking(move || then.changes()).await.map_err(anyhow::Error::from).and_then(|r| r);
-        if let Some(r) = self.changes.lock().unwrap().as_mut() {
+        // Meanwhile that reply can have ended, and the next one begun.
+        let news = self.changes.lock().unwrap().as_mut().filter(|r| r.id() == run.reply).map(|r| {
             r.command_ended(&folder, found);
-        }
+            r.news()
+        });
+        changes::tell(&self.chat, news.unwrap_or_default());
     }
 
     /// How much to give the model at once: `most` characters, or what it has room for.
@@ -128,17 +150,87 @@ impl ToolCtx {
     }
 
     pub fn mark_read(&self, p: &Path) {
-        self.read_files.lock().unwrap().insert(normalize(p), stamp(p));
+        self.see(p, true, (journal::tick(), journal::look(p)));
+    }
+    /// The model has seen the file, or that there is none, but it doesn't count as read: an
+    /// image, a document or a part of a large file, which Write and Edit must not change.
+    pub fn mark_seen(&self, p: &Path) {
+        self.see(p, false, (journal::tick(), journal::look(p)));
+    }
+    /// `then`: when that was, and what it looked like.
+    fn see(&self, p: &Path, read: bool, then: (u64, Option<Look>)) {
+        let (tick, look) = then;
+        let mut files = self.read_files.lock().unwrap();
+        let seen = files.entry(normalize(p)).or_default();
+        (seen.look, seen.tick) = (look, tick);
+        if read {
+            seen.read = Some(look);
+        }
+    }
+    /// When the model last saw the file, and what it looked like then.
+    pub fn last_seen(&self, p: &Path) -> Option<(u64, Option<Look>)> {
+        self.read_files.lock().unwrap().get(&normalize(p)).map(|s| (s.tick, s.look))
     }
     pub fn forget_read(&self, p: &Path) {
         self.read_files.lock().unwrap().remove(&normalize(p));
     }
     pub fn was_read(&self, p: &Path) -> bool {
-        self.read_files.lock().unwrap().contains_key(&normalize(p))
+        self.read_files.lock().unwrap().get(&normalize(p)).is_some_and(|s| s.read.is_some())
     }
     /// Read, and nobody has written to it since.
     pub fn is_as_read(&self, p: &Path) -> bool {
-        self.read_files.lock().unwrap().get(&normalize(p)) == Some(&stamp(p))
+        self.read_files.lock().unwrap().get(&normalize(p)).is_some_and(|s| s.read == Some(journal::look(p)))
+    }
+}
+
+/// A file that a tool is changing. The tools of other chats don't get to it until this is
+/// dropped, so nothing in between may wait for anything else.
+pub struct Changing<'a> {
+    ctx: &'a ToolCtx,
+    changes: MutexGuard<'a, Option<Recorder>>,
+    /// None in the terminal.
+    file: Option<Held>,
+    kind: Option<Kind>,
+}
+
+impl Changing<'_> {
+    /// Does it still hold what the tool worked with?
+    pub fn holds(&self, p: &Path, bytes: &[u8]) -> bool {
+        self.file.is_none() || std::fs::read(p).is_ok_and(|now| now == bytes)
+    }
+
+    /// Write it, so that it can be reverted. `p` is the path it was made with.
+    pub fn write(&mut self, p: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+        let found = match self.changes.as_mut() {
+            Some(r) => r.touch(p).with_context(|| format!("{} was left unchanged, because no copy for Revert could be kept", p.display()))?,
+            None if self.file.is_some() => std::fs::read(p).ok(),
+            None => None,
+        };
+        let write = || {
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(p, bytes)
+        };
+        // A folder without files can go in between: another chat's revert removes those that it made.
+        let gone = |e: std::io::Error| if e.kind() == std::io::ErrorKind::NotFound { write() } else { Err(e) };
+        write().or_else(gone)?;
+        let Some(file) = &self.file else { return Ok(()) };
+        let left = Some(bytes);
+        let (tick, kind) = journal::wrote(&self.ctx.chat, file, changes::fingerprint(&found), changes::fingerprint(&left));
+        if let Some(r) = self.changes.as_mut() {
+            r.left(&file.path, &left, tick);
+        }
+        self.kind = kind;
+        Ok(())
+    }
+
+    /// Lets go of the file, then tells the other sessions what happened to it.
+    pub fn done(self) {
+        let news = self.file.as_ref().zip(self.kind).map(|(file, kind)| (file.path.clone(), kind));
+        let chat = &self.ctx.chat;
+        drop((self.changes, self.file));
+        changes::tell(chat, news.into_iter().collect());
     }
 }
 
@@ -295,11 +387,7 @@ async fn generate_image(ctx: &ToolCtx, input: &Value) -> anyhow::Result<ToolOutp
     let path = ctx.resolve(file);
     let settings = crate::images::GenSettings::load();
     let g = crate::images::generate(&ctx.router(), &settings, prompt, input["size"].as_str()).await?;
-    ctx.before_change(&path)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&path, &g.bytes)?;
+    let replaced = put_picture(ctx, &path, &g.bytes)?;
     let ext = crate::images::extension(g.media_type);
     let mut msg = format!("Saved a {} image ({} KB) to {}", ext.to_uppercase(), g.bytes.len() / 1024, path.display());
     let actual_ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -309,7 +397,22 @@ async fn generate_image(ctx: &ToolCtx, input: &Value) -> anyhow::Result<ToolOutp
     if let Some(r) = g.revised_prompt {
         msg.push_str(&format!("\nPrompt used by the server: {r}"));
     }
+    if replaced {
+        msg.push_str("\nNote: another chat had changed this file, and you hadn't seen that. Your picture has taken its place. Tell the user.");
+    }
     Ok(ToolOutput::ok(msg))
+}
+
+/// Save a picture. True when it takes the place of what another chat did meanwhile: making one
+/// takes a while, and nobody holds the file then. Revert brings that back.
+pub(crate) fn put_picture(ctx: &ToolCtx, path: &Path, bytes: &[u8]) -> anyhow::Result<bool> {
+    let mut target = ctx.change(path);
+    let replaced = path.exists() && journal::by_others(ctx, path).iter().any(|t| t.unseen);
+    target.write(path, bytes)?;
+    let then = (journal::tick(), journal::look(path));
+    target.done(); // the feed gets the clash, as long as this counts as unseen
+    ctx.see(path, false, then);
+    Ok(replaced)
 }
 
 /// One-line human summary of a tool call, for the transcript.
@@ -332,6 +435,7 @@ pub fn summarize(name: &str, input: &Value) -> String {
         "Skill" => s("skill"),
         "Memory" => format!("{}: {}", s("action"), if input["text"].is_string() { s("text") } else { s("id") }),
         "Planner" => format!("{}: {}", s("action"), ["title", "id", "query", "from"].iter().map(|k| s(k)).find(|v| !v.is_empty()).unwrap_or_default()),
+        "Sessions" => format!("{}: {}", s("action"), if input["text"].is_string() { s("text") } else { s("session") }).trim_end_matches([':', ' ']).to_string(),
         n if n.starts_with("mcp__") => crate::mcp::summary_arg(input),
         "TodoWrite" => format!("{} items", input["todos"].as_array().map(|a| a.len()).unwrap_or(0)),
         _ => String::new(),
@@ -395,7 +499,16 @@ pub async fn execute(ctx: &Arc<ToolCtx>, name: &str, input: &Value, sink: &Sink)
         "Glob" | "Grep" | "LS" if !subject.is_empty() => Some(ctx.resolve(subject)),
         _ => None,
     };
-    let action = Action { tool: name, subject, summary: &summary, detail: &detail, path: path.as_deref(), cwd: &ctx.cwd };
+    // Before the user is asked about it: another session may have changed the file.
+    let mut warning = None;
+    if let Some(path) = path.as_deref().filter(|_| matches!(name, "Write" | "Edit" | "GenerateImage")) {
+        match activity::before_write(&ctx.chat, path, &journal::by_others(ctx, path)) {
+            Before::Go => {}
+            Before::Warn(w) => warning = Some(w),
+            Before::Stop(why) => return ToolOutput::err(why),
+        }
+    }
+    let action = Action { tool: name, subject, summary: &summary, detail: &detail, path: path.as_deref(), cwd: &ctx.cwd, note: warning.as_deref() };
     if let Decision::Deny(reason) = ctx.perms.check(&action, sink, &ctx.cancel).await {
         return ToolOutput::err(reason);
     }
@@ -420,10 +533,11 @@ pub async fn execute(ctx: &Arc<ToolCtx>, name: &str, input: &Value, sink: &Sink)
         "Skill" => crate::skills::run_tool(ctx, input),
         "Memory" => crate::memory::run_tool(input),
         "Planner" => crate::planner::run_tool(input, &ctx.planned),
+        "Sessions" => sessions::run(ctx, input),
         n if n.starts_with("mcp__") => {
-            let folder = if crate::mcp::is_read_only(n) { None } else { ctx.before_command().await };
+            let run = if crate::mcp::is_read_only(n) { None } else { ctx.before_command().await };
             let out = crate::mcp::call(n, input, &ctx.cancel).await;
-            ctx.after_command(folder).await;
+            ctx.after_command(run).await;
             out
         }
         "Agent" => crate::agent::run_sub_agent(ctx.clone(), input.clone(), sink.clone()).await,
@@ -432,6 +546,9 @@ pub async fn execute(ctx: &Arc<ToolCtx>, name: &str, input: &Value, sink: &Sink)
     let mut out = result.unwrap_or_else(|e| ToolOutput::err(format!("{e:#}")));
     if let Some(written) = written.filter(|_| !out.is_error) {
         out.content.push_str(&written.note().await.unwrap_or_default());
+    }
+    if let Some(w) = warning.filter(|_| !out.is_error) {
+        out.content.push_str(&format!("\n\n{w}"));
     }
     // Read ends with a whole line, and says how to go on.
     if name != "Read" {
@@ -470,6 +587,7 @@ pub(crate) fn test_ctx(name: &str) -> (ToolCtx, PathBuf) {
     std::fs::create_dir_all(&dir).unwrap();
     let config: Config = toml::from_str("model = \"a/m\"\n[permissions]\nmode = \"bypass\"").unwrap();
     let ctx = ToolCtx {
+        chat: name.to_string(),
         cwd: dir.clone(),
         router: Arc::new(RwLock::new(Arc::new(Router::from_config(&config).unwrap()))),
         perms: Arc::new(Permissions::new(&config.permissions, crate::permissions::Approver::Deny)),
@@ -484,6 +602,34 @@ pub(crate) fn test_ctx(name: &str) -> (ToolCtx, PathBuf) {
         room: Default::default(),
     };
     (ctx, dir)
+}
+
+/// Two chats that work in one folder, "<name>-a" and "<name>-b", each in the middle of a
+/// reply. Their records are beside that folder. Returns it with the one to delete.
+#[cfg(test)]
+pub(crate) fn test_chats(name: &str) -> ([Arc<ToolCtx>; 2], PathBuf, PathBuf) {
+    let (_, dir) = test_ctx(&format!("{name}-chats"));
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let chats = ["a", "b"].map(|c| {
+        let (mut ctx, own) = test_ctx(&format!("{name}-{c}"));
+        let _ = std::fs::remove_dir_all(own);
+        ctx.cwd = ws.clone();
+        *ctx.changes.lock().unwrap() = Some(Recorder::new(&dir.join(&ctx.chat)));
+        Arc::new(ctx)
+    });
+    (chats, ws, dir)
+}
+
+/// The reply of a chat from `test_chats` ends: the files it changed, with a "*" when shared.
+#[cfg(test)]
+pub(crate) fn test_end(ctx: &ToolCtx, dir: &Path) -> Vec<String> {
+    let r = ctx.changes.lock().unwrap().take().unwrap();
+    let id = r.finish("").0.unwrap_or_default();
+    let files = changes::view(&dir.join(&ctx.chat), &id, &ctx.cwd).map(|v| v.files).unwrap_or_default();
+    let mut names: Vec<_> = files.iter().map(|f| format!("{} {}{}", f.kind, f.path, if f.shared { "*" } else { "" })).collect();
+    names.sort();
+    names
 }
 
 /// Truncate long output, keeping the head and the tail.

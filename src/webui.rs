@@ -33,6 +33,7 @@ use tokio_stream::StreamExt;
 const INDEX_HTML: &str = include_str!("webui/index.html");
 const APP_JS: &str = include_str!("webui/app.js");
 const TEAM_JS: &str = include_str!("webui/team.js");
+const CHAT_JS: &str = include_str!("webui/chat.js");
 const APP_CSS: &str = include_str!("webui/app.css");
 const PLANNER_CSS: &str = include_str!("webui/planner/planner.css");
 /// The scripts of the planner page by name, see index.html.
@@ -47,7 +48,27 @@ const PLANNER_JS: &[(&str, &str)] = &[
     ("detail.js", include_str!("webui/planner/detail.js")),
     ("page.js", include_str!("webui/planner/page.js")),
 ];
+const WORKSPACE_CSS: &str = include_str!("webui/workspace/workspace.css");
+/// The scripts of the workspace by name, see index.html.
+const WORKSPACE_JS: &[(&str, &str)] = &[
+    ("store.js", include_str!("webui/workspace/store.js")),
+    ("stream.js", include_str!("webui/workspace/stream.js")),
+    ("layout.js", include_str!("webui/workspace/layout.js")),
+    ("windows.js", include_str!("webui/workspace/windows.js")),
+    ("dock.js", include_str!("webui/workspace/dock.js")),
+    ("side.js", include_str!("webui/workspace/side.js")),
+    ("notify.js", include_str!("webui/workspace/notify.js")),
+    ("page.js", include_str!("webui/workspace/page.js")),
+];
 const ICON_PNG: &[u8] = include_bytes!("webui/icon.png");
+
+/// The answer to a request for one of the scripts in `list`.
+fn script(list: &[(&str, &'static str)], name: &str) -> Response {
+    match list.iter().find(|(n, _)| *n == name) {
+        Some((_, js)) => asset("text/javascript; charset=utf-8", js),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
 
 /// Only the app's own script runs, whatever ends up in the page's HTML.
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; \
@@ -76,6 +97,8 @@ mod search;
 mod spending;
 mod documents;
 mod files;
+mod sessions;
+pub use sessions::{files_changed as session_changed_files, is_session, last_answer, leaves_note as session_leaves_note, sight as session_sight, writes as session_writes, was_told as session_was_told};
 mod unfinished;
 pub use unfinished::recover;
 
@@ -132,9 +155,13 @@ struct ChatFile {
     /// How the replies to a chat with the model "climb" came about.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     climbs: Vec<Climb>,
+    /// What it was told about other sessions, when it is one or was one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    told: Vec<crate::activity::Told>,
 }
 
 pub struct ChatHandle {
+    id: String,
     agent: tokio::sync::Mutex<Agent>,
     meta: Mutex<ChatMeta>,
     cancel: Arc<AtomicBool>,
@@ -147,6 +174,8 @@ pub struct ChatHandle {
     /// Held while the chat's file is read and rewritten.
     file: Mutex<()>,
     queue: Mutex<Queue>,
+    /// What keeps the chat busy when it isn't a reply, and since when.
+    quiet: Mutex<Option<(&'static str, i64)>>,
     /// The commands that its agent runs in the background.
     background: Arc<Background>,
 }
@@ -170,15 +199,32 @@ struct Queued {
 /// More than anyone lines up by hand.
 const MAX_QUEUED: usize = 20;
 
-#[derive(Default)]
+/// A message that is being answered. Each has an id of its own, the queued ones too.
 struct LiveTurn {
-    events: Vec<Value>,
-    subscribers: Vec<tokio::sync::mpsc::UnboundedSender<Value>>,
+    chat: Arc<str>,
+    id: Arc<str>,
+    since: i64,
+    events: Vec<Arc<Value>>,
+    subscribers: Vec<tokio::sync::mpsc::UnboundedSender<Arc<Value>>>,
+    /// How many of the events the chat's history holds, and how many its file: none until
+    /// the reply is complete.
+    in_chat: usize,
+    in_file: usize,
+}
+
+impl LiveTurn {
+    fn add(&mut self, v: Value) {
+        let v = Arc::new(v);
+        self.subscribers.retain(|s| s.send(v.clone()).is_ok());
+        sessions::event(self, self.events.len(), &v);
+        self.events.push(v);
+    }
 }
 
 impl ChatHandle {
     fn new(agent: Agent, meta: ChatMeta, cancel: Arc<AtomicBool>) -> Arc<Self> {
         Arc::new(ChatHandle {
+            id: meta.id.clone(),
             background: agent.ctx.background.clone(),
             agent: tokio::sync::Mutex::new(agent),
             meta: Mutex::new(meta),
@@ -188,11 +234,16 @@ impl ChatHandle {
             live: Mutex::new(None),
             file: Mutex::new(()),
             queue: Mutex::default(),
+            quiet: Mutex::default(),
         })
     }
 
     fn queue(&self) -> std::sync::MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn quiet(&self) -> std::sync::MutexGuard<'_, Option<(&'static str, i64)>> {
+        self.quiet.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The queue as the page shows it; the images are only counted.
@@ -202,7 +253,8 @@ impl ChatHandle {
     }
 
     fn emit_queue(&self) {
-        self.emit(json!({"type": "queue", "items": self.queue_view()}));
+        // The list is made while no other event can go out, or an older one could come last.
+        self.emit_with(|| json!({"type": "queue", "items": self.queue_view()}));
     }
 
     /// Take the next message for the running turn, unless it was stopped.
@@ -249,18 +301,57 @@ impl ChatHandle {
         None
     }
 
-    /// Show a message the user sent, in every page that follows the chat.
-    fn emit_user(&self, text: &str, images: &[ImageIn], rewind_to: Option<usize>, queued: bool) {
+    /// A message the user sent, as every page that follows the chat gets it.
+    fn user_event(&self, text: &str, images: &[ImageIn], rewind_to: Option<usize>, queued: bool) -> Value {
         let cwd = PathBuf::from(&self.meta.lock().unwrap().cwd);
-        self.emit(json!({"type": "user", "text": text, "rewind_to": rewind_to, "queued": queued,
+        json!({"type": "user", "text": text, "rewind_to": rewind_to, "queued": queued,
             "skill": crate::skills::invoked(&cwd, text),
-            "images": images.iter().map(ImageIn::data_url).collect::<Vec<_>>()}));
+            "images": images.iter().map(ImageIn::data_url).collect::<Vec<_>>()})
+    }
+
+    /// Start the turn that answers a message; returns its id. After a turn that has just
+    /// ended this is the next queued message: who listens goes on listening.
+    fn begin_turn(self: &Arc<Self>, text: &str, images: &[ImageIn], rewind_to: Option<usize>, queued: bool) -> String {
+        let user = self.user_event(text, images, rewind_to, queued);
+        let id = crate::providers::new_id("t");
+        let shift = sessions::shift(self);
+        {
+            let mut live = self.live();
+            let subscribers = live.take().map(|l| l.subscribers).unwrap_or_default();
+            let (chat, turn) = (self.id.as_str().into(), id.as_str().into());
+            let turn = live.insert(LiveTurn { chat, id: turn, since: now_ms(), events: Vec::new(), subscribers, in_chat: 0, in_file: 0 });
+            shift.busy(self, Some(turn));
+            self.queue().open = true; // before anybody sees that the reply has begun
+            turn.add(user);
+        }
+        shift.save(self);
+        id
     }
 
     /// Save the chat: everything from `agent`, or only the meta while a turn
     /// has the agent locked. A deleted chat stays deleted.
     fn persist(&self, agent: Option<&Agent>) -> anyhow::Result<()> {
         let _file = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        self.save(agent)
+    }
+
+    /// Save the chat with a reply that is complete now. What was sent of it so far is in the
+    /// chat from here on: a page that loads the chat gets only the rest (see `now`).
+    fn persist_reply(&self, agent: &Agent) -> anyhow::Result<()> {
+        // Held until both are done, so nobody finds the reply in the file and its events as new.
+        let _file = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = self.save(Some(agent));
+        if let Some(live) = self.live().as_mut() {
+            live.in_chat = live.events.len();
+            if saved.is_ok() {
+                live.in_file = live.in_chat;
+            }
+        }
+        saved
+    }
+
+    /// With `file` held.
+    fn save(&self, agent: Option<&Agent>) -> anyhow::Result<()> {
         if self.is_deleted() {
             return Ok(());
         }
@@ -304,20 +395,40 @@ impl ChatHandle {
         self.deleted.load(Ordering::SeqCst)
     }
 
+    fn live(&self) -> std::sync::MutexGuard<'_, Option<LiveTurn>> {
+        self.live.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Record an event of the running turn and pass it to every open stream.
     fn emit(&self, v: Value) {
-        if let Some(live) = self.live.lock().unwrap().as_mut() {
-            live.subscribers.retain(|s| s.send(v.clone()).is_ok());
-            live.events.push(v);
+        self.emit_with(|| v);
+    }
+
+    fn emit_with(&self, event: impl FnOnce() -> Value) {
+        if let Some(live) = self.live().as_mut() {
+            live.add(event());
         }
     }
 
-    /// A stream of the running turn from its start, or None when idle.
-    fn subscribe(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<Value>> {
-        let mut guard = self.live.lock().unwrap();
+    /// Is the chat busy, and where does a page that has its history go on listening? `has`
+    /// tells how many events of a turn that history holds, so the page gets none of them twice.
+    fn now(&self, has: fn(&LiveTurn) -> usize) -> (bool, Option<Value>) {
+        let live = self.live();
+        (self.busy.load(Ordering::SeqCst), live.as_ref().map(|l| json!({"turn": &*l.id, "n": has(l)})))
+    }
+
+    /// A stream of the running turn from its start, or from event `n` of the turn named.
+    /// None when no turn runs, or another one.
+    fn subscribe(&self, from: Option<(&str, usize)>) -> Option<tokio::sync::mpsc::UnboundedReceiver<Arc<Value>>> {
+        let mut guard = self.live();
         let live = guard.as_mut()?;
+        let n = match from {
+            Some((turn, n)) if *turn == *live.id && n <= live.events.len() => n,
+            Some(_) => return None,
+            None => 0,
+        };
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        for e in &live.events {
+        for e in &live.events[n..] {
             let _ = tx.send(e.clone());
         }
         live.subscribers.push(tx);
@@ -325,7 +436,7 @@ impl ChatHandle {
     }
 }
 
-fn sse(rx: tokio::sync::mpsc::UnboundedReceiver<Value>) -> Response {
+fn sse(rx: tokio::sync::mpsc::UnboundedReceiver<Arc<Value>>) -> Response {
     let stream = UnboundedReceiverStream::new(rx).map(|v| Ok::<_, Infallible>(SseEvent::default().data(v.to_string())));
     Sse::new(stream).keep_alive(KeepAlive::default()).into_response()
 }
@@ -335,22 +446,41 @@ fn sse(rx: tokio::sync::mpsc::UnboundedReceiver<Value>) -> Response {
 /// "answering" with no way to send again.
 struct TurnGuard {
     chat: Arc<ChatHandle>,
-    live: bool,
+    /// How the last reply ended; None while one runs.
+    end: Option<sessions::End>,
 }
 
 impl TurnGuard {
-    fn new(chat: Arc<ChatHandle>, live: bool) -> Self {
-        TurnGuard { chat, live }
+    fn new(chat: Arc<ChatHandle>) -> Self {
+        TurnGuard { chat, end: None }
+    }
+
+    /// It isn't a reply that keeps the chat busy, but this.
+    fn doing(&self, what: &'static str) {
+        let shift = sessions::shift(&self.chat);
+        let _live = self.chat.live();
+        *self.chat.quiet() = Some((what, now_ms()));
+        shift.busy(&self.chat, None);
     }
 }
 
 impl Drop for TurnGuard {
     fn drop(&mut self) {
-        self.chat.close_queue();
-        if self.live {
-            *self.chat.live.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let chat = &self.chat;
+        chat.close_queue();
+        let shift = sessions::shift(chat);
+        // None when the message was refused, or something else kept the chat busy.
+        let turn = chat.live().as_ref().map(|l| l.id.clone());
+        if let Some(turn) = turn {
+            let end = self.end.take().unwrap_or_else(sessions::End::unexpected);
+            shift.ended(chat, &turn, end);
         }
-        self.chat.busy.store(false, Ordering::SeqCst);
+        // In one step: nobody finds the turn gone and the chat still busy.
+        let mut live = chat.live();
+        *live = None;
+        *chat.quiet() = None;
+        chat.busy.store(false, Ordering::SeqCst);
+        shift.idle(chat);
     }
 }
 
@@ -368,14 +498,12 @@ pub fn routes() -> axum::Router<Shared> {
         .route("/", get(|| async { ([(header::CONTENT_SECURITY_POLICY, CSP), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], asset("text/html; charset=utf-8", INDEX_HTML)) }))
         .route("/assets/app.js", get(|| async { asset("text/javascript; charset=utf-8", APP_JS) }))
         .route("/assets/team.js", get(|| async { asset("text/javascript; charset=utf-8", TEAM_JS) }))
+        .route("/assets/chat.js", get(|| async { asset("text/javascript; charset=utf-8", CHAT_JS) }))
         .route("/assets/app.css", get(|| async { asset("text/css; charset=utf-8", APP_CSS) }))
         .route("/assets/planner/planner.css", get(|| async { asset("text/css; charset=utf-8", PLANNER_CSS) }))
-        .route("/assets/planner/:script", get(|UrlPath(name): UrlPath<String>| async move {
-            match PLANNER_JS.iter().find(|(n, _)| *n == name) {
-                Some((_, js)) => asset("text/javascript; charset=utf-8", js),
-                None => StatusCode::NOT_FOUND.into_response(),
-            }
-        }))
+        .route("/assets/planner/:script", get(|UrlPath(name): UrlPath<String>| async move { script(PLANNER_JS, &name) }))
+        .route("/assets/workspace/workspace.css", get(|| async { asset("text/css; charset=utf-8", WORKSPACE_CSS) }))
+        .route("/assets/workspace/:script", get(|UrlPath(name): UrlPath<String>| async move { script(WORKSPACE_JS, &name) }))
         .route("/assets/icon.png", get(|| async { asset_png("image/png", ICON_PNG) }))
         .route("/api/info", get(info))
         .route("/api/quit", post(quit))
@@ -424,6 +552,7 @@ pub fn routes() -> axum::Router<Shared> {
         .merge(spending::routes())
         .merge(documents::routes())
         .merge(files::routes())
+        .merge(sessions::routes())
 }
 
 // ---------------------------------------------------------------- UI settings
@@ -523,7 +652,19 @@ fn now_ms() -> i64 {
 }
 
 fn chat_file(meta: &ChatMeta, agent: &Agent) -> ChatFile {
-    ChatFile { meta: meta.clone(), usage: agent.usage, tps: agent.last_tps, messages: agent.messages.clone(), turns: agent.turns.clone(), climbs: agent.climbs.clone() }
+    ChatFile { meta: meta.clone(), usage: agent.usage, tps: agent.last_tps, messages: agent.messages.clone(), turns: agent.turns.clone(), climbs: agent.climbs.clone(), told: agent.told.clone() }
+}
+
+/// The agent of a chat from its file: what `chat_file` takes from it, it gets back.
+fn agent_of(st: &AppState, meta: &ChatMeta, f: ChatFile, cancel: Arc<AtomicBool>, background: Arc<Background>) -> Agent {
+    let mut a = build_agent(st, meta, cancel, background, f.messages, f.usage);
+    (a.last_tps, a.turns, a.climbs, a.told) = (f.tps, f.turns, f.climbs, f.told);
+    a
+}
+
+/// A chat as it is saved. None when it can't be read.
+fn read_chat(id: &str) -> Option<ChatFile> {
+    serde_json::from_slice(&std::fs::read(chat_path(id)).ok()?).ok()
 }
 
 fn save_chat(meta: &ChatMeta, agent: &Agent) -> anyhow::Result<()> {
@@ -539,8 +680,13 @@ fn write_chat(file: &ChatFile) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The time and size of a chat's file.
+/// The time and size of a file.
 type Stamp = (std::time::SystemTime, u64);
+
+fn stamp(path: &std::path::Path) -> Option<Stamp> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
 
 /// The files of chats as this program last read or wrote them. The desktop app and
 /// `noesys serve` can run on the same chats: a file that looks different now was
@@ -548,8 +694,7 @@ type Stamp = (std::time::SystemTime, u64);
 static SEEN: Mutex<std::collections::BTreeMap<String, Stamp>> = Mutex::new(std::collections::BTreeMap::new());
 
 fn file_stamp(id: &str) -> Option<Stamp> {
-    let m = std::fs::metadata(chat_path(id)).ok()?;
-    Some((m.modified().ok()?, m.len()))
+    stamp(&chat_path(id))
 }
 
 fn saw_file(id: &str, stamp: Option<Stamp>) {
@@ -581,6 +726,7 @@ fn make_ctx(st: &AppState, meta: &ChatMeta, cancel: Arc<AtomicBool>, background:
         perms.set_mode(m);
     }
     Arc::new(ToolCtx {
+        chat: meta.id.clone(),
         cwd: PathBuf::from(&meta.cwd),
         config: cfg,
         router: st.router.clone(),
@@ -615,6 +761,7 @@ fn refresh_config(st: &AppState, agent: &mut Agent, meta: &ChatMeta) {
     let read_files = std::mem::take(&mut *old.read_files.lock().unwrap());
     let todos = std::mem::take(&mut *old.todos.lock().unwrap());
     agent.ctx = Arc::new(ToolCtx {
+        chat: old.chat.clone(),
         cwd: old.cwd.clone(),
         perms: Arc::new(old.perms.with_rules(&config.permissions, Approver::Web(st.pending.clone()))),
         config,
@@ -660,24 +807,23 @@ async fn get_chat(st: &Shared, id: &str) -> Result<Arc<ChatHandle>, Response> {
     };
     let cancel = loaded.as_ref().map(|h| h.cancel.clone()).unwrap_or_default();
     let background = loaded.as_ref().map(|h| h.background.clone()).unwrap_or_default();
-    let mut agent = build_agent(st, &f.meta, cancel.clone(), background, f.messages, f.usage);
-    agent.last_tps = f.tps;
-    agent.turns = f.turns;
-    agent.climbs = f.climbs;
+    let meta = f.meta.clone();
+    let agent = agent_of(st, &meta, f, cancel.clone(), background);
     let h = match loaded {
         // Go on from what the other program saved, or the next save here would undo it.
         Some(h) => {
             match h.agent.try_lock() {
                 Ok(mut a) => {
                     *a = agent;
-                    *h.meta.lock().unwrap() = f.meta;
+                    *h.meta.lock().unwrap() = meta;
                 }
                 Err(_) => return Ok(h.clone()),
             }
+            sessions::changed(&h, None);
             h
         }
         None => {
-            let h = ChatHandle::new(agent, f.meta, cancel);
+            let h = ChatHandle::new(agent, meta, cancel);
             chats.insert(id.to_string(), h.clone());
             h
         }
@@ -728,6 +874,9 @@ enum Item {
         /// Skill the user ran with /name in this message.
         #[serde(skip_serializing_if = "Option::is_none")]
         skill: Option<String>,
+        /// What it was told about the other sessions with this message.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        told: Option<String>,
     },
     Assistant {
         parts: Vec<Part>,
@@ -802,10 +951,13 @@ fn add_message(items: &mut Vec<Item>, i: usize, m: &Message) {
             }
             // A skill run with /name travels as its own text block; show only its name.
             let mut skill = None;
+            let news: Vec<&str> = m.content.iter().filter_map(|b| if let Block::Text { text } = b { crate::notes::told(text) } else { None }).collect();
+            let told = (!news.is_empty()).then(|| news.join("\n\n"));
             let text = m
                 .content
                 .iter()
                 .filter_map(|b| match b {
+                    Block::Text { text } if crate::notes::told(text).is_some() => None,
                     Block::Text { text } => match (crate::skills::marker_name(text), crate::notes::shown(text)) {
                         (Some(n), _) => {
                             skill = Some(n.to_string());
@@ -831,7 +983,7 @@ fn add_message(items: &mut Vec<Item>, i: usize, m: &Message) {
             if text.starts_with(COMPACT_MARKER) {
                 items.push(Item::Notice { text: "Earlier messages were summarised to save context.".into() });
             } else {
-                items.push(Item::User { text, index: i, images, skill });
+                items.push(Item::User { text, index: i, images, skill, told });
             }
         }
         Role::Assistant => {
@@ -889,6 +1041,7 @@ async fn quit(State(st): State<Shared>) -> Response {
         return err(StatusCode::FORBIDDEN, "only a Noesys that was opened as an app can be ended from its page");
     }
     // Replies that are running stop first: that saves what they have.
+    sessions::closing();
     let chats: Vec<_> = st.chats.lock().await.values().cloned().collect();
     chats.iter().for_each(|h| h.cancel.store(true, Ordering::SeqCst));
     for _ in 0..30 {
@@ -897,6 +1050,7 @@ async fn quit(State(st): State<Shared>) -> Response {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    crate::activity::flush();
     crate::desktop::quit();
     Json(json!({"ok": true})).into_response()
 }
@@ -1085,10 +1239,11 @@ async fn chat_diff(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -> Re
     let turns = match h.agent.try_lock() {
         Ok(a) => a.turns.clone(),
         // A reply is running: the ones before it.
-        Err(_) => std::fs::read(chat_path(&id)).ok().and_then(|d| serde_json::from_slice::<ChatFile>(&d).ok()).map(|f| f.turns).unwrap_or_default(),
+        Err(_) => read_chat(&id).map(|f| f.turns).unwrap_or_default(),
     };
+    let from = cwd.clone();
     let files = tokio::task::spawn_blocking(move || changes::diff(&changes::chat_dir(&id), &turns, &cwd)).await;
-    Json(json!({"files": files.unwrap_or_default()})).into_response()
+    Json(json!({"files": files.unwrap_or_default(), "cwd": from})).into_response()
 }
 
 /// The commands that run in the background of a chat, and those that ended lately.
@@ -1177,7 +1332,7 @@ fn chat_metas() -> Vec<ChatMeta> {
         if p.extension().and_then(|s| s.to_str()) != Some("json") {
             continue;
         }
-        let Ok(stamp) = std::fs::metadata(&p).and_then(|m| Ok((m.modified()?, m.len()))) else { continue };
+        let Some(stamp) = stamp(&p) else { continue };
         let meta = match cache.remove(&p).filter(|(then, _)| *then == stamp) {
             Some((_, meta)) => meta,
             None => {
@@ -1191,12 +1346,24 @@ fn chat_metas() -> Vec<ChatMeta> {
     cache.values().filter_map(|(_, m)| m.clone()).collect()
 }
 
+/// The same for one chat; None when it is gone.
+fn chat_meta(id: &str) -> Option<ChatMeta> {
+    let (path, stamp) = (chat_path(id), valid_id(id).then(|| file_stamp(id))??);
+    let mut cache = METAS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, meta)) = cache.get(&path).filter(|(then, _)| *then == stamp) {
+        return meta.clone();
+    }
+    let meta: Option<ChatMeta> = serde_json::from_slice(&std::fs::read(&path).ok()?).ok();
+    cache.insert(path, (stamp, meta.clone()));
+    meta
+}
+
 /// Is `needle` (lower case) in the chat's title or in what was said? The raw
 /// file would also match field names, image data and escaped characters.
 fn mentions(f: &ChatFile, needle: &str) -> bool {
     f.meta.title.to_lowercase().contains(needle)
         || f.messages.iter().flat_map(|m| &m.content).any(|b| match b {
-            Block::Text { text } => crate::skills::marker_name(text).is_none() && crate::notes::shown(text).is_none() && text.to_lowercase().contains(needle),
+            Block::Text { text } => crate::skills::marker_name(text).is_none() && !crate::notes::is_note(text) && text.to_lowercase().contains(needle),
             _ => false,
         })
 }
@@ -1239,20 +1406,24 @@ fn chosen_agent(cfg: &config::Config, name: Option<String>) -> Result<Option<Str
 }
 
 async fn create_chat(State(st): State<Shared>, Json(b): Json<CreateBody>) -> Response {
+    let h = tri!(new_chat(&st, b, NEW_TITLE.into()).await);
+    let meta = h.meta.lock().unwrap().clone();
+    Json(meta).into_response()
+}
+
+async fn new_chat(st: &Shared, b: CreateBody, title: String) -> Result<Arc<ChatHandle>, Response> {
     let cfg = st.config();
     // A chat started in a project takes the project's defaults for anything not given.
     let project = match b.project.filter(|p| !p.is_empty()) {
-        Some(id) => Some(tri!(projects::load(&id).ok_or_else(|| err(StatusCode::BAD_REQUEST, "project not found")))),
+        Some(id) => Some(projects::load(&id).ok_or_else(|| err(StatusCode::BAD_REQUEST, "project not found"))?),
         None => None,
     };
     let pdef = |f: fn(&projects::Project) -> &String| project.as_ref().map(f).filter(|s| !s.is_empty()).cloned();
     let model = b.model.filter(|m| !m.is_empty()).or_else(|| pdef(|p| &p.model)).unwrap_or_else(|| cfg.model.clone());
-    if let Err(e) = st.router().canonical(&model) {
-        return err(StatusCode::BAD_REQUEST, e.to_string());
-    }
-    let agent = tri!(chosen_agent(&cfg, b.agent));
+    st.router().canonical(&model).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let agent = chosen_agent(&cfg, b.agent)?;
     let cwd = match b.cwd.filter(|c| !c.trim().is_empty()).or_else(|| pdef(|p| &p.cwd)) {
-        Some(c) => tri!(check_dir(&c)),
+        Some(c) => check_dir(&c)?,
         None => st.cwd.display().to_string(),
     };
     let mode = match b.mode.or_else(|| pdef(|p| &p.mode)).as_deref() {
@@ -1266,7 +1437,7 @@ async fn create_chat(State(st): State<Shared>, Json(b): Json<CreateBody>) -> Res
     let now = now_ms();
     let meta = ChatMeta {
         id: crate::providers::new_id("c"),
-        title: NEW_TITLE.into(),
+        title: clip_chars(&title, 120),
         model,
         agent,
         mode: mode.into(),
@@ -1280,13 +1451,12 @@ async fn create_chat(State(st): State<Shared>, Json(b): Json<CreateBody>) -> Res
         branched: None,
     };
     let cancel = Arc::new(AtomicBool::new(false));
-    let agent = build_agent(&st, &meta, cancel.clone(), Default::default(), Vec::new(), Usage::default());
-    if let Err(e) = save_chat(&meta, &agent) {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-    }
-    let h = ChatHandle::new(agent, meta.clone(), cancel);
-    st.chats.lock().await.insert(meta.id.clone(), h);
-    Json(meta).into_response()
+    let agent = build_agent(st, &meta, cancel.clone(), Default::default(), Vec::new(), Usage::default());
+    save_chat(&meta, &agent).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let id = meta.id.clone();
+    let h = ChatHandle::new(agent, meta, cancel);
+    st.chats.lock().await.insert(id, h.clone());
+    Ok(h)
 }
 
 #[derive(Deserialize)]
@@ -1330,6 +1500,7 @@ async fn branch(State(st): State<Shared>, UrlPath(id): UrlPath<String>, Json(b):
     agent.repair_after_interrupt();
     // How a reply came about is still true, unless the copy ends in the middle of it.
     agent.climbs = source.climbs.iter().filter(|c| c.end < agent.messages.len()).cloned().collect();
+    agent.told = source.told.clone();
     // Held while saving: deleting the original must see that its pictures are still in use.
     let mut chats = st.chats.lock().await;
     if h.is_deleted() {
@@ -1387,27 +1558,39 @@ fn without_bypass(mode: &str, cfg: &config::Config) -> String {
 
 async fn get_chat_view(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -> Response {
     let h = tri!(get_chat(&st, &id).await);
-    let busy = h.busy.load(Ordering::SeqCst);
-    // Busy without a live turn: an image is being generated.
-    let live = h.live.lock().unwrap().is_some();
-    let meta = h.meta.lock().unwrap().clone();
+    let meta = || h.meta.lock().unwrap().clone();
     // While a turn runs the agent is locked; show the last saved copy.
     let mut context = Value::Null;
-    let (items, usage, tps, todos) = match h.agent.try_lock() {
+    let (meta, (busy, follow), (items, usage, tps, todos)) = match h.agent.try_lock() {
+        // Nothing is added to the history while it is locked here, so its end and the place
+        // to go on listening fit together.
         Ok(mut a) => {
-            if !busy {
+            let (now, meta) = (h.now(|l| l.in_chat), meta());
+            if !now.0 {
                 refresh_config(&st, &mut a, &meta); // the context size may have been changed
             }
             context = context_view(&a);
-            (transcript(&a.messages, change_views(&id, &a.turns, &meta.cwd), &a.climbs), a.usage, a.last_tps, a.ctx.todos.lock().unwrap().clone())
+            let todos = a.ctx.todos.lock().unwrap().clone();
+            let view = (transcript(&a.messages, change_views(&id, &a.turns, &meta.cwd), &a.climbs), a.usage, a.last_tps, todos);
+            (meta, now, view)
         }
-        Err(_) => match std::fs::read(chat_path(&id)).ok().and_then(|d| serde_json::from_slice::<ChatFile>(&d).ok()) {
-            Some(f) => (transcript(&f.messages, change_views(&id, &f.turns, &meta.cwd), &f.climbs), f.usage, f.tps, Vec::new()),
-            None => (Vec::new(), Usage::default(), None, Vec::new()),
-        },
+        Err(_) => {
+            // Both change together, see `persist_reply`.
+            let (data, now) = {
+                let _file = h.file.lock().unwrap_or_else(|e| e.into_inner());
+                (std::fs::read(chat_path(&id)), h.now(|l| l.in_file))
+            };
+            let meta = meta();
+            let view = match data.ok().and_then(|d| serde_json::from_slice::<ChatFile>(&d).ok()) {
+                Some(f) => (transcript(&f.messages, change_views(&id, &f.turns, &meta.cwd), &f.climbs), f.usage, f.tps, Vec::new()),
+                None => (Vec::new(), Usage::default(), None, Vec::new()),
+            };
+            (meta, now, view)
+        }
     };
-    Json(json!({"meta": meta, "items": items, "usage": usage, "tps": tps, "busy": busy, "live": live, "todos": todos,
-                "context": context, "queue": h.queue_view()}))
+    // Busy without a turn to follow: an image is being generated, for example.
+    Json(json!({"meta": meta, "items": items, "usage": usage, "tps": tps, "busy": busy, "live": follow.is_some(), "follow": follow,
+                "todos": todos, "context": context, "queue": h.queue_view()}))
     .into_response()
 }
 
@@ -1465,8 +1648,10 @@ async fn patch_chat(State(st): State<Shared>, UrlPath(id): UrlPath<String>, Json
     if needs_agent && agent.is_none() {
         return err(StatusCode::CONFLICT, "wait for the current reply to finish");
     }
+    let was_in;
     let meta = {
         let mut meta = h.meta.lock().unwrap();
+        was_in = meta.project.clone();
         if let Some(t) = b.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
             meta.title = clip_chars(t, 120);
         }
@@ -1502,19 +1687,17 @@ async fn patch_chat(State(st): State<Shared>, UrlPath(id): UrlPath<String>, Json
             if let Some(c) = cwd {
                 // A new context: "always" grants were given for the old folder.
                 meta.cwd = c;
-                let (messages, usage, tps) = (std::mem::take(&mut agent.messages), agent.usage, agent.last_tps);
-                let turns = std::mem::take(&mut agent.turns);
-                let climbs = std::mem::take(&mut agent.climbs);
-                *agent = build_agent(&st, &meta, h.cancel.clone(), h.background.clone(), messages, usage);
-                agent.last_tps = tps;
-                agent.turns = turns;
-                agent.climbs = climbs;
+                let all = chat_file(&meta, agent);
+                *agent = agent_of(&st, &meta, all, h.cancel.clone(), h.background.clone());
             }
         }
         meta.updated = now_ms();
         meta.clone()
     };
-    if let Err(e) = h.persist(agent.as_deref()) {
+    let saved = h.persist(agent.as_deref());
+    drop(agent);
+    sessions::changed(&h, was_in.as_deref());
+    if let Err(e) = saved {
         return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     Json(meta).into_response()
@@ -1524,26 +1707,32 @@ async fn delete_chat(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -> 
     if !valid_id(&id) {
         return err(StatusCode::BAD_REQUEST, "bad chat id");
     }
+    remove_chat(&st, &id).await;
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn remove_chat(st: &Shared, id: &str) {
     let mut images = Vec::new();
     // The lock is held until the file is gone, so nothing loads the chat again meanwhile.
     let mut chats = st.chats.lock().await;
-    images.extend(std::fs::read(chat_path(&id)).map(|d| crate::images::referenced(&String::from_utf8_lossy(&d))).unwrap_or_default());
-    match chats.remove(&id) {
+    let project = chat_meta(id).and_then(|m| m.project);
+    images.extend(std::fs::read(chat_path(id)).map(|d| crate::images::referenced(&String::from_utf8_lossy(&d))).unwrap_or_default());
+    match chats.remove(id) {
         Some(h) => {
             // The in-memory turn may be ahead of the file; take its image refs too.
             if let Ok(a) = h.agent.try_lock() {
                 images.extend(crate::images::referenced(&serde_json::to_string(&a.messages).unwrap_or_default()));
             }
-            h.erase(&id);
+            h.erase(id);
         }
         None => {
-            let _ = std::fs::remove_file(chat_path(&id));
-            changes::forget(&id);
+            let _ = std::fs::remove_file(chat_path(id));
+            changes::forget(id);
         }
     }
+    sessions::deleted(id, project.as_deref());
     drop(chats);
     delete_unused_images(images);
-    StatusCode::NO_CONTENT.into_response()
 }
 
 /// Delete generated images no remaining chat refers to (imported copies share files).
@@ -1572,6 +1761,12 @@ struct ImageBody {
     rewind_to: Option<usize>,
 }
 
+/// Do this to its end, also when the page that asked for it is closed or loaded again
+/// meanwhile: the work costs time and money.
+async fn to_its_end(work: impl std::future::Future<Output = Response> + Send + 'static) -> Response {
+    tokio::spawn(work).await.unwrap_or_else(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "something went wrong; try again"))
+}
+
 /// Generate an image from a prompt and add it to the chat as a user request
 /// plus an assistant reply that shows the image.
 async fn generate_image(State(st): State<Shared>, UrlPath(id): UrlPath<String>, Json(b): Json<ImageBody>) -> Response {
@@ -1589,43 +1784,56 @@ async fn generate_image(State(st): State<Shared>, UrlPath(id): UrlPath<String>, 
         return err(StatusCode::CONFLICT, "this chat is already answering");
     }
     // Clears `busy` on every exit path, including a dropped request.
-    let _turn = TurnGuard::new(h.clone(), false);
+    let turn = TurnGuard::new(h.clone());
+    h.cancel.store(false, Ordering::SeqCst);
     tri!(check_rewind(&h, b.rewind_to).await);
-    let result = crate::images::generate(&st.router(), &settings, &prompt, b.size.as_deref()).await;
-    let resp = async {
-        let g = result.map_err(|e| err(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
-        let name = crate::images::save(&g).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("could not save the image: {e}")))?;
-        let mut agent = h.agent.lock().await;
-        agent.repair_after_interrupt();
-        // Regenerating replaces the old image instead of appending a duplicate.
-        let dropped = b.rewind_to.map(|idx| rewind(&mut agent, idx)).unwrap_or_default();
-        start_recording(&h, &agent, &id, &dropped);
-        let request = Block::Text { text: format!("Generate an image: {prompt}") };
-        match agent.messages.last_mut() {
-            Some(m) if m.role == Role::User => m.content.push(request),
-            _ => agent.messages.push(Message { role: Role::User, content: vec![request] }),
-        }
-        agent.turn_start = agent.messages.len() - 1;
-        let alt: String = prompt.chars().map(|c| if matches!(c, '[' | ']' | '\n' | '\r') { ' ' } else { c }).take(200).collect();
-        let mut reply = format!("![{alt}](/api/images/{name})");
-        if let Some(r) = g.revised_prompt.filter(|r| r.trim() != prompt) {
-            reply.push_str(&format!("\n\n*Prompt used: {}*", r.trim()));
-        }
-        agent.messages.push(Message::assistant_text(reply));
-        stop_recording(&h, &mut agent, "");
-        let meta = {
-            let mut meta = h.meta.lock().unwrap();
-            if meta.title == NEW_TITLE {
-                meta.title = clip_chars(prompt.lines().next().unwrap_or("Image"), 60);
-            }
-            meta.updated = now_ms();
-            meta.clone()
-        };
-        h.persist(Some(&agent)).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        Ok::<_, Response>(Json(json!({"ok": true, "file": name, "url": format!("/api/images/{name}"), "meta": meta})).into_response())
+    turn.doing("Making a picture");
+    to_its_end(async move {
+        let _turn = turn;
+        make_image(&st, &h, &settings, &prompt, &b).await.unwrap_or_else(|r| r)
+    })
+    .await
+}
+
+/// Stop ends the request: nothing else could, once it goes on without its page.
+async fn make_image(st: &Shared, h: &Arc<ChatHandle>, settings: &crate::images::GenSettings, prompt: &str, b: &ImageBody) -> Result<Response, Response> {
+    let router = st.router();
+    let result = tokio::select! {
+        made = crate::images::generate(&router, settings, prompt, b.size.as_deref()) => made,
+        _ = crate::agent::wait_cancel(&h.cancel) => return Err(err(StatusCode::CONFLICT, "Stopped.")),
+    };
+    let g = result.map_err(|e| err(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+    let name = crate::images::save(&g).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("could not save the image: {e}")))?;
+    let mut agent = h.agent.lock().await;
+    agent.repair_after_interrupt();
+    // Regenerating replaces the old image instead of appending a duplicate.
+    let dropped = b.rewind_to.map(|idx| rewind(&mut agent, idx)).unwrap_or_default();
+    start_recording(h, &agent, &h.id, &dropped);
+    let request = Block::Text { text: format!("Generate an image: {prompt}") };
+    match agent.messages.last_mut() {
+        Some(m) if m.role == Role::User => m.content.push(request),
+        _ => agent.messages.push(Message { role: Role::User, content: vec![request] }),
     }
-    .await;
-    resp.unwrap_or_else(|r| r)
+    agent.turn_start = agent.messages.len() - 1;
+    let alt: String = prompt.chars().map(|c| if matches!(c, '[' | ']' | '\n' | '\r') { ' ' } else { c }).take(200).collect();
+    let mut reply = format!("![{alt}](/api/images/{name})");
+    if let Some(r) = g.revised_prompt.filter(|r| r.trim() != prompt) {
+        reply.push_str(&format!("\n\n*Prompt used: {}*", r.trim()));
+    }
+    agent.messages.push(Message::assistant_text(reply));
+    stop_recording(h, &mut agent, "");
+    let meta = {
+        let mut meta = h.meta.lock().unwrap();
+        if meta.title == NEW_TITLE {
+            meta.title = clip_chars(prompt.lines().next().unwrap_or("Image"), 60);
+        }
+        meta.updated = now_ms();
+        meta.clone()
+    };
+    h.persist(Some(&agent)).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    sessions::changed(h, None);
+    sessions::given(h, &format!("Generate an image: {prompt}"));
+    Ok(Json(json!({"ok": true, "file": name, "url": format!("/api/images/{name}"), "meta": meta})).into_response())
 }
 
 async fn get_image(UrlPath(name): UrlPath<String>) -> Response {
@@ -1753,25 +1961,30 @@ async fn compact(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -> Resp
     if h.busy.swap(true, Ordering::SeqCst) {
         return err(StatusCode::CONFLICT, "wait for the current reply to finish");
     }
-    let _turn = TurnGuard::new(h.clone(), false);
+    let turn = TurnGuard::new(h.clone());
     h.cancel.store(false, Ordering::SeqCst);
-    let mut agent = h.agent.lock().await;
-    if agent.messages.len() <= 2 {
-        return err(StatusCode::BAD_REQUEST, "this chat is too short to compact");
-    }
-    let meta = h.meta.lock().unwrap().clone();
-    refresh_config(&st, &mut agent, &meta);
-    if let Err(e) = crate::spending::scope(&id, agent.compact(None)).await {
-        return match h.cancel.load(Ordering::SeqCst) {
-            true => err(StatusCode::CONFLICT, "Stopped. The chat was not changed."),
-            false => err(StatusCode::BAD_GATEWAY, format!("could not compact the chat: {e:#}")),
-        };
-    }
-    h.meta.lock().unwrap().updated = now_ms();
-    if let Err(e) = h.persist(Some(&agent)) {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-    }
-    Json(json!({"context": context_view(&agent)})).into_response()
+    to_its_end(async move {
+        let turn = turn;
+        let mut agent = h.agent.lock().await;
+        if agent.messages.len() <= 2 {
+            return err(StatusCode::BAD_REQUEST, "this chat is too short to compact");
+        }
+        turn.doing("Compacting the chat");
+        let meta = h.meta.lock().unwrap().clone();
+        refresh_config(&st, &mut agent, &meta);
+        if let Err(e) = crate::spending::scope(&id, agent.compact(None)).await {
+            return match h.cancel.load(Ordering::SeqCst) {
+                true => err(StatusCode::CONFLICT, "Stopped. The chat was not changed."),
+                false => err(StatusCode::BAD_GATEWAY, format!("could not compact the chat: {e:#}")),
+            };
+        }
+        h.meta.lock().unwrap().updated = now_ms();
+        if let Err(e) = h.persist(Some(&agent)) {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
+        Json(json!({"context": context_view(&agent)})).into_response()
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -1783,6 +1996,9 @@ struct SendBody {
     rewind_to: Option<usize>,
     #[serde(default)]
     images: Vec<ImageIn>,
+    /// Answer with the id of the turn in place of its stream: the page listens elsewhere.
+    #[serde(default)]
+    detached: bool,
 }
 
 const MAX_IMAGES_PER_MESSAGE: usize = 10;
@@ -1793,7 +2009,7 @@ async fn check_rewind(h: &ChatHandle, idx: Option<usize>) -> Result<(), Response
     let Some(idx) = idx else { return Ok(()) };
     let agent = h.agent.lock().await;
     let users = |b: &Block| match b {
-        Block::Text { text } => crate::notes::shown(text).is_none(),
+        Block::Text { text } => !crate::notes::is_note(text),
         b => !matches!(b, Block::ToolResult { .. }),
     };
     let ok = agent.messages.get(idx).is_some_and(|m| m.role == Role::User && m.content.iter().any(users));
@@ -1843,17 +2059,18 @@ fn start_recording(h: &ChatHandle, agent: &Agent, id: &str, replaces: &[String])
 }
 
 /// The reply is complete and ended with the words `said`: note in the chat which
-/// files it changed.
-fn stop_recording(h: &ChatHandle, agent: &mut Agent, said: &str) {
-    let Some(r) = agent.ctx.changes.lock().unwrap().take() else { return };
+/// files it changed. Returns how many.
+fn stop_recording(h: &ChatHandle, agent: &mut Agent, said: &str) -> usize {
+    let Some(r) = agent.ctx.changes.lock().unwrap().take() else { return 0 };
     let (turn, problems) = r.finish(said);
     for p in problems {
         h.emit(json!({"type": "notice", "text": p}));
     }
-    if let Some(id) = turn {
-        let end = agent.messages.len().saturating_sub(1);
-        agent.turns.push(TurnMark { id, start: agent.turn_start, end });
-    }
+    let Some(id) = turn else { return 0 };
+    let files = changes::paths(&changes::chat_dir(&h.id), &id).len();
+    let end = agent.messages.len().saturating_sub(1);
+    agent.turns.push(TurnMark { id, start: agent.turn_start, end });
+    files
 }
 
 #[derive(Deserialize)]
@@ -1918,7 +2135,7 @@ async fn prove(State(st): State<Shared>, UrlPath((id, turn)): UrlPath<(String, S
     if h.busy.swap(true, Ordering::SeqCst) {
         return err(StatusCode::CONFLICT, "wait for the current reply to finish");
     }
-    let _turn = TurnGuard::new(h.clone(), false);
+    let guard = TurnGuard::new(h.clone());
     h.cancel.store(false, Ordering::SeqCst);
     let agent = h.agent.lock().await; // no reply may start meanwhile
     if !agent.turns.iter().any(|t| t.id == turn) {
@@ -1929,6 +2146,7 @@ async fn prove(State(st): State<Shared>, UrlPath((id, turn)): UrlPath<(String, S
         Ok((files, _)) => files,
         Err(e) => return err(StatusCode::CONFLICT, format!("{e:#}")),
     };
+    guard.doing("Running the tests");
     let result = match proof::compare(&cwd, files, &b.command, &st.config().env, &h.cancel).await {
         Ok(c) => changes::set_comparison(&dir, &turn, c),
         Err(_) if h.cancel.load(Ordering::SeqCst) => return err(StatusCode::CONFLICT, "Stopped."),
@@ -1980,7 +2198,7 @@ async fn send(State(st): State<Shared>, UrlPath(id): UrlPath<String>, Json(b): J
         return err(StatusCode::CONFLICT, "this chat is already answering");
     }
     // Ends the live turn and clears `busy` on every exit path, a panic included.
-    let turn = TurnGuard::new(h.clone(), true);
+    let turn = TurnGuard::new(h.clone());
     // From here on a Stop belongs to this turn.
     h.cancel.store(false, Ordering::SeqCst);
     if h.is_deleted() {
@@ -1988,22 +2206,27 @@ async fn send(State(st): State<Shared>, UrlPath(id): UrlPath<String>, Json(b): J
     }
     tri!(check_rewind(&h, b.rewind_to).await);
     // The turn's events go to this request's stream and to any page that opens the chat meanwhile.
-    *h.live.lock().unwrap() = Some(LiveTurn::default());
-    h.queue().open = true;
-    h.emit_user(&b.text, &b.images, b.rewind_to, false);
-    let rx = h.subscribe().expect("live turn");
+    let first = h.begin_turn(&b.text, &b.images, b.rewind_to, false);
+    let response = match b.detached {
+        true => Json(json!({"turn": first})).into_response(),
+        false => sse(h.subscribe(None).expect("live turn")),
+    };
     tokio::spawn(async move {
-        let _turn = turn;
-        let mut answered = crate::spending::scope(&id, answer(&st, &h, &id, &b.text, images, b.rewind_to)).await;
+        let mut turn = turn;
+        let (mut answered, end) = crate::spending::scope(&id, answer(&st, &h, &id, &b.text, images, b.rewind_to)).await;
+        turn.end = Some(end);
         // Then what the user wrote meanwhile. After a Stop or an error it waits.
         // At the spending limit it waits as well: it is new.
         while answered && crate::spending::blocked().is_none() {
             let Some(m) = h.next_or_close() else { break };
-            h.emit_user(&m.text, &m.images, None, true);
-            answered = crate::spending::scope(&id, answer(&st, &h, &id, &m.text, to_blocks(&m.images), None)).await;
+            turn.end = None;
+            h.begin_turn(&m.text, &m.images, None, true);
+            let end;
+            (answered, end) = crate::spending::scope(&id, answer(&st, &h, &id, &m.text, to_blocks(&m.images), None)).await;
+            turn.end = Some(end);
         }
     });
-    sse(rx)
+    response
 }
 
 /// The messages that joined the running reply. When Climb starts the reply over,
@@ -2054,7 +2277,7 @@ async fn climb_up(h: &Arc<ChatHandle>, agent: &mut Agent, ladder: &[String], sys
         }
         // First, because they could go on writing. The next model can start its own.
         agent.ctx.background.end_after(started).await;
-        let mut problems = agent.ctx.changes.lock().unwrap().as_mut().map(|r| r.rollback()).unwrap_or_default();
+        let mut problems = agent.ctx.roll_back();
         // Or the next model would add the same tasks and events again.
         let planned = std::mem::take(&mut *agent.ctx.planned.lock().unwrap());
         problems.extend(crate::planner::undo(planned));
@@ -2090,8 +2313,9 @@ fn explain(agent: &Agent, e: &anyhow::Error) -> String {
     }
 }
 
-/// Answer one message and save the chat. False when the reply failed or was stopped.
-async fn answer(st: &Shared, h: &Arc<ChatHandle>, id: &str, text: &str, images: Vec<Block>, rewind_to: Option<usize>) -> bool {
+/// Answer one message and save the chat. False when the reply failed or was stopped: the
+/// next message waits then.
+async fn answer(st: &Shared, h: &Arc<ChatHandle>, id: &str, text: &str, images: Vec<Block>, rewind_to: Option<usize>) -> (bool, sessions::End) {
     let mut agent = h.agent.lock().await;
     let meta = h.meta.lock().unwrap().clone();
     refresh_config(st, &mut agent, &meta);
@@ -2105,7 +2329,7 @@ async fn answer(st: &Shared, h: &Arc<ChatHandle>, id: &str, text: &str, images: 
         Arc::new(move || {
             let again = joined.lock().unwrap().again.pop_front();
             let (text, images) = again.or_else(|| h.next_queued().map(|m| (m.text, m.images)))?;
-            h.emit_user(&text, &images, None, true);
+            h.emit(h.user_event(&text, &images, None, true));
             let blocks = to_blocks(&images);
             joined.lock().unwrap().given.push((text.clone(), images));
             Some((text, blocks))
@@ -2142,6 +2366,7 @@ async fn answer(st: &Shared, h: &Arc<ChatHandle>, id: &str, text: &str, images: 
     // An agent has models of its own; the chat's only stands in for them.
     let ladder = if agent.role.is_none() { st.router().ladder(&agent.model) } else { Vec::new() };
     agent.climbing = !ladder.is_empty();
+    sessions::works_with(h, &agent.ctx);
     let result = match ladder.is_empty() {
         true => agent.run_turn_with(text.to_string(), images).await,
         false => climb_up(h, &mut agent, &ladder, &system, text, images, &joined).await,
@@ -2156,15 +2381,18 @@ async fn answer(st: &Shared, h: &Arc<ChatHandle>, id: &str, text: &str, images: 
         drop(q);
         h.emit_queue();
     }
+    let mut problem = None;
     let answer = match &result {
         Ok(t) => t.clone(),
         Err(e) => {
             agent.repair_after_interrupt();
-            h.emit(json!({"type": "error", "message": explain(&agent, e)}));
+            let message = explain(&agent, e);
+            h.emit(json!({"type": "error", "message": message}));
+            problem = Some(message);
             String::new()
         }
     };
-    stop_recording(h, &mut agent, &answer);
+    let files = stop_recording(h, &mut agent, &answer);
     // The meta is changed in place: the chat can be renamed, pinned or moved
     // while the turn runs.
     let untitled = {
@@ -2178,10 +2406,11 @@ async fn answer(st: &Shared, h: &Arc<ChatHandle>, id: &str, text: &str, images: 
         untitled
     };
     // Before the title, which can take a while: the reply is safe from here on.
-    let mut saved = h.persist(Some(&agent));
+    let mut saved = h.persist_reply(&agent);
     if saved.is_ok() {
         unfinished::done(id);
     }
+    sessions::changed(h, None);
     if untitled && result.is_ok() && settings.title_generation {
         if let Some(t) = generate_title(&agent, text, &answer, &h.cancel).await {
             let renamed = {
@@ -2193,7 +2422,8 @@ async fn answer(st: &Shared, h: &Arc<ChatHandle>, id: &str, text: &str, images: 
                 ours
             };
             if renamed {
-                saved = h.persist(Some(&agent));
+                saved = h.persist_reply(&agent);
+                sessions::changed(h, None);
             }
         }
     }
@@ -2201,30 +2431,50 @@ async fn answer(st: &Shared, h: &Arc<ChatHandle>, id: &str, text: &str, images: 
         changes::forget(id);
     }
     if let Err(e) = saved {
-        h.emit(json!({"type": "error", "message": format!("could not save chat: {e}")}));
+        let message = format!("could not save chat: {e}");
+        h.emit(json!({"type": "error", "message": message}));
+        problem = Some(message);
     }
     let title = h.meta.lock().unwrap().title.clone();
     let todos = agent.ctx.todos.lock().unwrap().clone();
     let (usage, tps, context) = (agent.usage, agent.last_tps, context_view(&agent));
+    let planned = !agent.chat_mode && agent.ctx.perms.planning();
     agent.sink = noop_sink();
     (agent.inbox, agent.keep) = (None, None);
     drop(agent);
     h.emit(json!({"type": "done", "usage": usage, "tps": tps, "title": title, "todos": todos, "context": context}));
-    result.is_ok() && !h.cancel.load(Ordering::SeqCst)
+    let stopped = h.cancel.load(Ordering::SeqCst);
+    let how = match &problem {
+        _ if stopped => sessions::How::Stopped,
+        Some(_) => sessions::How::Error,
+        None if planned => sessions::How::Plan,
+        None => sessions::How::Done,
+    };
+    (result.is_ok() && !stopped, sessions::End { how, text: problem.unwrap_or(answer), files })
+}
+
+#[derive(Deserialize)]
+struct LiveQuery {
+    /// Go on in this turn, from its event `n`: the `follow` of the chat as it was loaded.
+    turn: Option<String>,
+    #[serde(default)]
+    n: usize,
 }
 
 /// Follow the running turn (from its start), e.g. after the page was reloaded.
-/// When the chat is idle the stream says so and ends.
-async fn live(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -> Response {
+/// When the chat is idle the stream says so and ends. So it does when the turn asked for is
+/// over ("moved"): the chat has changed since it was loaded.
+async fn live(State(st): State<Shared>, UrlPath(id): UrlPath<String>, Query(q): Query<LiveQuery>) -> Response {
     let h = tri!(get_chat(&st, &id).await);
-    match h.subscribe() {
-        Some(rx) => sse(rx),
-        None => {
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-            let _ = tx.send(json!({"type": "idle"}));
-            sse(rx)
-        }
-    }
+    let (stream, none) = match &q.turn {
+        Some(turn) => (h.subscribe(Some((turn, q.n))), "moved"),
+        None => (h.subscribe(None), "idle"),
+    };
+    sse(stream.unwrap_or_else(|| {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let _ = tx.send(Arc::new(json!({"type": none})));
+        rx
+    }))
 }
 
 /// A code fence longer than any run of backticks in `text`.
@@ -2795,6 +3045,7 @@ async fn bulk_chats(State(st): State<Shared>, Json(b): Json<BulkBody>) -> Respon
             let _ = std::fs::remove_dir_all(crate::images::images_dir());
             changes::forget_all();
             crate::checkpoint::forget_all();
+            sessions::recheck();
         }
         Some(flag) => {
             // Loaded chats save their in-memory meta later, so update it too.
@@ -2816,6 +3067,7 @@ async fn bulk_chats(State(st): State<Shared>, Json(b): Json<BulkBody>) -> Respon
                     count += 1;
                 }
             });
+            sessions::recheck();
         }
     }
     Json(json!({"ok": true, "count": count})).into_response()
@@ -2824,6 +3076,64 @@ async fn bulk_chats(State(st): State<Shared>, Json(b): Json<BulkBody>) -> Respon
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Noesys of its own, for tests with chats. Its models are never asked.
+    pub fn state() -> Shared {
+        let cfg: config::Config = toml::from_str(config::SAMPLE_CONFIG).unwrap();
+        let router = Arc::new(Router::from_config(&cfg).unwrap());
+        Arc::new(AppState {
+            config: std::sync::RwLock::new(Arc::new(cfg)),
+            router: Arc::new(std::sync::RwLock::new(router)),
+            cwd: std::env::temp_dir(),
+            explicit_config: None,
+            chats: Default::default(),
+            pending: Default::default(),
+        })
+    }
+
+    #[tokio::test]
+    async fn every_answered_message_is_a_turn_with_an_id_of_its_own() {
+        let like = CreateBody { mode: Some("chat".into()), ..Default::default() };
+        let h = new_chat(&state(), like, "A test".into()).await.unwrap();
+        let follow = |has: fn(&LiveTurn) -> usize| h.now(has).1.map(|v| (v["turn"].as_str().unwrap().to_string(), v["n"].as_u64().unwrap()));
+        let texts = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<Arc<Value>>| {
+            let events = std::iter::from_fn(|| rx.try_recv().ok());
+            events.map(|e| e["text"].as_str().or(e["type"].as_str()).unwrap().to_string()).collect::<Vec<_>>()
+        };
+        assert!(h.subscribe(None).is_none() && follow(|l| l.in_chat).is_none());
+
+        let guard = TurnGuard::new(h.clone());
+        let one = h.begin_turn("one", &[], None, false);
+        let mut page = h.subscribe(None).unwrap();
+        h.emit(json!({"type": "text", "text": "first answer"}));
+        // Not saved yet: whoever loads the chat needs all of it.
+        assert_eq!(follow(|l| l.in_chat), Some((one.clone(), 0)));
+        {
+            let mut agent = h.agent.lock().await;
+            agent.messages = vec![Message::user_text("one"), Message::assistant_text("first answer")];
+            h.persist_reply(&agent).unwrap();
+        }
+        // Saved: the chat has these two, so only the rest is new.
+        for has in [|l: &LiveTurn| l.in_chat, |l: &LiveTurn| l.in_file] {
+            assert_eq!(follow(has), Some((one.clone(), 2)));
+        }
+        h.emit(json!({"type": "done"}));
+        assert_eq!(texts(&mut h.subscribe(Some((&one, 2))).unwrap()), ["done"]);
+        assert_eq!(texts(&mut h.subscribe(None).unwrap()), ["one", "first answer", "done"]);
+
+        // The next message: the page that listens goes on listening.
+        let two = h.begin_turn("two", &[], None, true);
+        assert_ne!(one, two);
+        assert_eq!(follow(|l| l.in_file), Some((two.clone(), 0)));
+        assert_eq!(texts(&mut page), ["one", "first answer", "done", "two"]);
+        assert_eq!(texts(&mut h.subscribe(None).unwrap()), ["two"]);
+        assert!(h.subscribe(Some((&one, 2))).is_none(), "that turn is over");
+        assert!(h.subscribe(Some((&two, 9))).is_none(), "there is no such event");
+        drop(guard);
+        assert!(follow(|l| l.in_chat).is_none() && !h.busy.load(Ordering::SeqCst));
+        assert!(matches!(page.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)), "the stream ends with the reply");
+        h.erase(&h.id);
+    }
 
     fn call(id: &str) -> Message {
         Message { role: Role::Assistant, content: vec![Block::ToolUse { id: id.into(), name: "Read".into(), input: json!({}) }] }

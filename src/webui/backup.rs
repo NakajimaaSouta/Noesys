@@ -18,7 +18,11 @@ struct BackupQuery {
 
 async fn download(Query(q): Query<BackupQuery>) -> Response {
     let secrets = matches!(q.secrets.as_deref(), Some("1" | "true"));
-    match tokio::task::spawn_blocking(move || crate::backup::create(secrets)).await {
+    let pack = move || {
+        crate::activity::flush();
+        crate::backup::create(secrets)
+    };
+    match tokio::task::spawn_blocking(pack).await {
         Ok(Ok((bytes, _))) => {
             let name = format!("noesys-backup-{}.zip", chrono::Local::now().format("%Y-%m-%d-%H%M"));
             (
@@ -46,7 +50,12 @@ async fn upload(State(st): State<Shared>, body: axum::body::Bytes) -> Response {
         h.deleted.store(true, Ordering::SeqCst);
     }
     let data = body.to_vec();
-    let result = tokio::task::spawn_blocking(move || crate::backup::restore(&data)).await;
+    let restore = move || {
+        crate::activity::flush();
+        crate::backup::restore(&data)
+    };
+    let result = tokio::task::spawn_blocking(restore).await;
+    sessions::recheck();
     drop(chats);
     let (sum, safety) = match result {
         Ok(Ok(r)) => r,

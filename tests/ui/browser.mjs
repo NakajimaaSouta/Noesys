@@ -116,6 +116,7 @@ export async function openBrowser(exe, profile, origin, ws) {
 
   return {
     errors,
+    cdp, // for what has no function here
     /// Run a function inside the page and return its (JSON) result.
     run: (fn, ...args) => evaluate(`(${fn})(...${JSON.stringify(args)})`),
     /// Open the app afresh; what it stored in the browser stays unless `clear`.

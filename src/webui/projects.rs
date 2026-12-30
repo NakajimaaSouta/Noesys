@@ -66,7 +66,7 @@ fn projects_dir() -> PathBuf {
     config::home_dir().join("webui").join("projects")
 }
 
-fn project_dir(id: &str) -> PathBuf {
+pub fn project_dir(id: &str) -> PathBuf {
     projects_dir().join(id)
 }
 
@@ -92,7 +92,7 @@ fn valid_file_name(n: &str) -> bool {
         && !n.chars().any(|c| c.is_control() || r#"\/:*?"<>|"#.contains(c))
 }
 
-fn load_or_404(id: &str) -> Result<Project, Response> {
+pub fn load_or_404(id: &str) -> Result<Project, Response> {
     load(id).ok_or_else(|| err(StatusCode::NOT_FOUND, "project not found"))
 }
 
@@ -264,10 +264,17 @@ async fn view(UrlPath(id): UrlPath<String>) -> Response {
 async fn patch(State(st): State<Shared>, UrlPath(id): UrlPath<String>, Json(b): Json<ProjectBody>) -> Response {
     let _g = LOCK.lock().unwrap();
     let mut p = tri!(load_or_404(&id));
+    let folder = p.cwd.clone();
     tri!(apply(&st, &mut p, b));
     p.updated = now_ms();
     if let Err(e) = save(&p) {
         return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    if p.archived {
+        sessions::archived(&id);
+    }
+    if p.cwd != folder {
+        sessions::moved(&id, &folder, &p.cwd);
     }
     Json(p).into_response()
 }
@@ -301,7 +308,7 @@ async fn remove(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -> Respo
     }
     delete_unused_images(images);
     let _g = LOCK.lock().unwrap();
-    if let Err(e) = std::fs::remove_dir_all(project_dir(&id)) {
+    if let Err(e) = sessions::delete_project(&id, || std::fs::remove_dir_all(project_dir(&id))) {
         return err(StatusCode::INTERNAL_SERVER_ERROR, format!("could not delete the project: {e}"));
     }
     // Its tasks stay. If the planner can't be changed now, they show no project all the same.

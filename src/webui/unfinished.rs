@@ -28,14 +28,31 @@ fn new_folder(root: &Path) -> anyhow::Result<(PathBuf, File)> {
     Ok((dir, lock))
 }
 
+/// The name of this program for `runs`: that of its folder, which is made if need be.
+pub fn program() -> Option<String> {
+    let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
+    if own.is_none() {
+        *own = new_folder(&root()).ok();
+    }
+    Some(own.as_ref()?.0.file_name()?.to_str()?.to_string())
+}
+
+/// Does the Noesys of this name still run?
+pub fn runs(program: &str) -> bool {
+    runs_in(&root(), program)
+}
+
+fn runs_in(root: &Path, program: &str) -> bool {
+    valid_id(program) && locked(&root.join(program).with_extension("lock"))
+}
+
+fn locked(lock: &Path) -> bool {
+    File::open(lock).is_ok_and(|f| f.try_lock().is_err())
+}
+
 /// Keep `chat` as it is in the middle of a reply.
 pub fn keep(chat: &ChatFile) -> anyhow::Result<()> {
-    {
-        let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
-        if own.is_none() {
-            *own = Some(new_folder(&root())?);
-        }
-    }
+    program().context("no folder for running replies")?;
     let copy = copy_of(&chat.meta.id).context("no folder for running replies")?;
     config::write_file(&copy, serde_json::to_vec(chat)?)
 }
@@ -72,7 +89,7 @@ fn recover_in(root: &Path) {
     let list = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
     for dir in list(root).into_iter().filter(|p| p.is_dir()) {
         let lock = dir.with_extension("lock");
-        if File::open(&lock).is_ok_and(|f| f.try_lock().is_err()) {
+        if locked(&lock) {
             continue; // it still runs
         }
         let mut left = false;

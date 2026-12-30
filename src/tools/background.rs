@@ -8,7 +8,7 @@
 use super::shell::{self, ProcessTree};
 use super::{clip, ToolCtx, ToolOutput};
 use crate::changes;
-use crate::checkpoint::Checkpoint;
+use crate::journal::Run;
 use anyhow::{anyhow, bail, Result};
 use serde::Serialize;
 use serde_json::Value;
@@ -281,16 +281,25 @@ fn follow(mut pipe: impl AsyncRead + Unpin + Send + 'static, log: &Arc<Mutex<Log
 pub(super) struct Begun {
     command: String,
     at: Instant,
-    pub folder: Option<Arc<Checkpoint>>,
+    pub run: Option<Arc<Run>>,
     /// The reply it belongs to, and what the files looked like that it has changed.
     pub reply: Option<(String, changes::State)>,
 }
 
 impl Begun {
     pub async fn now(ctx: &ToolCtx, command: &str) -> Begun {
-        let folder = ctx.before_command().await;
+        let run = ctx.before_command().await;
         let reply = ctx.changes.lock().unwrap().as_ref().map(|r| (r.id().to_string(), r.state()));
-        Begun { command: command.to_string(), at: Instant::now(), folder, reply }
+        Begun { command: command.to_string(), at: Instant::now(), run, reply }
+    }
+
+    /// What came of starting it. When it didn't start, other chats must not reckon with it
+    /// until the reply ends.
+    pub async fn started<T>(&self, ctx: &ToolCtx, result: Result<T>) -> Result<T> {
+        if result.is_err() {
+            ctx.after_command(self.run.clone()).await;
+        }
+        result
     }
 }
 
@@ -308,8 +317,8 @@ pub async fn start(ctx: &Arc<ToolCtx>, input: &Value) -> Result<ToolOutput> {
         }
     }
     let begun = Begun::now(ctx, cmd).await;
-    let folder = begun.folder.clone();
-    let mut child = shell::spawn(&shell::real_result(&shell::fitted(cmd)), &ctx.cwd, &ctx.config.env)?;
+    let run = begun.run.clone();
+    let mut child = begun.started(ctx, shell::spawn(&shell::real_result(&shell::fitted(cmd)), &ctx.cwd, &ctx.config.env)).await?;
     let tree = ProcessTree::new(child.id());
     let log = Arc::default();
     let pipes = [child.stdout.take().map(|p| follow(p, &log)), child.stderr.take().map(|p| follow(p, &log))];
@@ -323,7 +332,7 @@ pub async fn start(ctx: &Arc<ToolCtx>, input: &Value) -> Result<ToolOutput> {
     }
     // What it did until now. The rest is looked for when it ends; not at the end of the
     // reply, because by then the user can have changed files too.
-    ctx.after_command(folder).await;
+    ctx.after_command(run).await;
     let running = job.runs();
     let (id, out) = ctx.background.add(job);
     Ok(if running {
@@ -340,11 +349,11 @@ pub(super) fn has_room(ctx: &ToolCtx) -> bool {
 
 /// A command that takes longer than the model meant to wait goes on here.
 pub(super) async fn adopt(ctx: &Arc<ToolCtx>, begun: Begun, running: shell::Running) -> ToolOutput {
-    let folder = begun.folder.clone();
+    let run = begun.run.clone();
     let log = Arc::default();
     running.onward(&log);
     let job = watch(ctx, begun, running.tree, running.child, running.pipes.into(), log);
-    ctx.after_command(folder).await;
+    ctx.after_command(run).await;
     let (id, out) = ctx.background.add(job);
     ToolOutput::ok(format!(
         "{}\nIt takes longer than timeout_ms, so it goes on in the background as number {id}. BashOutput with id {id} and wait_ms waits \
@@ -355,7 +364,10 @@ pub(super) async fn adopt(ctx: &Arc<ToolCtx>, begun: Begun, running: shell::Runn
 
 /// Look after a running command until it ends or is stopped.
 fn watch(ctx: &Arc<ToolCtx>, begun: Begun, mut tree: ProcessTree, mut child: Child, pipes: Vec<JoinHandle<()>>, log: Arc<Mutex<Log>>) -> Job {
-    let Begun { command, at, folder, reply } = begun;
+    let Begun { command, at, run, reply } = begun;
+    if let Some(run) = &run {
+        run.goes_on();
+    }
     let (state, ended) = (Arc::new(Mutex::new(State::Running)), Arc::new(Mutex::new(None)));
     let (stop, stopped) = oneshot::channel::<()>();
     let (state_in, ended_in, log_in) = (state.clone(), ended.clone(), log.clone());
@@ -375,6 +387,9 @@ fn watch(ctx: &Arc<ToolCtx>, begun: Begun, mut tree: ProcessTree, mut child: Chi
             }
         };
         *lock(&ended_in) = Some(Instant::now());
+        if let Some(run) = &run {
+            run.over(matches!(end, State::Ended(_)));
+        }
         // The last lines, which often say why.
         let _ = tokio::time::timeout(Duration::from_secs(1), futures_util::future::join_all(pipes)).await;
         // As long as the same reply runs, its changes and what it showed count like those
@@ -382,7 +397,7 @@ fn watch(ctx: &Arc<ToolCtx>, begun: Begun, mut tree: ProcessTree, mut child: Chi
         if let (Some(ctx), Some((reply, before))) = (ctx.upgrade(), reply) {
             let same = |ctx: &ToolCtx| ctx.changes.lock().unwrap().as_ref().is_some_and(|r| r.id() == reply);
             if same(&ctx) {
-                ctx.after_command(folder).await;
+                ctx.after_command(run).await;
             }
             if let (State::Ended(code), true, true) = (end, crate::proof::is_check(&cmd), same(&ctx)) {
                 let printed = lock(&log_in).end(KEEP).0;
@@ -449,7 +464,7 @@ pub async fn output(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_ctx;
+    use super::super::{test_chats, test_ctx, test_end};
     use super::*;
     use serde_json::json;
 
@@ -551,6 +566,57 @@ mod tests {
         slow["timeout_ms"] = 1_000.into();
         let out = shell::bash(&ctx, &slow).await.unwrap();
         assert!(out.is_error && out.content.contains("timed out after 1000 ms and was killed"), "{}", out.content);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_command_that_can_not_start_does_not_count() {
+        let ([a, b], _, dir) = test_chats("bg-failed");
+        let input = json!({"command": "echo \0"});
+        assert!(shell::bash(&a, &input).await.is_err() && start(&a, &input).await.is_err());
+        shell::bash(&b, &json!({"command": "echo x > own.txt"})).await.unwrap();
+        assert_eq!(test_end(&b, &dir), ["created own.txt"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn commands_of_two_chats_in_one_folder() {
+        let ([a, b], ws, dir) = test_chats("bg-two");
+        let put = |name: &str| if cfg!(windows) { format!("Set-Content {name} x") } else { format!("echo x > {name}") };
+        let once = |there: &str, name: &str| {
+            json!({"command": if cfg!(windows) {
+                format!("while (-not (Test-Path {there})) {{ Start-Sleep -Milliseconds 50 }}; {}", put(name))
+            } else {
+                format!("while [ ! -e {there} ]; do sleep 0.05; done; {}", put(name))
+            }})
+        };
+        // a has a server, and b can still answer for what its command does.
+        start(&a, &waiting()).await.unwrap();
+        shell::bash(&b, &json!({"command": put("own.txt")})).await.unwrap();
+        // The server ends by itself, and the reply that started it sees what it did.
+        std::fs::write(ws.join("go"), "").unwrap();
+        until(|| !a.background.list()[0].running).await;
+        assert_eq!(test_end(&a, &dir), ["created go", "created made.txt"]);
+        assert_eq!(test_end(&b, &dir), ["created own.txt"]);
+
+        // Again, but now that reply is over before it: nobody sees what the server wrote,
+        // so a command that ran at its end can't tell what is its own.
+        for f in ["go", "made.txt"] {
+            std::fs::remove_file(ws.join(f)).unwrap();
+        }
+        for ctx in [&a, &b] {
+            *ctx.changes.lock().unwrap() = Some(changes::Recorder::new(&dir.join(&ctx.chat)));
+        }
+        start(&a, &waiting()).await.unwrap();
+        assert_eq!(test_end(&a, &dir), Vec::<String>::new());
+        let input = once("made.txt", "late.txt");
+        let (out, ()) = tokio::join!(shell::bash(&b, &input), async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            std::fs::write(ws.join("go"), "").unwrap();
+            until(|| !a.background.list()[1].running).await;
+        });
+        assert!(!out.unwrap().is_error);
+        assert_eq!(test_end(&b, &dir), ["created go*", "created late.txt*", "created made.txt*"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

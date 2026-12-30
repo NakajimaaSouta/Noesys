@@ -98,6 +98,8 @@ pub struct Action<'a> {
     /// The file or folder a file tool touches, resolved against `cwd`.
     pub path: Option<&'a Path>,
     pub cwd: &'a Path,
+    /// What else the user should know before they decide.
+    pub note: Option<&'a str>,
 }
 
 /// Something the user allowed with "always", for this chat only.
@@ -454,6 +456,10 @@ impl Permissions {
             Some(Guarded::Outside(real)) => Some(format!("Outside the workspace: {}", plain_path(real).display())),
             Some(Guarded::Settings) => Some("This file holds Noesys's permission settings for the project.".to_string()),
         };
+        let note = match (note, a.note) {
+            (Some(n), Some(more)) => Some(format!("{n}\n{more}")),
+            (n, more) => n.or(more.map(str::to_string)),
+        };
         let scope = match &guard {
             None => Some(tool.to_string()),
             Some(Guarded::Outside(real)) => Some(format!("{tool} in {}", plain_path(&grant_folder(tool, real)).display())),
@@ -521,7 +527,7 @@ mod tests {
     use super::*;
 
     fn act<'a>(tool: &'a str, subject: &'a str, path: Option<&'a Path>, cwd: &'a Path) -> Action<'a> {
-        Action { tool, subject, summary: subject, detail: subject, path, cwd }
+        Action { tool, subject, summary: subject, detail: subject, path, cwd, note: None }
     }
 
     fn bash(rule: &str, cmd: &str) -> bool {

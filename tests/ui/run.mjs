@@ -10,8 +10,11 @@ import { findBrowser, openBrowser } from './browser.mjs';
 import { startMock } from './mock.mjs';
 import { pageChecks } from './page-checks.mjs';
 import { client, damageChecks, serverChecks } from './server-checks.mjs';
+import { sessionChecks } from './session-checks.mjs';
+import { workspaceChecks } from './workspace-checks.mjs';
 
 const WINDOWS = 3; // page checks run in this many browsers at once
+const TOGETHER = 6; // server checks at the same time. Many start programs: with all of them at once, the clock decides who passes
 const LIMIT = 30000; // ms per check
 
 const [program = '', filter = ''] = process.argv.slice(2);
@@ -93,10 +96,15 @@ async function check(name, run) {
 const pick = (checks) => Object.entries(checks).filter(([name]) => name.toLowerCase().includes(filter.toLowerCase()));
 
 async function checkServer(mock) {
-  const parallel = pick(serverChecks), serial = pick(damageChecks);
+  const parallel = pick({ ...serverChecks, ...sessionChecks }), serial = pick(damageChecks);
   if (!parallel.length && !serial.length) return;
   const t = await startNoesys('server', mock);
-  await Promise.all(parallel.map(([name, f]) => check(name, () => f(t))));
+  await Promise.all(Array.from({ length: TOGETHER }, async () => {
+    for (let next; (next = parallel.shift());) {
+      const [name, f] = next;
+      await check(name, () => f(t));
+    }
+  }));
   for (const [name, f] of serial) await check(name, () => f(t));
 }
 
@@ -121,7 +129,7 @@ let broken;
 try {
   const mock = await startMock();
   cleanups.push(() => mock.close());
-  const queue = pick(pageChecks);
+  const queue = pick({ ...pageChecks, ...workspaceChecks });
   const browser = queue.length ? findBrowser() : null;
   const windows = Array.from({ length: Math.min(WINDOWS, queue.length) }, (_, i) => checkPage(i + 1, queue, browser, mock));
   const results = await Promise.allSettled([checkServer(mock), ...windows]);

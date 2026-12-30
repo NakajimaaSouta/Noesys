@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { docx, lockedPdf, page as pageOf, pdf } from './documents.mjs';
 import { LIMIT, NO_CREDIT } from './mock.mjs';
+import { once, put, steps, there } from './server-checks.mjs';
 
 const { deepEqual, equal, ok, match } = assert;
 
@@ -663,6 +664,20 @@ export const pageChecks = {
     equal(r.busy, false);
   },
 
+  async 'A Stop that is faster than its message stops the reply too'({ page }) {
+    const r = await page.run(async () => {
+      await T.open(await T.chat('earlier'));
+      T.rules.push([/\/send$/, { delay: 500 }]);
+      const turn = send('#slow 60');
+      await T.until(() => !$('#stop').hidden, 'the button');
+      $('#stop').click();
+      await turn;
+      return { text: T.thread(), busy: S.busy };
+    });
+    match(r.text, /stopped|interrupted/i);
+    ok(!/w59/.test(r.text) && !r.busy, r.text);
+  },
+
   async 'A retried reply does not repeat its text'({ page }) {
     const repeated = await page.run(async () => {
       let seen = false;
@@ -716,7 +731,7 @@ export const pageChecks = {
       let breaks = 2;
       window.fetch = async (url, o) => {
         const res = await real(url, o);
-        if (!breaks || !/\/(send|live)$/.test(url)) return res;
+        if (!breaks || !/\/(send|live)(\?|$)/.test(url)) return res;
         breaks--;
         const reader = res.body.getReader();
         const lost = T.sleep(400).then(() => { throw new TypeError('network error'); });
@@ -1274,6 +1289,35 @@ export const pageChecks = {
     equal(fs.readFileSync(file, 'utf8'), 'hello');
   },
 
+  async 'A file with the work of another chat in it is marked, and Revert leaves it alone'({ page, api, ws }) {
+    const cwd = path.join(path.dirname(ws), 'projects', 'both');
+    fs.mkdirSync(cwd, { recursive: true });
+    const [a, b] = await Promise.all([1, 2].map(() => api.chat({ cwd, permission_mode: 'bypass' })));
+    const edit = (old_string, new_string) => [['Read', { file_path: 'both.txt' }], ['Edit', { file_path: 'both.txt', old_string, new_string }]];
+    const turn = api.turn(a, steps([['Write', { file_path: 'both.txt', content: 'one\n' }], ['Bash', { command: put('began.txt') + '; ' + once('go.txt', put('own.txt')) }], ...edit('one', 'one, two')], 'Done.'));
+    await there(path.join(cwd, 'began.txt'));
+    await api.turn(b, steps([...edit('one\n', 'one\nof b\n'), ['Write', { file_path: 'go.txt', content: '' }]], 'Done.'));
+    await turn;
+    const r = await page.run(async (id) => {
+      await T.open(id);
+      await T.until(() => $('.ch-shared'), 'the mark');
+      const mark = [$('.ch-shared').innerText.trim(), $('.ch-shared').title];
+      T.button('.changes', 'Revert').click();
+      await T.until(() => $('.rv-file'), 'the dialog');
+      const dialog = [...document.querySelectorAll('.rv-file')].map((f) => [f.querySelector('.rv-path').textContent, f.classList.contains('skipped'), f.querySelector('.rv-what').textContent]);
+      T.button('.modal', 'Revert').click();
+      await T.until(() => /Reverted/.test($('.changes').innerText), 'the revert');
+      return { mark, dialog, after: $('.changes').innerText, told: $('#toast').textContent };
+    }, a);
+    deepEqual(r.mark, ['1 shared', 'Another chat may have changed this too, so Revert leaves it alone:\nboth.txt']);
+    deepEqual(r.dialog[0], ['both.txt', true, 'another chat may have changed it too, left as it is']);
+    deepEqual(r.dialog.slice(1).map(([name, skipped]) => [name, skipped]), [['began.txt', false], ['own.txt', false]]);
+    match(r.after, /Reverted 2 of 3 files/);
+    match(r.told, /Reverted 2 files, left 1 as it is/);
+    deepEqual(fs.readdirSync(cwd).sort(), ['both.txt', 'go.txt']);
+    equal(fs.readFileSync(path.join(cwd, 'both.txt'), 'utf8'), 'one, two\nof b\n');
+  },
+
   async 'Prove it from the page'({ page, ws }) {
     const cwd = path.join(ws, 'proof-page');
     fs.mkdirSync(cwd);
@@ -1326,7 +1370,7 @@ export const pageChecks = {
       answer = { path: b };
       $('#panel [data-k="folder"]').click();
       await T.until(() => S.chat.cwd === b, 'the folder of the chat');
-      await saving;
+      await main.saved();
       const saved = (await api('/api/chats/' + id)).meta.cwd === b;
       // A choice that comes after the chat was left changes nothing.
       let done;
@@ -1639,6 +1683,31 @@ export const pageChecks = {
       return !!$('.gen-img');
     });
     equal(shown, true);
+  },
+
+  async 'Stop ends a picture, also after a reload'({ page }) {
+    const r = await page.run(async () => {
+      await T.open(await T.chat('x'));
+      const made = generateImage('#imgslow a cat', null, '#imgslow a cat');
+      await T.until(() => !$('#stop').hidden, 'the Stop button', 1500);
+      await T.sleep(100);
+      $('#stop').click();
+      await made;
+      const shown = [$('.error-box').innerText.trim(), !!$('.gen-img'), S.busy, $('#input').value];
+      generateImage('#imgslow a dog');
+      await T.sleep(300);
+      return { shown, id: S.chat.id };
+    });
+    deepEqual(r.shown, ['Stopped.', false, false, '#imgslow a cat']);
+    await page.load('#/c/' + r.id);
+    const after = await page.run(async () => {
+      await T.until(() => S.busy && !$('#stop').hidden, 'the Stop button after a reload', 1500);
+      $('#stop').click();
+      await T.until(() => !S.busy, 'the end');
+      await T.sleep(300);
+      return { picture: !!$('.gen-img'), items: S.items.length };
+    });
+    deepEqual(after, { picture: false, items: 2 }); // the chat with its first message
   },
 
   // ---- Settings and stored state

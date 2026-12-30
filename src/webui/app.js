@@ -52,6 +52,13 @@ const ICON = {
   file: '<svg viewBox="0 0 24 24"><path d="M14 3H6v18h12V7zM14 3v4h4"/></svg>',
   gear: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1 7 17M17 7l2.1-2.1"/></svg>',
   layout: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M9 9v11"/></svg>',
+  expand: '<svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>',
+  shrink: '<svg viewBox="0 0 24 24"><rect x="4" y="8" width="12" height="12" rx="2"/><path d="M8 8V6a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2"/></svg>',
+  windows: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="10" height="16" rx="2"/><rect x="16" y="4" width="5" height="7" rx="1.5"/><rect x="16" y="14" width="5" height="6" rx="1.5"/></svg>',
+  bang: '<svg viewBox="0 0 24 24"><path d="M12 5v8M12 18.5v.1"/></svg>',
+  warn: '<svg viewBox="0 0 24 24"><path d="M12 4 2.8 19.5h18.4zM12 10v4.2M12 16.9v.1"/></svg>',
+  sound: '<svg viewBox="0 0 24 24"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5zM15.5 9a4.2 4.2 0 0 1 0 6M18.3 6.5a8 8 0 0 1 0 11"/></svg>',
+  mute: '<svg viewBox="0 0 24 24"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5zM16 9.5l5 5M21 9.5l-5 5"/></svg>',
   cloud: '<svg viewBox="0 0 24 24"><path d="M7 18a4.5 4.5 0 0 1-.6-9 6 6 0 0 1 11.5 1.5A3.8 3.8 0 0 1 17.5 18z"/></svg>',
   cube: '<svg viewBox="0 0 24 24"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9zM12 12l8-4.5M12 12v9M12 12 4 7.5"/></svg>',
   chat: '<svg viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4z"/></svg>',
@@ -111,6 +118,7 @@ const S = {
   attachments: [], // {name, text}, with `reading` while the server reads a document
   token: localStorage.getItem('noesys.token') || '',
   search: '',
+  panelParts: { agents: true }, // which parts of the side panel are unfolded
   workspace: null, // active workspace card: { key, path, name, display, git_branch, exists }
   ui: {}, // Settings dialog preferences; filled from UI_DEFAULTS + /api/ui-settings at boot
 };
@@ -219,14 +227,29 @@ function menu(anchor, entries, { cls = '', above = false } = {}) {
   const items = entries.map((e) => {
     if (e.sep) return h('div', { class: 'sep' });
     if (e.heading) return h('div', { class: 'menu-label' }, e.heading);
+    if (e.el) return e.el;
     return h('button', { class: e.danger ? 'danger' : '', role: 'menuitem',
       html: (e.icon || '') + `<span>${esc(e.label)}${e.sub ? `<span class="sub">${esc(e.sub)}</span>` : ''}</span>` + (e.checked ? `<span class="tick">${ICON.check}</span>` : ''),
       onclick: () => { closeMenu(); e.run(); } });
   });
-  return popup(anchor, h('div', { class: 'menu ' + cls, role: 'menu' }, items), above);
+  const keys = anchor.matches(':focus-visible'); // opened with the keyboard, it takes the keyboard
+  const el = popup(anchor, h('div', { class: 'menu ' + cls, role: 'menu', onkeydown: (e) => menuKeys(e, el, anchor) }, items), above);
+  if (keys) el.querySelector('button')?.focus();
+  return el;
+}
+
+/// The arrows go through a menu; Esc and Tab lead back to where it was opened.
+function menuKeys(e, el, anchor) {
+  const all = [...el.querySelectorAll('button:not(:disabled)')], k = all.indexOf(document.activeElement);
+  const to = { ArrowDown: (k + 1) % all.length, ArrowUp: (k - 1 + all.length) % all.length, Home: 0, End: all.length - 1 }[e.key];
+  if (e.altKey || e.ctrlKey || e.metaKey || !['BUTTON', 'BODY'].includes(document.activeElement.tagName)) return;
+  if (all[to]) { e.preventDefault(); e.stopPropagation(); all[to].focus(); }
+  else if (e.key === 'Escape' || e.key === 'Tab') { e.stopPropagation(); closeMenu(); anchor.focus(); }
 }
 
 function closeMenu() { $('#menu-root').innerHTML = ''; }
+
+const menuOpen = () => !!$('#menu-root').firstChild;
 
 /// Show `el` next to `anchor` (below it, or above when there is no room or `above`).
 function popup(anchor, el, above = false) {
@@ -470,6 +493,7 @@ function chatMenu(anchor, c) {
     } },
     { label: c.pinned ? 'Unpin' : 'Pin', icon: ICON.pin, run: () => patchChat(c.id, { pinned: !c.pinned }) },
     { label: c.project ? 'Move to another project' : 'Add to project', icon: ICON.folder, run: () => moveToProject(c) },
+    c.project && !c.archived && !wkSession(c.id) ? { label: 'Open as a session', sub: 'Side by side with others of its project', icon: ICON.windows, run: () => wkTakeIn(c) } : null,
     { label: 'Duplicate', icon: ICON.copy, run: () => branchChat(c) },
     { label: 'Export as Markdown', icon: ICON.down, run: () => exportChat(c.id) },
     S.view === 'chat' && S.chat && S.chat.id === c.id && S.items.length > 2
@@ -504,13 +528,14 @@ function renderSidebar() {
   for (const c of S.chats) {
     const g = c.pinned ? 'Pinned' : groupLabel(c.updated);
     if (g !== lastGroup) { nav.append(h('div', { class: 'group-label' }, g)); lastGroup = g; }
-    const busy = S.busy && S.chat && S.chat.id === c.id;
+    const session = wkSession(c.id), here = S.view === 'workspace' && session; // a click goes to its window
+    const busy = (S.busy && S.chat && S.chat.id === c.id) || (session && session.status === 'running');
     const pin = h('button', { type: 'button', class: 'icon-btn pin-btn' + (c.pinned ? ' on' : ''), title: c.pinned ? 'Unpin' : 'Pin to top',
       'aria-label': c.pinned ? 'Unpin chat' : 'Pin chat', 'aria-pressed': String(!!c.pinned), html: ICON.pin,
       onclick: (e) => { e.preventDefault(); e.stopPropagation(); patchChat(c.id, { pinned: !c.pinned }); } });
     const more = h('button', { class: 'icon-btn more', html: ICON.more, title: 'Options', 'aria-label': 'Chat options',
       onclick: (e) => { e.preventDefault(); e.stopPropagation(); chatMenu(e.currentTarget, c); } });
-    nav.append(h('a', { class: 'chat-item' + (S.chat && S.chat.id === c.id ? ' active' : ''), href: '#/c/' + c.id, title: c.title },
+    nav.append(h('a', { class: 'chat-item' + ((here ? wkNow.active : S.chat && S.chat.id) === c.id ? ' active' : ''), href: here ? `#/w/${WK.id}/${c.id}` : '#/c/' + c.id, title: c.title, 'data-chat': c.id },
       h('span', { class: 't' }, c.title),
       c.project ? h('span', { class: 'proj-tag', title: 'In project ' + projectName(c.project), html: ICON.folder }) : null,
       busy ? h('span', { class: 'busy-dot' }) : null,
@@ -518,43 +543,6 @@ function renderSidebar() {
       more));
   }
 }
-
-/// `isLast`: false while a later change to the same chat is still to be sent.
-async function patchChat(id, body, isLast = () => true) {
-  try {
-    const meta = await api('/api/chats/' + id, { method: 'PATCH', body });
-    if (S.chat && S.chat.id === id && isLast()) { S.chat = meta; renderHeader(); }
-    await loadChats();
-    return meta;
-  } catch (e) {
-    toast(e.message, true);
-    if (e.status === 404) loadChats(); // deleted in another tab: don't keep listing it
-    return null;
-  }
-}
-
-/// Copy a chat into a new one and open that: up to and including the message at
-/// `index`, or all of it.
-let branching = false;
-async function branchChat(c, index = null) {
-  if (branching) return; // a double click makes one copy
-  branching = true;
-  const nav = S.nav;
-  try {
-    await saving; // the chat's last settings count for the copy
-    const meta = await api(`/api/chats/${c.id}/branch`, { method: 'POST', body: { index } });
-    if (nav === S.nav) location.hash = '#/c/' + meta.id; // else the user went on to another view
-    const now = PERM_MODES.find(([mode]) => mode === meta.permission_mode);
-    toast((index == null ? 'Chat duplicated' : 'Branched into a new chat')
-      + (c.permission_mode === 'bypass' && meta.permission_mode !== 'bypass' && now ? `. It starts with "${now[1]}"` : ''));
-    await loadChats();
-  } catch (e) { toast(e.message, true); }
-  branching = false;
-}
-
-/// The button under a message that is saved and not being answered.
-const branchButton = (item) => (item.index != null && !S.busy && S.chat
-  ? h('button', { title: 'Branch from here', 'aria-label': 'Branch from here', html: ICON.branch, onclick: () => branchChat(S.chat, item.index) }) : null);
 
 async function deleteChat(c) {
   if (!(await confirm2('Delete chat?', `"${c.title}" will be deleted permanently.`))) return;
@@ -583,10 +571,6 @@ function saveAs(blob, name) {
 
 // ------------------------------------------------------------------ header
 
-function current() {
-  return S.chat || S.draft;
-}
-
 const PERM_MODES = [
   ['plan', 'Plan first', 'Only reads, and writes a plan. You start the work'],
   ['ask', 'Ask before changes', 'Asks before editing files or running commands'],
@@ -598,60 +582,7 @@ const baseName = (p) => String(p || '').replace(/[\\/]+$/, '').split(/[\\/]/).po
 
 // ------------------------------------------------------------------ active workspace card
 
-function workspaceCwd() {
-  return current().cwd || (S.info && S.info.cwd) || '';
-}
-
 const localDisplay = (p) => String(p || '').replace(/\\/g, '/');
-
-async function refreshWorkspace(path) {
-  const key = path || '';
-  if (!key) { S.workspace = null; renderWorkspace(); return; }
-  const known = S.workspace && S.workspace.key === key;
-  // Asked again now and then: the agent may have switched the git branch.
-  if (known && (S.workspace.pending || Date.now() - S.workspace.at < 5000)) { renderWorkspace(); return; }
-  S.workspace = known ? { ...S.workspace, pending: true }
-    : { key, path: key, name: baseName(key) || key, display: localDisplay(key), git_branch: null, exists: true, pending: true };
-  renderWorkspace();
-  S.workspaceReq = (S.workspaceReq || 0) + 1;
-  const req = S.workspaceReq;
-  try {
-    const info = await api('/api/workspace?path=' + encodeURIComponent(key));
-    if (req !== S.workspaceReq) return;
-    S.workspace = { ...info, key, pending: false, at: Date.now() };
-  } catch {
-    if (req !== S.workspaceReq) return;
-    S.workspace = { ...(S.workspace || { key }), pending: false, at: Date.now() };
-  }
-  renderWorkspace();
-}
-
-function renderWorkspace() {
-  renderPanel();
-  const el = $('#ws-card');
-  if (!el) return;
-  const cwd = workspaceCwd();
-  const w = S.workspace && S.workspace.key === cwd ? S.workspace : null;
-  const name = (w && w.name) || baseName(cwd) || 'Working folder';
-  const path = (w && w.path) || cwd;
-  const sub = w && w.git_branch
-    ? h('span', { class: 'ws-branch', title: 'Git branch: ' + w.git_branch },
-        h('span', { class: 'ws-branch-ic', html: ICON.branch }),
-        h('span', { class: 'ws-branch-t' }, w.git_branch))
-    : h('span', { class: 'ws-path', title: path }, (w && w.display) || localDisplay(path) || 'No folder selected');
-  el.innerHTML = '';
-  el.classList.toggle('ws-missing', !!(w && w.exists === false));
-  el.title = path ? 'Active workspace: ' + path : 'Active workspace';
-  el.append(
-    h('button', { type: 'button', class: 'ws-main', title: 'Change working folder', onclick: () => chooseWorkspace() },
-      h('span', { class: 'ws-ic', html: ICON.folder }),
-      h('span', { class: 'ws-info' },
-        h('span', { class: 'ws-cap' }, 'Workspace'),
-        h('span', { class: 'ws-name' }, name),
-        h('span', { class: 'ws-sub' }, sub))),
-    h('button', { type: 'button', class: 'ws-switch', title: 'Switch workspace folder', 'aria-label': 'Switch workspace folder', html: ICON.swap,
-      onclick: (e) => { e.stopPropagation(); chooseWorkspace(); } }));
-}
 
 /// Choose a folder in the system's own window; null when cancelled.
 async function pickFolder(start) {
@@ -671,17 +602,6 @@ function folderField(input) {
   } }, 'Browse…'));
 }
 
-async function chooseWorkspace() {
-  const id = S.chat && S.chat.id, nav = S.nav;
-  // From another computer the picker would open on the wrong screen: type the path.
-  const v = S.info && S.info.folder_picker ? await pickFolder(workspaceCwd())
-    : await prompt2('Working folder', 'Folder path', workspaceCwd(), 'The agent reads, edits and runs commands in this folder.');
-  if (!v || !v.trim() || id !== (S.chat && S.chat.id) || nav !== S.nav) return; // meant for the chat it was opened from
-  const next = v.trim();
-  if (S.chat) await setField('cwd', next);
-  else { S.draft.cwd = next; renderHeader(); renderThread(); }
-}
-
 // ------------------------------------------------------------------ side panel
 
 /// The panel on the right, as in Claude Desktop: where the chat works, how full
@@ -695,186 +615,29 @@ function showPanel(on, remember = true) {
   const atBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 120;
   document.body.classList.toggle('panel-open', on);
   if (remember && PANEL_WIDE.matches) localStorage.setItem('noesys.panel', on ? '1' : '0');
-  renderPanel();
-  if (on) { loadConnectors(); loadDiff(); loadCommands(); }
+  fillPanel();
   if (atBottom && !isPage(S.view)) scrollBottom();
 }
 
-/// What the chat's replies changed on disk, all together.
-async function loadDiff() {
-  const id = S.chat && S.chat.id;
-  if (!id || !panelOpen()) return;
-  const req = S.diffReq = (S.diffReq || 0) + 1;
-  try {
-    const { files } = await api(`/api/chats/${id}/diff`);
-    if (req === S.diffReq) S.diff = { id, files };
-  } catch { return; } // what is shown stays
-  renderPanel();
-}
-
-/// The commands that the agent started and left running: servers, watchers, long builds.
-/// Looked at again and again while one runs and the panel is open.
-let commandsTimer;
-async function loadCommands() {
-  clearTimeout(commandsTimer);
-  const id = S.chat && S.chat.id;
-  if (!id || !panelOpen()) return;
-  const req = S.commandsReq = (S.commandsReq || 0) + 1;
-  let list;
-  try { list = (await api(`/api/chats/${id}/background`)).commands; } catch { return; } // what is shown stays
-  if (req === S.commandsReq) showCommands(id, list);
-}
-
-function showCommands(id, list) {
-  const shown = (v) => JSON.stringify(v && [v.id, v.list.map((c) => [c.id, commandState(c)])]);
-  const was = shown(S.commands);
-  S.commands = { id, list };
-  if (shown(S.commands) !== was) renderPanel();
-  if (S.commandShown) S.commandShown();
-  clearTimeout(commandsTimer);
-  if (list.some((c) => c.running)) commandsTimer = setTimeout(loadCommands, 3000);
-}
-
-const commandList = () => (S.commands && S.chat && S.commands.id === S.chat.id ? S.commands.list : []);
 const commandTime = (s) => (s < 60 ? 'less than a minute' : s < 7200 ? plural(Math.floor(s / 60), 'minute') : plural(Math.floor(s / 3600), 'hour'));
 
 /// The dot of a command and what is said about it.
 const commandState = (c) => (c.running ? ['ready', `Running for ${commandTime(c.seconds)}`]
   : c.code == null ? ['', 'Stopped'] : c.code === 0 ? ['', 'Finished'] : ['error', `Failed with exit code ${c.code}`]);
 
-async function stopCommand(n) {
-  const id = S.chat.id;
-  try {
-    const { commands } = await api(`/api/chats/${id}/background/${n}/stop`, { method: 'POST' });
-    if (S.chat && S.chat.id === id) showCommands(id, commands);
-  } catch (e) { toast(e.message, true); loadCommands(); }
-}
-
-/// What a background command printed. Follows it as long as the dialog is open.
-function commandDialog(n) {
-  const state = h('p', { class: 'small muted', style: 'margin:0 0 10px' }), out = h('pre', { class: 'cmd-out' });
-  const stop = h('button', { type: 'button', class: 'btn danger', onclick: async () => { stop.disabled = true; await stopCommand(n); } }, 'Stop');
-  const show = () => {
-    const c = commandList().find((x) => x.id === n);
-    if (!c) return;
-    const end = out.scrollHeight - out.scrollTop - out.clientHeight < 40;
-    state.textContent = commandState(c)[1];
-    stop.hidden = !c.running;
-    if (out.textContent !== c.output) out.textContent = c.output || '';
-    if (end) out.scrollTop = out.scrollHeight;
-  };
-  const m = modal('Background command', h('div', {}, h('pre', { class: 'cmd-line' }, commandList().find((c) => c.id === n).command), state, out,
-    h('div', { style: 'display:flex;justify-content:flex-end;margin-top:12px' }, stop)), { onclose: () => { S.commandShown = null; } });
-  m.el.classList.add('cmd-modal');
-  S.commandShown = show;
-  show();
-}
-
-let connectorTimer;
-async function loadConnectors() {
-  clearTimeout(connectorTimer);
-  if (!panelOpen()) return;
-  try { S.mcp = (await api('/api/mcp')).servers; } catch { return; }
-  renderPanel();
-  if (S.mcp.some((s) => s.status === 'connecting')) connectorTimer = setTimeout(loadConnectors, 1500);
-}
-
 const plusMinus = (f) => [h('span', { class: 'pl-add' }, '+' + f.added), ' ', h('span', { class: 'pl-del' }, '−' + f.removed)];
 
-function renderPanel() {
-  const shown = panelOpen() && S.view === 'chat';
-  const panel = $('#panel'), btn = $('#panel-btn');
-  $('#main').classList.toggle('has-panel', shown);
-  btn.hidden = S.view !== 'chat';
-  btn.classList.toggle('on', shown);
-  btn.setAttribute('aria-expanded', String(shown));
-  panel.hidden = !shown;
-  if (!shown) { panel.innerHTML = ''; return; }
-
-  const focused = panel.contains(document.activeElement) ? document.activeElement.dataset.k : null;
-  const c = current(), agent = c.mode !== 'chat';
-  const open = S.panelParts = S.panelParts || { agents: true };
-  const row = (k, icon, label, { sub, right, title, run } = {}) =>
-    h(run ? 'button' : 'div', { class: 'pl-row', 'data-k': k, title: title || null, onclick: run || null, ...(run ? { type: 'button' } : {}) },
-      h('span', { class: 'pl-ic', html: ICON[icon] }), h('span', { class: 'pl-t' }, label, sub ? h('span', { class: 'pl-sub' }, ' · ' + sub) : null),
-      right ? h('span', { class: 'pl-r' }, right) : null);
-  const part = (title, ...kids) => h('section', { class: 'pl-part' }, h('h3', {}, title), ...kids);
-  // A part that opens: its heading shows the short version.
-  const folded = (k, title, right, ...kids) => h('section', { class: 'pl-part' },
-    h('button', { type: 'button', class: 'pl-head' + (open[k] ? ' open' : ''), 'data-k': k, 'aria-expanded': String(!!open[k]), onclick: () => { open[k] = !open[k]; renderPanel(); } },
-      h('h3', {}, title), h('span', { class: 'pl-chev', html: ICON.chev }), h('span', { class: 'pl-r' }, right)),
-    open[k] ? h('div', { class: 'pl-body' }, ...kids) : null);
-
-  // Environment
-  const cwd = workspaceCwd(), w = S.workspace && S.workspace.key === cwd ? S.workspace : {};
-  const path = w.path || cwd, name = w.name || baseName(cwd);
-  const parent = path.replace(/[\\/]+$/, '').slice(0, -name.length).replace(/(.)[\\/]$/, '$1');
-  const project = S.chat ? S.chat.project : S.draft.project;
-  const own = w.instructions || [];
-  const env = part('Environment',
-    row('local', 'laptop', 'Local', { title: 'Noesys works on this computer' }),
-    project ? row('project', 'book', projectName(project), { title: 'Open the project', run: () => { location.hash = '#/p/' + project; } }) : null,
-    agent ? row('folder', 'folder', name || 'Working folder', { sub: parent, title: `${path}\nClick to change the working folder`, run: chooseWorkspace }) : null,
-    agent && w.git_branch ? row('branch', 'branch', w.git_branch, { title: 'Git branch' }) : null,
-    agent ? row('instructions', 'note', 'Instructions', { right: own.length ? (own.length === 1 ? baseName(own[0]) : plural(own.length, 'file')) : 'Add',
-      title: own.length ? 'The agent follows:\n' + own.join('\n') : 'Tell the agent what to know and follow in this folder', run: editFolderInstructions }) : null,
-    row('memory', 'brain', 'Memory', { title: 'What Noesys remembers about you', run: () => openSettings('personalization') }));
-
-  // Context
-  const ctx = S.context;
-  const pct = ctx && ctx.window ? Math.min(100, Math.round((ctx.used / ctx.window) * 100)) : 0;
-  const known = !!ctx || !S.chat;
-  const u = S.usage || {};
-  const context = folded('context', 'Context',
-    [known ? pct + '%' : '–', h('span', { class: 'pl-bar' + (pct > 85 ? ' hi' : '') }, h('i', { style: `width:${pct}%` }))],
-    h('div', { class: 'pl-kv' },
-      h('span', {}, 'In use'), h('b', {}, ctx ? `${fmtN(ctx.used)} of ${fmtN(ctx.window)} tokens` : S.chat ? 'Known after the reply' : 'Nothing yet'),
-      h('span', {}, 'Sent in total'), h('b', {}, `${fmtN(u.input_tokens)} tokens`),
-      h('span', {}, 'Received'), h('b', {}, `${fmtN(u.output_tokens)} tokens`)),
-    S.chat && S.items.length > 2 ? h('button', { type: 'button', class: 'btn pl-btn', 'data-k': 'compact', disabled: S.busy, title: 'Summarise the chat to free up context', onclick: () => compactChat(S.chat) }, 'Compact') : null);
-
-  // Connectors
-  const servers = S.mcp || [];
-  const ready = servers.filter((s) => s.status === 'ready').length, broken = servers.filter((s) => s.status === 'error').length;
-  const manage = () => openSettings('mcp');
-  const connectors = !agent ? null : folded('connectors', 'Connectors', servers.length ? `${ready} connected${broken ? ` · ${broken} failed` : ''}` : 'None',
-    ...servers.map((s) => h('div', { class: 'pl-conn', title: s.error || (s.status === 'ready' ? plural(s.tools.filter((t) => t.enabled).length, 'tool') : '') },
-      h('span', { class: 'mcp-status ' + s.status }, h('i')), h('span', { class: 'pl-t' }, s.name),
-      Object.assign(toggle(!s.config.disabled, async (on) => {
-        try { S.mcp = (await api('/api/mcp/servers/' + encodeURIComponent(s.name), { method: 'PUT', body: { config: { ...s.config, disabled: !on } } })).servers; } catch (e) { toast(e.message, true); return false; }
-        renderPanel();
-        loadConnectors();
-        return true;
-      }), { ariaLabel: s.name }))),
-    h('button', { type: 'button', class: 'btn pl-btn', 'data-k': 'manage', onclick: manage }, servers.length ? 'Manage' : 'Add a connector'));
-
-  // Background commands
-  const commands = commandList();
-  const background = !commands.length ? null : part('Background commands', ...commands.map((c) => h('div', { class: 'pl-conn pl-cmd' },
-    h('button', { type: 'button', class: 'pl-agent', 'data-k': 'cmd:' + c.id, title: `${c.command}\n\n${commandState(c)[1]}\nClick to see what it printed`, onclick: () => commandDialog(c.id) },
-      h('span', { class: 'mcp-status ' + commandState(c)[0] }, h('i')), h('span', { class: 'pl-t' }, c.command.trim().split('\n')[0])),
-    c.running ? h('button', { type: 'button', class: 'link-btn', 'data-k': 'stop:' + c.id, onclick: (e) => { e.currentTarget.disabled = true; stopCommand(c.id); } }, 'Stop')
-      : h('span', { class: 'pl-r' }, c.code == null ? 'stopped' : c.code === 0 ? 'finished' : 'failed'))));
-
-  // Outputs and changes
-  const files = S.diff && S.chat && S.diff.id === S.chat.id ? S.diff.files : [];
-  const made = files.filter((f) => f.kind === 'created' && f.exists);
-  const sum = files.reduce((a, f) => ({ added: a.added + f.added, removed: a.removed + f.removed }), { added: 0, removed: 0 });
-  panel.replaceChildren(...[env, agent ? agentsPart(folded, row) : null, context, connectors, background,
-    made.length ? part('Outputs', ...made.map((f) => row('out:' + f.path, 'code', baseName(f.path), { title: f.path, run: () => viewOutput(f) }))) : null,
-    files.length ? part('Changes', row('changes', 'diff', plusMinus(sum), { right: plural(files.length, 'file'), title: 'Show what this chat changed', run: () => diffDialog(files) })) : null].filter(Boolean));
-  if (focused) panel.querySelector(`[data-k="${CSS.escape(focused)}"]`)?.focus();
-}
+/// What was changed in a file, line by line.
+const diffLines = (f) => h('pre', { class: 'df-lines' }, f.diff.split('\n').map((l) =>
+  h('span', { class: { '+': 'add', '-': 'del', '@': 'at' }[l[0]] || '' }, l || ' ')));
 
 /// Everything the chat changed, file by file.
 function diffDialog(files) {
-  const lines = (f) => h('pre', { class: 'df-lines' }, f.diff.split('\n').map((l) =>
-    h('span', { class: { '+': 'add', '-': 'del', '@': 'at' }[l[0]] || '' }, l[0] === '@' ? l : l || ' ')));
   const file = (f) => {
     const d = h('details', { class: 'df-file' }, h('summary', {},
       h('span', { class: 'pl-chev', html: ICON.chev }), h('span', { class: 'df-path', title: f.path }, f.path),
       f.kind === 'edited' ? null : h('span', { class: 'badge' }, f.kind), h('span', { class: 'df-n' }, ...plusMinus(f))));
-    const fill = () => { if (d.open && d.children.length < 2) d.append(f.note ? h('p', { class: 'df-note' }, f.note) : lines(f)); };
+    const fill = () => { if (d.open && d.children.length < 2) d.append(f.note ? h('p', { class: 'df-note' }, f.note) : diffLines(f)); };
     d.addEventListener('toggle', fill);
     d.open = files.length <= 5;
     fill();
@@ -896,176 +659,7 @@ function viewOutput(f) {
     cut ? h('p', { class: 'df-note' }, 'This file is long: the rest is not shown.') : null)).el.classList.add('diff-modal');
 }
 
-/// Edit the instruction file of the working folder.
-async function editFolderInstructions() {
-  const cwd = workspaceCwd();
-  let v;
-  try { v = await api('/api/instructions?path=' + encodeURIComponent(cwd)); } catch (e) { toast(e.message, true); return; }
-  const ta = h('textarea', { class: 'st-textarea', rows: '14', spellcheck: 'false', 'aria-label': 'Instructions', placeholder: 'e.g. "Run npm test after every change. Use TypeScript. Never edit the files in dist."' }, v.text || '');
-  const m = modal('Instructions for this folder', h('div', {},
-    h('p', { class: 'small muted', style: 'margin:0 0 10px' }, 'The agent reads them with every message. ' + (v.text == null ? 'They will be saved in a new file: ' : 'They are in ') + v.path),
-    ta,
-    v.others.length ? h('p', { class: 'small muted' }, 'These also apply: ' + v.others.join(', ')) : null,
-    h('div', { class: 'modal-actions' },
-      h('button', { class: 'btn', onclick: () => m.close() }, 'Cancel'),
-      h('button', { class: 'btn primary', onclick: async () => {
-        try { await api('/api/instructions', { method: 'PUT', body: { path: cwd, text: ta.value, was: v.text } }); } catch (e) { toast(e.message, true); return; }
-        m.close();
-        toast('Instructions saved');
-        if (S.workspace) S.workspace.at = 0;
-        refreshWorkspace(workspaceCwd());
-      } }, 'Save'))));
-  setTimeout(() => ta.focus(), 30);
-}
-
 // ------------------------------------------------------------------ status strip
-
-function activeProvider() {
-  const id = current().model || '';
-  if (!id) return 'No model';
-  const m = S.models.find((x) => x.id === id);
-  if (m && m.provider) return m.provider;
-  const slash = id.indexOf('/');
-  return slash > 0 ? id.slice(0, slash) : 'Noesys';
-}
-
-function renderStatus() {
-  const el = $('#sb-status');
-  const label = $('#status-text');
-  if (!el || !label) return;
-  const provider = activeProvider();
-  const busy = !!S.busy;
-  el.classList.toggle('busy', busy);
-  label.innerHTML = '';
-  label.append(h('b', {}, busy ? 'Streaming' : 'Ready'), ' · ' + provider);
-  el.title = busy ? `Generating a reply with ${provider}` : `Ready · ${provider}`;
-}
-
-function renderHeader() {
-  const c = current();
-  $('#model-label').textContent = c.model === 'climb' ? 'Climb' : c.model || 'Select a model';
-  $('#set-default').hidden = !c.model || !S.info || c.model === S.info.default_model;
-  document.querySelectorAll('#mode-seg button').forEach((b) => {
-    b.classList.toggle('on', b.dataset.mode === c.mode);
-    b.setAttribute('aria-selected', String(b.dataset.mode === c.mode));
-  });
-  document.body.classList.toggle('mode-chat', c.mode === 'chat');
-  const cwd = c.cwd || (S.info && S.info.cwd) || '';
-  $('#cwd-label').textContent = baseName(cwd);
-  $('#cwd-btn').title = 'Working folder: ' + cwd + ' (click to change)';
-  refreshWorkspace(cwd);
-  renderStatus();
-  const pm = PERM_MODES.find((p) => p[0] === c.permission_mode) || PERM_MODES.find((p) => p[0] === 'ask');
-  $('#perm-label').textContent = pm[1];
-  $('#perm-btn').title = pm[2] + ' (click to change)';
-  $('#perm-btn').classList.toggle('warn', pm[0] === 'bypass');
-  const u = S.usage;
-  $('#usage').textContent = u && (u.input_tokens || u.output_tokens) ? `${fmtN(u.input_tokens)} in · ${fmtN(u.output_tokens)} out` : '';
-  $('#usage').title = [contextText(), u && u.cache_read_tokens ? `${fmtN(u.cache_read_tokens)} of the input read from the provider's cache` : ''].filter(Boolean).join('\n');
-  $('#chat-menu').hidden = !S.chat;
-  renderRole();
-  $('#input').placeholder = S.imageMode ? 'Describe the image to generate…'
-    : c.mode === 'chat' ? 'Send a Message' : 'Ask Noesys to read, change or run code…';
-  const pid = S.view === 'chat' && S.chat ? S.chat.project : null;
-  $('#crumb').hidden = !pid;
-  if (pid) { $('#crumb').href = '#/p/' + pid; $('#crumb-label').textContent = projectName(pid); }
-  $('#nav-projects').classList.toggle('active', S.view === 'projects' || S.view === 'project');
-  $('#nav-planner').classList.toggle('active', S.view === 'planner');
-  $('#new-chat').classList.toggle('active', S.view === 'chat' && !S.chat);
-  renderPanel();
-  document.title = S.view === 'projects' ? 'Projects · Noesys'
-    : S.view === 'planner' ? 'Planner · Noesys'
-    : S.view === 'project' && S.project ? `${S.project.project.name} · Noesys`
-    : S.chat ? `${S.chat.title} · Noesys` : 'Noesys';
-}
-
-/// Searchable model list, like Open WebUI's selector. Typing a spec that isn't
-/// listed (provider/model) offers to use it as is. `pick` takes the model instead of
-/// the chat.
-function modelPicker(anchor, pick = null) {
-  const cur = pick ? null : current().model;
-  const hidden = new Set(S.ui.hidden_models || []);
-  const q = h('input', { placeholder: 'Search a model', 'aria-label': 'Search models', spellcheck: 'false', autocomplete: 'off' });
-  const list = h('div', { class: 'mm-list', role: 'listbox' });
-  let rows = [], hl = 0;
-  const choose = (id) => { closeMenu(); if (pick) pick(id); else if (id && id !== current().model) setField('model', id); };
-  const draw = () => {
-    const needle = q.value.trim().toLowerCase();
-    const shown = S.models.filter((m) => !hidden.has(m.id) || m.id === cur).filter((m) => !pick || m.kind !== 'climb')
-      .filter((m) => !needle || m.id.toLowerCase().includes(needle) || (m.label || '').toLowerCase().includes(needle) || (m.provider || '').toLowerCase().includes(needle));
-    list.innerHTML = '';
-    rows = shown.map((m) => {
-      const b = h('button', { type: 'button', class: 'mi', role: 'option', 'aria-selected': String(m.id === cur), onclick: () => choose(m.id) },
-        avatarEl(m.provider || m.id, 'sm'),
-        h('span', { class: 'txt' }, h('span', { class: 'id' }, m.kind === 'climb' ? 'Climb' : m.id), h('span', { class: 'sub' }, m.kind === 'climb' ? m.label : m.kind === 'alias' ? `alias for ${String(m.label || '').split('→').pop().trim()}` : m.provider)),
-        m.id === cur ? h('span', { class: 'tick', html: ICON.check }) : null);
-      b.dataset.id = m.id;
-      return b;
-    });
-    const typed = q.value.trim();
-    if (typed && !shown.some((m) => m.id === typed)) {
-      const b = h('button', { type: 'button', class: 'mi', onclick: () => choose(typed) },
-        h('span', { html: ICON.plus }), h('span', { class: 'txt' }, h('span', { class: 'id' }, `Use “${typed}”`), h('span', { class: 'sub' }, 'Any provider/model or alias from your config')));
-      b.dataset.id = typed;
-      rows.push(b);
-    }
-    if (!pick && !needle && S.models.length > 1 && !S.models.some((m) => m.kind === 'climb')) {
-      const b = h('button', { type: 'button', class: 'mi', onclick: () => { closeMenu(); openSettings('models'); } },
-        h('span', { html: ICON.climb }), h('span', { class: 'txt' }, h('span', { class: 'id' }, 'Set up Climb…'), h('span', { class: 'sub' }, 'Start cheap, move up only when the tests fail')));
-      rows.push(b);
-    }
-    if (!rows.length) list.append(h('div', { class: 'empty' }, 'No models. Add a connection in Settings → Connections.'));
-    list.append(...rows);
-    hl = Math.max(0, rows.findIndex((r) => r.dataset.id === cur));
-    if (needle) hl = 0;
-    mark();
-  };
-  const mark = () => rows.forEach((r, i) => { r.classList.toggle('hl', i === hl); if (i === hl) r.scrollIntoView({ block: 'nearest' }); });
-  q.oninput = draw;
-  q.onkeydown = (e) => {
-    if (e.key === 'ArrowDown') { e.preventDefault(); hl = Math.min(rows.length - 1, hl + 1); mark(); }
-    else if (e.key === 'ArrowUp') { e.preventDefault(); hl = Math.max(0, hl - 1); mark(); }
-    else if (e.key === 'Enter') { e.preventDefault(); if (rows[hl]) rows[hl].click(); }
-  };
-  const el = h('div', { class: 'menu model-menu' }, h('div', { class: 'mm-search', html: ICON.search }, q), list);
-  popup(anchor, el);
-  draw();
-  q.focus();
-}
-
-function permMenu(anchor) {
-  const cur = current().permission_mode || 'ask';
-  menu(anchor, [{ heading: 'When should the agent ask?' }, ...PERM_MODES.map(([v, label, sub]) =>
-    ({ label, sub, checked: v === cur, run: () => setField('permission_mode', v) }))], { cls: 'perm-menu', above: true });
-}
-
-function plusMenu(anchor) {
-  const entries = [{ label: 'Upload files', sub: 'Images, text, PDF or Word · or drop them', icon: ICON.clip, run: () => $('#file').click() }];
-  if (imagesReady()) entries.push({ label: 'Generate an image', sub: 'Your next message becomes the prompt', icon: ICON.image, checked: !!S.imageMode, run: () => setImageMode(!S.imageMode) });
-  else entries.push({ label: 'Set up image generation…', icon: ICON.image, run: () => openSettings('images') });
-  entries.push({ label: 'Use a skill', sub: 'Or type / in the message box', icon: ICON.bolt, run: () => {
-    const i = $('#input');
-    // What was typed already becomes the skill's input.
-    if (!i.value.startsWith('/')) i.value = '/' + (i.value.trim() ? ' ' + i.value.trimStart() : '');
-    i.focus();
-    i.setSelectionRange(1, 1);
-    autoGrow();
-    updateSlash();
-  } });
-  if (current().mode === 'agent') entries.push({ label: 'Name a file or folder', sub: 'Or type @ in the message box', icon: ICON.file, run: () => {
-    const i = $('#input'), before = i.value.slice(0, i.selectionStart), rest = i.value.slice(i.selectionEnd);
-    const start = before + (/(^|\s)$/.test(before) ? '@' : ' @');
-    i.value = start + rest;
-    i.focus();
-    i.setSelectionRange(start.length, start.length);
-    autoGrow();
-    updateMenu();
-  } }, { sep: true }, { label: 'Change working folder…', icon: ICON.folder, run: () => $('#cwd-btn').click() });
-  menu(anchor, entries, { above: true });
-}
-
-/// "Context: 12k of 180k tokens", or '' when it isn't known.
-const contextText = () => (S.context && S.context.used ? `Context: ${fmtN(S.context.used)} of ${fmtN(S.context.window)} tokens` : '');
 
 const fmtN = (n) => (n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : String(n || 0));
 
@@ -1075,29 +669,6 @@ function savedDraft() {
   try { return JSON.parse(localStorage.getItem('noesys.draft')) || {}; } catch { return {}; }
 }
 
-/// Settings of the open chat are sent one at a time, in the order they were
-/// made, and show at once so that the next click starts from them.
-let saving = Promise.resolve();
-
-async function setField(field, value) {
-  if (S.chat) {
-    if (S.busy) { toast('Wait for the current reply to finish', true); renderHeader(); return; }
-    const id = S.chat.id, before = S.chat[field];
-    S.chat = { ...S.chat, [field]: value };
-    renderHeader();
-    const mine = saving.then(() => patchChat(id, { [field]: value }, () => saving === mine));
-    saving = mine;
-    if (!(await mine) && S.chat && S.chat.id === id && saving === mine) { S.chat = { ...S.chat, [field]: before }; renderHeader(); }
-  } else {
-    S.draft[field] = value;
-    // Project pages fill the draft from the project; keep those out of the saved defaults.
-    if (!S.draft.project) localStorage.setItem('noesys.draft', JSON.stringify({ model: S.draft.model, mode: S.draft.mode }));
-    renderHeader();
-  }
-  if (!S.items.length && (field === 'mode' || field === 'model' || field === 'cwd')) renderThread();
-  else if (field === 'permission_mode' || field === 'mode') scheduleRender(true); // the button below a plan
-}
-
 /// The default model was changed: new chats start with it, also in this tab.
 function useDefaultModel() {
   localStorage.setItem('noesys.draft', JSON.stringify({ ...savedDraft(), model: undefined }));
@@ -1105,35 +676,6 @@ function useDefaultModel() {
 }
 
 // ------------------------------------------------------------------ thread
-
-function renderTodos() {
-  const box = $('#todos');
-  const todos = S.todos || [];
-  const show = S.chat && S.chat.mode === 'agent' && todos.length && todos.some((t) => t.status !== 'completed');
-  box.hidden = !show;
-  if (!show) return;
-  const done = todos.filter((t) => t.status === 'completed').length;
-  box.innerHTML = '';
-  box.append(h('div', { class: 'todo-head' }, h('span', {}, 'Tasks'), h('span', {}, `${done}/${todos.length}`)),
-    ...todos.map((t) => h('div', { class: 'todo ' + t.status }, h('span', {}, t.status === 'completed' ? '✓' : t.status === 'in_progress' ? '▸' : '○'), h('span', {}, t.content))));
-}
-
-/// The messages waiting for the running reply, above the message box.
-function renderQueue() {
-  const box = $('#queue');
-  const items = S.view === 'chat' && S.chat ? S.queue : [];
-  box.hidden = !items.length;
-  box.innerHTML = '';
-  if (!items.length) return;
-  const held = items.every((m) => m.held);
-  box.append(h('div', { class: 'todo-head' }, h('span', {}, held ? 'Not sent: the reply was stopped or failed' : 'Waiting: goes to the model at its next step')),
-    ...items.map((m) => h('div', { class: 'queued' },
-      h('span', { class: 'queued-t', title: clip(m.text, 1000) }, clip(m.text, 300) || 'Image',
-        m.images ? h('span', { class: 'muted' }, ` · ${plural(m.images, 'image')}`) : null),
-      m.held && !S.busy ? h('button', { type: 'button', class: 'link-btn', onclick: () => sendQueued(m) }, 'Send now') : null,
-      h('button', { type: 'button', class: 'icon-btn sm', html: ICON.edit, title: 'Edit', 'aria-label': 'Edit the waiting message', onclick: async () => { const q = await takeQueued(m); if (q) toComposer(q); } }),
-      h('button', { type: 'button', class: 'icon-btn sm', html: ICON.x, title: 'Remove', 'aria-label': 'Remove the waiting message', onclick: () => takeQueued(m) }))));
-}
 
 /// Turn a raw provider/model slug into a readable label and provider, e.g.
 /// "9inference/deepseek-v4.1-flash-1017" -> { provider: "9inference", name: "DeepSeek V4.1 Flash" }.
@@ -1159,46 +701,10 @@ function prettyModel(id) {
   return { provider, name };
 }
 
-/// New-chat screen: readable model badge and workspace prompt above the centred composer.
-function emptyState() {
-  const c = current();
-  const where = c.cwd || (S.info && S.info.cwd) || '';
-  const place = baseName(where);
-  const model = prettyModel(c.model);
-  const title = c.mode === 'chat' ? 'What can I help with?'
-    : place ? `What are we building in ${place}?` : 'What are we building?';
-  return h('div', { class: 'hero' },
-    model ? h('div', { class: 'hero-badge', title: c.model },
-      model.provider ? h('span', { class: 'hero-prov' }, model.provider) : null,
-      h('span', { class: 'hero-model' }, model.name)) : null,
-    h('h1', { class: 'hero-title' }, title),
-    h('p', { title: where }, c.mode === 'chat' ? 'Chat with any model you have connected.'
-      : `Agent mode · reads, edits and runs code in ${place || 'the working folder'}`));
-}
-
 const SUGGESTION_ICONS = {
   'Get oriented': 'compass', 'Find a bug': 'bug', 'Make a change': 'wrench', 'Review recent work': 'review',
   'Explain a concept': 'book', 'Draft something': 'edit', 'Compare options': 'sliders', 'Brainstorm': 'star',
 };
-
-function renderSuggestions() {
-  const box = $('#below');
-  box.innerHTML = '';
-  if (S.items.length || S.ui.suggestions === false) return;
-  const sugg = current().mode === 'chat'
-    ? [['Explain a concept', 'How do Rust lifetimes work, with an example?'], ['Draft something', 'Write a concise project README outline'],
-       ['Compare options', 'SQLite vs Postgres for a small web app?'], ['Brainstorm', 'Ideas for a weekend side project']]
-    : [['Get oriented', 'Give me an overview of this project: what it does and how it is organised.'], ['Find a bug', 'Run the tests and fix any failures.'],
-       ['Make a change', 'Add input validation to the main entry point and test it.'], ['Review recent work', 'Review the most recently changed files for bugs.']];
-  box.append(h('div', { class: 'suggestions' },
-    h('div', { class: 'sugg-head', html: ICON.bolt + '<span>Suggested</span>' }),
-    h('div', { class: 'sugg-grid' }, sugg.map(([t, p]) => h('button', {
-      class: 'suggestion',
-      onclick: () => { $('#input').value = p; autoGrow(); $('#input').focus(); },
-    },
-    h('span', { class: 'sg-ic', html: ICON[SUGGESTION_ICONS[t]] || ICON.bolt }),
-    h('span', { class: 'sg-txt' }, h('b', {}, t), h('span', {}, p)))))));
-}
 
 /// `btn` (a copy icon) shows a tick for a moment.
 async function copyText(text, btn) {
@@ -1228,43 +734,12 @@ function msgImages(urls) {
     h('img', { src: u, alt: `Attached image ${i + 1}`, onclick: () => lightbox(u, `image-${i + 1}`) })));
 }
 
-function renderUser(item, idx) {
-  const wrap = h('div', { class: 'msg user' });
-  const actions = h('div', { class: 'actions' },
-    item.text ? h('button', { title: 'Copy', html: ICON.copy, onclick: (e) => copyText(item.text, e.currentTarget) }) : null,
-    item.index != null && !S.busy ? h('button', { title: 'Edit', html: ICON.edit, onclick: () => editUser(wrap, item) }) : null,
-    branchButton(item));
-  if (S.ui.chat_bubble === false) {
-    // Open WebUI's non-bubble layout: avatar, name, then the text.
-    wrap.className = 'msg flat';
-    wrap.append(userAvatar('avatar'), h('div', { class: 'body' },
-      h('div', { class: 'who' }, S.ui.show_name ? S.ui.name : 'You'), msgImages(item.images),
-      item.text ? h('div', { class: 'flat-text' }, ...userText(item)) : null, actions));
-    return wrap;
-  }
-  wrap.append(...[msgImages(item.images), item.text ? h('div', { class: 'bubble' }, ...userText(item)) : null, actions].filter(Boolean));
-  return wrap;
-}
-
 /// A message that ran a skill starts with /name: show that as a chip.
 function userText(item) {
   const pre = item.skill && '/' + item.skill;
   if (!pre || !item.text.startsWith(pre)) return [item.text];
   const rest = item.text.slice(pre.length).replace(/^\s+/, '');
   return [h('span', { class: 'skill-chip', title: 'Ran the skill ' + pre, html: ICON.bolt + `<span>${esc(pre)}</span>` }), rest ? ' ' + rest : ''];
-}
-
-function editUser(wrap, item) {
-  const ta = h('textarea', {}, item.text);
-  const box = h('div', { class: 'edit-box' }, msgImages(item.images), ta, h('div', { class: 'row' },
-    h('button', { class: 'btn', onclick: () => renderThread() }, 'Cancel'),
-    h('button', { class: 'btn primary', onclick: () => {
-      const t = ta.value.trim();
-      if (t || (item.images && item.images.length)) send(t, item.index, item.images, t);
-    } }, 'Save & send')));
-  wrap.replaceWith(h('div', { class: 'msg user' }, box));
-  ta.focus();
-  ta.setSelectionRange(ta.value.length, ta.value.length);
 }
 
 /// `mcp__github__create_issue` shows as `github · create_issue`.
@@ -1330,74 +805,7 @@ function renderPlannerTool(p) {
     p.result == null ? null : h('span', { class: 'mem-text', title: said }, said));
 }
 
-function renderTool(p) {
-  if (p.name === 'Memory') return renderMemoryTool(p);
-  if (p.name === 'Planner' && ['add', 'update', 'delete', 'restore'].includes((p.input || {}).action)) return renderPlannerTool(p);
-  const running = p.result == null && S.busy;
-  // A quiet line of text, as in Claude; only what still runs or went wrong stands out.
-  const det = h('details', { class: 'tool' },
-    h('summary', {}, running ? h('span', { class: 'run', html: ICON.spin }) : null, p.name.startsWith('mcp__') ? h('span', { class: 'mcp-ic', html: ICON.plug, title: 'MCP tool' }) : null, h('span', { class: 'name' }, toolLabel(p.name)), h('span', { class: 'arg' }, toolArg(p)), p.is_error ? h('span', { class: 'failed' }, 'failed') : null, h('span', { class: 'chev', html: ICON.chev })));
-  if (p.open ?? S.ui.expand_details) det.open = true;
-  det.addEventListener('toggle', () => {
-    p.open = det.open;
-    if (det.open && !det.querySelector('.tool-body')) det.append(h('div', { class: 'tool-body' }, toolDetails(p)));
-  });
-  if (det.open) det.append(h('div', { class: 'tool-body' }, toolDetails(p)));
-  return det;
-}
-
-function renderPermission(p) {
-  if (p.state !== 'pending') {
-    return h('div', { class: 'perm done' }, `${p.state === 'denied' ? '✗ Denied' : '✓ Allowed'}: ${p.summary}`);
-  }
-  const fb = h('input', {
-    placeholder: 'Or tell Noesys what to do instead…',
-    value: p.feedback || '',
-    'data-perm': p.id,
-    oninput: (e) => { p.feedback = e.target.value; },
-    onkeydown: (e) => { if (e.key === 'Enter' && !e.isComposing && fb.value.trim()) { e.preventDefault(); answer('n', 'denied'); } },
-  });
-  // The card changes only once the server took the answer; until then the tool is still waiting.
-  const answer = async (a, state) => {
-    if (p.sending) return;
-    p.sending = true;
-    scheduleRender(true);
-    try {
-      await api('/api/approvals/' + p.id, { method: 'POST', body: { answer: a, feedback: (a === 'n' && fb.value.trim()) || null } });
-      p.state = state;
-    } catch (e) { toast(e.message, true); }
-    p.sending = false;
-    scheduleRender(true);
-  };
-  const button = (cls, label, a, state, title) => h('button', { class: cls, disabled: !!p.sending, title, onclick: () => answer(a, state) }, label);
-  return h('div', { class: 'perm' },
-    h('div', { class: 'q', html: ICON.shield + `<span>Allow <b>${esc(toolLabel(p.tool))}</b>?</span>` }),
-    p.note ? h('div', { class: 'perm-note' }, p.note) : null,
-    h('code', {}, p.detail || p.summary),
-    h('div', { class: 'row' },
-      button('btn primary', 'Allow', 'y', 'allowed'),
-      p.scope ? button('btn', `Always allow ${toolLabel(p.scope)}`, 'a', 'allowed', 'Don\'t ask for this again in this chat, until Noesys restarts') : null,
-      button('btn', 'Deny', 'n', 'denied'),
-      fb));
-}
-
 const files = (n) => `${n} file${n === 1 ? '' : 's'}`;
-
-/// The files a reply changed, with Revert and Undo.
-function renderChanges(c, item) {
-  const back = c.files.filter((f) => f.reverted).length;
-  const all = c.files.length;
-  const label = !back ? `Changed ${files(all)}` : back === all ? `Reverted ${files(all)}` : `Reverted ${back} of ${files(all)}`;
-  const names = c.files.map((f) => f.path);
-  const button = (text, title, undo) => h('button', { class: 'link-btn', title, disabled: S.busy, onclick: () => revertDialog(c, item, undo) }, text);
-  return h('div', { class: 'changes' },
-    h('span', { class: 'ch-ic', html: back === all ? ICON.undo : ICON.file }),
-    h('span', { class: 'ch-label' }, label),
-    h('span', { class: 'ch-names', title: names.join('\n') }, names.join(', ')),
-    h('span', { class: 'ch-act' },
-      back < all ? button('Revert', 'Put these files back to how they were before this reply', false) : null,
-      back ? button('Undo revert', 'Bring the reverted changes back', true) : null));
-}
 
 const RUN_TEXT = {
   passed: 'passed', failed: 'failed', empty: 'ran no tests', timeout: 'did not finish',
@@ -1415,86 +823,6 @@ function proofHeadline(p) {
     case 'built': return ['warn', 'It builds, but no test shows that it works'];
     default: return ['none', p.runs.some((r) => r.kind === 'test') ? 'Not proven: no test run succeeded' : 'Not proven: no tests were run'];
   }
-}
-
-/// What shows that a reply's changes work, from what really ran.
-function renderProof(c) {
-  const p = c.proof;
-  let [tone, headline] = proofHeadline(p);
-  // Once the tests passed in the comparison, the words are no longer unsupported.
-  const claims = p.comparison && p.comparison.with === 'passed' ? [] : p.claims;
-  if (tone === 'ok' && p.warnings.length + claims.length) tone = 'warn';
-  const line = (kind, icon, ...text) => h('div', { class: 'pf-line ' + kind }, h('span', { class: 'pf-ic', html: ICON[icon] }), h('span', {}, ...text));
-  const code = (t) => h('code', {}, t);
-  const lines = p.runs.map((r) => {
-    const good = r.result === 'passed' && !r.stale;
-    return line(good ? 'ok' : r.result === 'failed' && !r.stale ? 'bad' : 'warn', r.result === 'passed' ? 'check' : r.result === 'failed' ? 'x' : 'info', code(r.command), ' ',
-      r.count ? `${plural(r.count, 'test')} passed` : RUN_TEXT[r.result], r.stale ? ', before the last change' : '', r.changed_files ? ' (it changed files itself)' : '');
-  });
-  lines.push(...p.warnings.map((w) => line('warn', 'info', w)));
-  lines.push(...claims.map((x) => line('warn', 'info', `The reply says “${x.said}”, but ${x.why}`)));
-  if (p.comparison) {
-    const { command, verdict, output } = p.comparison;
-    const [kind, icon, text] = {
-      proven: ['ok', 'check', 'fails without this change and passes with it'],
-      same: ['warn', 'info', 'also passes without this change, so it doesn\'t show that the change works'],
-      mixed: ['warn', 'info', 'can\'t tell: new tests are in the same file as the code, so they were taken out with it'],
-      tests: ['ok', 'check', 'passes. This reply only changed tests, so there is nothing to compare'],
-      broken: ['warn', 'info', 'fails in a copy of the folder, even with this change. The copy may lack something the tests need, such as .git'],
-      unclear: ['warn', 'info', 'gave no clear result in a copy of the folder'],
-    }[verdict];
-    lines.push(line(kind, icon, code(command), ' ' + text));
-    const d = h('details', { class: 'pf-out' }, h('summary', {}, verdict === 'proven' ? 'Output without the change' : 'Output'), h('pre', { class: 'box' }, output || '(no output)'));
-    d.open = !!c.proofOpen;
-    d.addEventListener('toggle', () => (c.proofOpen = d.open));
-    lines.push(d);
-  }
-  const reverted = c.files.some((f) => f.reverted);
-  return h('div', { class: 'proof ' + tone },
-    h('div', { class: 'pf-head' },
-      h('span', { class: 'pf-ic', html: c.proving ? ICON.spin : ICON.shield }),
-      h('span', { class: 'pf-title' }, c.proving ? 'Running the tests with and without this change…' : headline),
-      reverted || c.proving ? null : h('button', { class: 'link-btn', disabled: S.busy, title: 'Run the tests with and without this change, in a copy of the folder', onclick: () => proveDialog(c) }, p.comparison ? 'Prove again' : 'Prove it')),
-    ...lines);
-}
-
-/// Ask for the test command, then compare.
-async function proveDialog(c) {
-  const url = `/api/chats/${S.chat.id}/proof/${c.id}`;
-  let command;
-  try { command = (await api(url)).command; } catch (e) { toast(e.message, true); return; }
-  const input = h('input', { class: 'st-input', value: command, placeholder: 'npm test', spellcheck: 'false', autocomplete: 'off', 'aria-label': 'Test command' });
-  const go = h('button', { class: 'btn primary', type: 'submit' }, 'Run');
-  const m = modal('Prove this change', h('form', { onsubmit: (e) => {
-    e.preventDefault();
-    if (!input.value.trim()) { input.focus(); return; }
-    m.close();
-    prove(c, url, input.value.trim());
-  } },
-    h('p', {}, 'Noesys copies the folder and runs this command there. Then it takes this reply\'s code changes out of the copy, keeps its tests, and runs it again. Tests that fail only without the change prove that it works.'),
-    h('div', { class: 'field' }, h('label', {}, 'Test command'), input),
-    h('p', { class: 'muted' }, 'Your files are not changed. The command itself runs for real: tests that use a database or the network reach the same ones as always.'),
-    h('div', { class: 'modal-actions' }, h('button', { class: 'btn', type: 'button', onclick: () => m.close() }, 'Cancel'), go)), { small: true });
-  input.focus();
-  input.select();
-}
-
-async function prove(c, url, command) {
-  if (S.busy) { toast('Wait for the current reply to finish', true); return; }
-  const stream = { id: S.chat.id, ctl: new AbortController() }; // leaving the chat doesn't stop it
-  S.stream = stream;
-  c.proving = true;
-  setBusy(true);
-  scheduleRender(true);
-  try {
-    const r = await api(url, { method: 'POST', body: { command } });
-    if (r.changes) c.proof = r.changes.proof;
-  } catch (e) { toast(e.message, true); }
-  c.proving = false;
-  if (S.stream !== stream) return; // the user is looking at something else
-  S.stream = null;
-  setBusy(false);
-  scheduleRender(true);
 }
 
 const shortModel = (m) => String(m || '').split('/').pop();
@@ -1532,151 +860,59 @@ function renderClimb(c) {
     ...lines);
 }
 
-/// Climb starts (or starts over, with the next model). Returns the reply to fill.
-function beginClimb(item, ev) {
-  if (ev.attempts.length && S.climbItem && S.items.includes(S.climbItem)) {
-    // The failed attempt is gone, and so are the messages that joined it: they come again.
-    item = S.climbItem;
-    S.items.splice(S.items.indexOf(item) + 1);
-    item.parts = [];
-  }
-  S.climbItem = item;
-  S.streamItem = item;
-  item.climb = { attempts: ev.attempts, model: ev.model };
-  scheduleRender(true);
-  return item;
-}
-
 const STEP_TEXT = {
   revert: { restore: 'back to its earlier content', create: 'comes back', delete: 'deleted (this reply created it)' },
   undo: { restore: 'changed again', create: 'created again', delete: 'deleted again' },
 };
 
-/// Show what happens to each file, then do it.
-async function revertDialog(c, item, undo) {
-  const url = `/api/chats/${S.chat.id}/changes/${c.id}`;
-  let steps;
-  try { steps = (await api(url + '?undo=' + undo)).steps; } catch (e) { toast(e.message, true); return; }
-  const todo = steps.filter((s) => !s.skipped).length;
-  const viaCommands = item.parts.some((p) => p.type === 'tool' && (p.name === 'Bash' || p.name === 'Agent' || p.name.startsWith('mcp__')));
-  const run = async () => {
-    go.disabled = true;
-    try {
-      const r = await api(url, { method: 'POST', body: { undo } });
-      if (r.changes) c.files = r.changes.files;
-      const failed = r.steps.filter((s) => s.skipped).length;
-      toast(`${undo ? 'Brought back' : 'Reverted'} ${files(r.steps.length - failed)}${failed ? `, left ${failed} as ${failed === 1 ? 'it is' : 'they are'}` : ''}`, r.steps.length === failed);
-    } catch (e) { toast(e.message, true); }
-    m.close();
-    scheduleRender(true);
-    loadDiff();
-  };
-  const go = h('button', { class: 'btn primary', disabled: !todo, onclick: run }, undo ? 'Bring back' : 'Revert');
-  const m = modal(undo ? 'Undo the revert?' : 'Revert this reply\'s changes?', h('div', {},
-    h('div', { class: 'rv-list' }, steps.map((s) => h('div', { class: 'rv-file' + (s.skipped ? ' skipped' : '') },
-      h('span', { class: 'rv-path', title: s.path }, s.path),
-      h('span', { class: 'rv-what' }, s.skipped || STEP_TEXT[undo ? 'undo' : 'revert'][s.action])))),
-    !undo && viaCommands ? h('p', {}, 'What commands or other tools changed outside the chat\'s folder, in Git itself or in files that Git ignores is not reverted.') : null,
-    h('div', { class: 'modal-actions' }, h('button', { class: 'btn', onclick: () => m.close() }, todo ? 'Cancel' : 'Close'), go)), { small: true });
-}
-
-function renderAssistant(item, isLast) {
-  const body = h('div', { class: 'body' });
-  const climbing = !!(item.climb && item.climb.model && S.busy);
-  if (climbing && !item.climb.checking) body.append(renderClimb(item.climb));
-  for (const p of item.parts) {
-    if (p.type === 'text') body.append(h('div', { class: 'md', html: md(p.text) }));
-    else if (p.type === 'thinking') {
-      const d = h('details', { class: 'thinking' }, h('summary', { html: ICON.brain + '<span>Thinking</span>' }), h('div', { class: 'th-body' }, p.text));
-      if (p.open ?? S.ui.expand_details) d.open = true;
-      d.addEventListener('toggle', () => (p.open = d.open));
-      body.append(d);
-    } else if (p.type === 'tool') body.append(renderTool(p));
-    else if (p.type === 'permission') body.append(renderPermission(p));
-    else if (p.type === 'notice') body.append(h('div', { class: 'notice', style: 'text-align:left;margin:6px 0' }, p.text));
-    else if (p.type === 'error') body.append(h('div', { class: 'error-box' }, p.text));
-    else if (p.type === 'image_pending') body.append(h('div', { class: 'img-pending' }, h('span', { html: ICON.spin }), 'Generating image…'));
-  }
-  if (climbing && item.climb.checking) body.append(renderClimb(item.climb));
-  const streaming = S.busy && item === S.streamItem;
-  const lastPart = item.parts[item.parts.length - 1];
-  if (streaming && (!lastPart || (lastPart.type !== 'text' && lastPart.type !== 'image_pending'))) body.append(h('div', { class: 'typing' }, h('i'), h('i'), h('i')));
-  if (!streaming) {
-    if (item.climb && !item.climb.model) body.append(renderClimb(item.climb));
-    for (const c of item.changes || []) body.append(...[renderChanges(c, item), c.proof && renderProof(c)].filter(Boolean));
-    const text = item.parts.filter((p) => p.type === 'text').map((p) => p.text).join('\n\n');
-    // After "Stopped." or an error there is no plan.
-    if (isLast && !S.busy && planning() && lastPart && lastPart.type === 'text') body.append(planButtons());
-    body.append(h('div', { class: 'actions' },
-      text ? h('button', { title: 'Copy', html: ICON.copy, onclick: (e) => copyText(text, e.currentTarget) }) : null,
-      isLast && !S.busy && canRegenerate() ? h('button', { title: 'Regenerate', html: ICON.redo, onclick: regenerate }) : null,
-      branchButton(item),
-      item.tps > 0 && S.ui.show_usage !== false ? h('span', { class: 'msg-speed', title: 'Tokens per second' }, `${item.tps.toFixed(1)} tok/s`) : null));
-  }
-  return h('div', { class: 'msg assistant', role: 'group', 'aria-label': 'Reply' }, body);
-}
-
-const planning = () => current().permission_mode === 'plan' && current().mode === 'agent';
-
-/// Below a plan: start the work, with the approvals that the user chooses for it.
-function planButtons() {
-  const start = async (mode) => {
-    const id = S.chat && S.chat.id;
-    await setField('permission_mode', mode);
-    // It wasn't saved, or another chat was opened meanwhile.
-    if (S.chat && S.chat.id === id && S.chat.permission_mode === mode) send('Carry out the plan.');
-  };
-  return h('div', { class: 'plan-go' },
-    h('button', { type: 'button', class: 'btn primary', title: 'The agent asks before it edits files or runs commands', onclick: () => start('ask') }, 'Carry out the plan'),
-    h('button', { type: 'button', class: 'btn', title: 'The agent asks only before it runs commands', onclick: () => start('accept-edits') }, 'Carry it out, auto-accept edits'));
-}
-
 /// The pages that are no chat: they have no message box.
-const isPage = (view) => view === 'projects' || view === 'planner';
+const isPage = (view) => view === 'projects' || view === 'planner' || view === 'workspace';
 
-function renderThread() {
-  const thread = $('#thread');
-  thread.innerHTML = '';
-  const main = $('#main');
-  main.classList.toggle('is-page', isPage(S.view));
-  main.classList.toggle('is-project', S.view === 'project');
+/// Draw the open page in place of the main chat. False when none is open.
+function renderPage(thread) {
+  const box = $('#main');
+  box.classList.toggle('is-page', isPage(S.view));
+  box.classList.toggle('is-project', S.view === 'project');
   $('#proj-panel').hidden = S.view !== 'project';
   if (!plHere()) plLeave();
-  const wasPage = isPage(main.dataset.view);
-  main.dataset.view = S.view;
+  const wasPage = isPage(box.dataset.view);
+  box.dataset.view = S.view;
+  const work = S.view === 'workspace';
+  box.classList.toggle('is-work', work);
   if (wasPage && !isPage(S.view)) autoGrow(); // the composer was hidden; size it now
+  if (work) box.classList.remove('is-empty');
+  wkShow(work);
+  if (work) return true;
   if (isPage(S.view)) {
-    main.classList.remove('is-empty');
+    box.classList.remove('is-empty');
     $('#below').innerHTML = '';
     thread.append(S.view === 'planner' ? plannerPage() : projectsPage());
-    renderTodos();
-    return;
+    return true;
   }
   if (S.view === 'project' && S.project) {
-    main.classList.remove('is-empty');
+    box.classList.remove('is-empty');
     thread.append(projectHeader());
     renderProjectChats();
     renderProjectPanel();
-    renderTodos();
-    return;
+    return true;
   }
-  const empty = !S.items.length;
-  main.classList.toggle('is-empty', empty);
-  if (empty) {
-    thread.append(emptyState());
-    renderSuggestions();
-    renderTodos();
-    return;
-  }
-  if ($('#below').firstChild) $('#below').innerHTML = '';
-  const lastAssistant = [...S.items].reverse().find((x) => x.role === 'assistant');
-  S.items.forEach((item, idx) => {
-    if (item.role === 'user') thread.append(renderUser(item, idx));
-    else if (item.role === 'assistant') thread.append(renderAssistant(item, item === lastAssistant && idx === S.items.length - 1));
-    else thread.append(h('div', { class: 'notice' }, item.text));
-  });
-  renderTodos();
-  hydrateImages(thread);
+  return false;
+}
+
+/// What else shows where the user is: the project's name, the sidebar, the title of the tab.
+function renderPlace(c) {
+  document.body.classList.toggle('mode-chat', c.mode === 'chat' && S.view !== 'workspace');
+  const pid = S.view === 'workspace' ? WK.id : S.view === 'chat' && S.chat ? S.chat.project : null;
+  $('#crumb').hidden = !pid;
+  if (pid) { $('#crumb').href = '#/p/' + pid; $('#crumb-label').textContent = projectName(pid); }
+  $('#nav-projects').classList.toggle('active', S.view === 'projects' || S.view === 'project' || S.view === 'workspace');
+  $('#nav-planner').classList.toggle('active', S.view === 'planner');
+  $('#new-chat').classList.toggle('active', S.view === 'chat' && !S.chat);
+  if (S.view === 'workspace') wkDrawName();
+  else document.title = S.view === 'projects' ? 'Projects · Noesys'
+    : S.view === 'planner' ? 'Planner · Noesys'
+    : S.view === 'project' && S.project ? `${S.project.project.name} · Noesys`
+    : S.chat ? `${S.chat.title} · Noesys` : 'Noesys';
 }
 
 // Generated images live under /api/images, which needs the API key when one is
@@ -1706,46 +942,7 @@ function lightbox(src, name) {
   $('#modal-root').append(back);
 }
 
-let renderQueued = false;
-function scheduleRender(force) {
-  if (renderQueued && !force) return;
-  renderQueued = true;
-  requestAnimationFrame(() => {
-    renderQueued = false;
-    const sc = $('#messages');
-    const atBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 120;
-    // Re-rendering rebuilds the DOM, so put the caret back in a permission
-    // feedback box that was being typed into.
-    const active = document.activeElement;
-    const perm = active && active.dataset ? active.dataset.perm : null;
-    const caret = perm ? [active.selectionStart, active.selectionEnd] : null;
-    renderThread();
-    if (perm) {
-      const back = $(`[data-perm="${perm}"]`);
-      if (back) {
-        back.focus();
-        if (caret && back.setSelectionRange) back.setSelectionRange(caret[0], caret[1]);
-      }
-    }
-    if (atBottom && S.ui.autoscroll !== false) sc.scrollTop = sc.scrollHeight;
-  });
-}
-
-function scrollBottom() {
-  const sc = $('#messages');
-  sc.scrollTop = sc.scrollHeight;
-}
-
 // ------------------------------------------------------------------ chats
-
-/// The reply stream this page is reading (its own send, or one it follows).
-/// Leaving the chat closes it; the server keeps the turn running.
-function stopStream() {
-  if (S.stream) S.stream.ctl.abort();
-  S.stream = null;
-  S.streamItem = null;
-  setBusy(false);
-}
 
 /// What the saved chat doesn't have: errors, notices after the last text ("Stopped."),
 /// and why another model went on.
@@ -1758,132 +955,60 @@ function unsavedParts(item) {
 /// The chat that the address names. Until it is loaded the page shows the one before it.
 const addressed = () => (/^#\/c\/([\w-]+)/.exec(location.hash) || [])[1];
 
-/// `after`: the reply this page just showed, when the chat is loaded again to
-/// get its saved state.
-async function openChat(id, { follow = true, after = null } = {}) {
-  const nav = ++S.nav;
-  const left = () => nav !== S.nav || (addressed() || id) !== id; // another view was opened meanwhile
-  if (S.stream && S.stream.id !== id) stopStream();
-  let v;
-  try {
-    v = await api('/api/chats/' + id);
-  } catch (e) {
-    if (left()) return;
-    toast(e.message, true);
-    if (after) renderThread(); // keep what is on the screen
-    else location.hash = '#/';
-    return;
-  }
-  if (left()) return;
-  if (S.stream) {
-    if (S.stream.id === id) return; // the next message is on its way: its end loads the chat again
-    stopStream(); // begun meanwhile in the chat before this one
-  }
-  S.chat = v.meta;
-  S.items = v.items;
-  S.usage = v.usage;
-  S.tps = v.tps ?? null;
-  // The saved speed belongs to the last reply.
-  const lastReply = [...S.items].reverse().find((x) => x.role === 'assistant');
-  if (lastReply && v.tps > 0) lastReply.tps = v.tps;
-  // A reply that still runs is replayed, with its errors.
-  const saved = (lastReply ? lastReply.parts : []).filter((p) => p.type === 'notice').map((p) => p.text);
-  const extra = after && !(v.busy && v.live) ? unsavedParts(after).filter((p) => !saved.includes(p.text)) : [];
-  for (const p of (after && lastReply && lastReply.parts) || []) { // cards that were opened stay open
-    const was = after.parts.find((q) => q.type === 'tool' && q.id === p.id);
-    if (was) p.open = was.open;
-  }
-  if (extra.length) {
-    const last = S.items[S.items.length - 1];
-    if (last && last.role === 'assistant') last.parts.push(...extra);
-    else S.items.push({ role: 'assistant', parts: extra });
-  }
-  S.todos = v.todos || [];
-  S.queue = v.queue || [];
-  if (v.context || !after) S.context = v.context; // not known while a reply runs
-  S.view = 'chat';
-  S.project = null;
-  // Work left behind in another chat must not keep this chat's composer locked.
-  const running = v.busy && !S.stream;
-  if (!S.stream) { S.streamItem = null; setBusy(running, running && !v.live); }
-  // At the end of a reply, someone who scrolled up to read stays there.
-  const sc = $('#messages'), top = sc.scrollTop;
-  const stay = after && (S.ui.autoscroll === false || sc.scrollHeight - top - sc.clientHeight >= 120);
-  renderHeader();
-  renderSidebar();
-  renderThread();
-  if (stay) sc.scrollTop = top; else scrollBottom();
-  loadDiff();
-  loadCommands();
-  if (!running) return;
-  // A reply still running (page reloaded, or opened in another tab): follow it here.
-  if (follow && v.live) followChat(id);
-  else waitUntilIdle(id, nav); // nothing to read, e.g. an image is being made
-}
-
-async function waitUntilIdle(id, nav) {
-  let busy = true;
-  while (busy) {
-    await new Promise((r) => setTimeout(r, 1500));
-    if (nav !== S.nav) return;
-    try { busy = (await api('/api/chats/' + id)).busy; } catch { /* try again */ }
-  }
-  if (nav === S.nav) openChat(id);
-}
-
-/// Show a message and the reply that begins under it. Returns the reply.
-function addTurn(ev) {
-  const item = { role: 'assistant', parts: [] };
-  S.items.push({ role: 'user', text: ev.text, images: ev.images || [], skill: ev.skill || undefined }, item);
-  S.streamItem = item;
-  scheduleRender(true);
-  scrollBottom();
-  return item;
-}
-
-/// Replay the chat's running turn from its start and follow it to the end, so
-/// its text, tool calls and approval requests show as if this page had sent it.
-async function followChat(id) {
-  if (S.stream) return;
-  const ctl = new AbortController();
-  S.stream = { id, ctl };
-  let item = null;
-  let idle = false, reached = false;
-  setBusy(true);
-  S.tps = null;
-  try {
+/// Replies to the main chat, each over a connection of its own.
+const ownWire = {
+  async send(id, body) {
+    const headers = { 'Content-Type': 'application/json' };
+    if (S.token) headers.Authorization = 'Bearer ' + S.token;
+    const res = await fetch(`/api/chats/${id}/send`, { method: 'POST', headers, body: JSON.stringify(body) });
+    if (res.ok) return { read: (onEvent, signal) => readSSE(res, onEvent, signal), leave: () => res.body.cancel() };
+    let msg = res.statusText;
+    try { msg = (await res.json()).error.message; } catch { /* */ }
+    throw new Error(msg);
+  },
+  async follow(id, from, signal) {
     const headers = S.token ? { Authorization: 'Bearer ' + S.token } : {};
-    const res = await fetch(`/api/chats/${id}/live`, { headers, signal: ctl.signal });
+    const res = await fetch(`/api/chats/${id}/live${from ? '?' + new URLSearchParams(from) : ''}`, { headers, signal });
     if (!res.ok) throw new Error(res.statusText);
-    reached = true;
-    if (S.stream && S.stream.ctl === ctl) openQueue();
-    await readSSE(res, (ev) => {
-      if (ctl.signal.aborted) return;
-      if (ev.type === 'idle') { idle = true; return; }
-      if (ev.type === 'user') {
-        if (ev.rewind_to != null) {
-          const pos = S.items.findIndex((x) => x.role === 'user' && x.index === ev.rewind_to);
-          if (pos >= 0) S.items = S.items.slice(0, pos);
-        }
-        item = addTurn(ev);
-        return;
-      }
-      if (item && ev.type === 'climb') { item = beginClimb(item, ev); return; }
-      if (item) { applyEvent(item, ev); scheduleRender(); }
-    });
-  } catch (e) {
-    // When the connection broke, follow again after a moment: the reply may wait for an approval.
-    if (reached && !ctl.signal.aborted) await new Promise((r) => setTimeout(r, 1000));
-    else idle = true;
-    if (!reached && e.name !== 'AbortError') toast('Lost the running reply: ' + e.message, true);
-  }
-  if (!S.stream || S.stream.ctl !== ctl) return; // left the chat: stopStream() cleaned up
-  S.stream = null;
-  S.streamItem = null;
-  setBusy(false);
-  // Show the saved transcript; after idle don't follow again (avoids a loop if the turn is just starting).
-  await openChat(id, { follow: !idle, after: item });
+    return { read: (onEvent) => readSSE(res, onEvent), leave: () => res.body.cancel() };
+  },
+};
+
+/// A reply is complete. Say so when nobody is looking.
+function notifyDone(title, text) {
+  if (!S.ui.notifications || !document.hidden || !('Notification' in window) || Notification.permission !== 'granted') return;
+  try { new Notification(title || 'Noesys', { body: text.slice(0, 160) || 'Reply finished', icon: '/assets/icon.png' }); } catch { /* unsupported */ }
 }
+
+const main = ChatView(S, $, {
+  wire: ownWire,
+  shown: () => true,
+  pace: () => 0,
+  page: renderPage,
+  header: renderPlace,
+  panelOpen,
+  panel(shown) {
+    const btn = $('#panel-btn');
+    $('#main').classList.toggle('has-panel', shown);
+    btn.hidden = S.view !== 'chat';
+    btn.classList.toggle('on', shown);
+    btn.setAttribute('aria-expanded', String(shown));
+  },
+  address: addressed,
+  show: (meta) => { location.hash = '#/c/' + meta.id; },
+  made: (meta) => history.replaceState(null, '', '#/c/' + meta.id),
+  opened() { renderSidebar(); wkLooked(); },
+  lost: () => { location.hash = '#/'; },
+  answered(item) {
+    if (S.chat && wkAnswered(S.chat.id)) return;
+    notifyDone(S.chat && S.chat.title, item.parts.filter((p) => p.type === 'text').map((p) => p.text).join(' ').trim());
+  },
+});
+const {
+  current, patchChat, branchChat, setField, openChat, stopStream, send, compactChat, generateImage, applyEvent,
+  renderThread, scrollBottom, renderHeader, renderStatus, renderTodos, renderAttachments, renderPanel, fillPanel,
+  workspaceCwd, modelPicker, plusMenu, contextText, autoGrow, addFiles,
+} = main;
 
 function newChat() {
   S.nav++;
@@ -1904,36 +1029,6 @@ function newChat() {
   renderSidebar();
   renderThread();
   $('#input').focus();
-}
-
-/// The open chat, or a new one made from the draft. When the user opens another
-/// view while it is being made, that view stays.
-async function ensureChat() {
-  await saving; // the chat's last settings count for this message
-  if (S.chat) return S.chat;
-  const d = S.draft, nav = S.nav;
-  const meta = await api('/api/chats', { method: 'POST', body: { model: d.model, agent: d.agent || null, mode: d.mode, cwd: d.cwd, permission_mode: d.permission_mode, project: d.project || null } });
-  if (nav !== S.nav) return meta;
-  S.nav++;
-  S.chat = meta;
-  S.view = 'chat';
-  S.project = null;
-  history.replaceState(null, '', '#/c/' + meta.id);
-  return meta;
-}
-
-const lastUserItem = () => [...S.items].reverse().find((x) => x.role === 'user');
-
-/// Only a saved message can be answered again. Falling back to an earlier one
-/// would drop everything said since.
-const canRegenerate = () => { const u = lastUserItem(); return !!u && u.index != null; };
-
-async function regenerate() {
-  if (!canRegenerate()) return;
-  const lastUser = lastUserItem();
-  const m = /^Generate an image: ([\s\S]+)$/.exec(lastUser.text);
-  if (m && !(lastUser.images || []).length && imagesReady()) generateImage(m[1], lastUser.index);
-  else send(lastUser.text, lastUser.index, lastUser.images);
 }
 
 const dataUrlParts = (u) => {
@@ -1962,369 +1057,22 @@ async function readSSE(res, onEvent, signal) {
   }
 }
 
-function applyEvent(item, ev) {
-  const parts = item.parts;
-  const last = parts[parts.length - 1];
-  switch (ev.type) {
-    case 'text':
-      if (last && last.type === 'text') last.text += ev.text; else parts.push({ type: 'text', text: ev.text });
-      break;
-    case 'thinking':
-      if (last && last.type === 'thinking') last.text += ev.text; else parts.push({ type: 'thinking', text: ev.text });
-      break;
-    case 'tool_call':
-      parts.push({ type: 'tool', id: ev.id, name: ev.name, summary: ev.summary, input: ev.input, result: null, is_error: false });
-      if (ev.name === 'TodoWrite' && ev.input && Array.isArray(ev.input.todos)) S.todos = ev.input.todos.filter((t) => t && typeof t === 'object');
-      break;
-    case 'restart': {
-      // The model starts this step over: drop what it had written of it.
-      let k = parts.length;
-      while (k && !['tool', 'permission'].includes(parts[k - 1].type)) k--;
-      parts.splice(k, parts.length, ...parts.slice(k).filter((p) => p.type !== 'text' && p.type !== 'thinking'));
-      break;
-    }
-    case 'tool_result': {
-      // Some servers use the same id again ("call_0"): the one still open is meant.
-      const t = parts.find((p) => p.type === 'tool' && p.id === ev.id && p.result == null);
-      if (t) { t.result = ev.content; t.is_error = ev.is_error; }
-      if (t && (t.name === 'BashOutput' || (t.input || {}).background)) {
-        clearTimeout(commandsTimer); // many come at once when a reply is replayed
-        commandsTimer = setTimeout(loadCommands, 100);
-      }
-      break;
-    }
-    case 'sub_tool': {
-      const t = [...parts].reverse().find((p) => p.type === 'tool' && p.name === 'Agent' && p.result == null);
-      if (t) (t.sub = t.sub || []).push(ev.summary);
-      break;
-    }
-    case 'permission':
-      parts.push({ type: 'permission', id: ev.id, tool: ev.tool, summary: ev.summary, detail: ev.detail, note: ev.note, scope: ev.scope, state: 'pending' });
-      break;
-    case 'permission_resolved': {
-      // Answered here, in another tab, or it timed out / the turn was stopped.
-      const pm = parts.find((x) => x.type === 'permission' && x.id === ev.id);
-      if (pm) pm.state = ev.allowed ? 'allowed' : 'denied';
-      break;
-    }
-    case 'notice':
-      parts.push({ type: 'notice', text: ev.text });
-      break;
-    case 'error':
-      parts.push({ type: 'error', text: ev.message });
-      break;
-    case 'climb_check':
-      if (S.climbItem && S.climbItem.climb) S.climbItem.climb.checking = ev.command;
-      break;
-    case 'queue':
-      S.queue = ev.items;
-      renderQueue();
-      break;
-    case 'done':
-      if (ev.usage) S.usage = ev.usage;
-      if (ev.context) S.context = ev.context;
-      item.tps = ev.tps;
-      if (ev.todos) S.todos = ev.todos;
-      if (ev.title && S.chat) S.chat.title = ev.title;
-      renderHeader();
-      break;
-  }
-  agentNews(ev);
-}
-
-/// Put text back in the composer when a send never got through, so a chat that
-/// is busy in another tab (409) or a failed request doesn't swallow it. It goes
-/// before what the user typed since.
-function restoreComposer(text) {
-  if (text == null) return;
-  const input = $('#input');
-  input.value = [text, input.value].filter((t) => t.trim()).join('\n\n');
-  autoGrow();
-  updateSend();
-}
-
 /// What is sent for a text with attachments: the files' text goes before it.
 function withAttachments(text, attachments) {
   const files = attachments.filter((a) => !a.image).map((a) => `Attached file \`${a.name}\`:\n\n\`\`\`\n${a.text}\n\`\`\``);
   return { full: [...files, ...(text || !files.length ? [text] : [])].join('\n\n'), imageUrls: attachments.filter((a) => a.image).map((a) => a.url) };
 }
 
-/// Nothing was sent: give the message back.
-function giveBack(typed, attachments) {
-  restoreComposer(typed);
-  if (attachments.length) { S.attachments = [...attachments, ...S.attachments]; renderAttachments(); updateSend(); }
-}
-
 const imageAttachments = (urls) => urls.map((url) => ({ name: 'image', url, image: true }));
-
-/// The running reply takes messages from now on.
-function openQueue() {
-  S.canQueue = true;
-  updateSend();
-}
-
-/// One at a time, so that messages keep their order.
-let queueing = Promise.resolve();
-
-/// Add a message to the running reply: the model sees it at its next step, or
-/// answers it next when the reply ends first.
-function queueMessage(text, typed) {
-  const id = S.chat.id, attachments = S.attachments;
-  const { full, imageUrls } = withAttachments(text, attachments);
-  S.attachments = [];
-  renderAttachments();
-  updateSend();
-  queueing = queueing.then(async () => {
-    try {
-      await api(`/api/chats/${id}/queue`, { method: 'POST', body: { text: full, images: imageUrls.map(dataUrlParts) } });
-    } catch (e) {
-      toast('Message not sent: ' + e.message, true);
-      giveBack(typed, attachments);
-    }
-  });
-  return queueing;
-}
-
-/// Take a waiting message back from the server. Null when it was sent already.
-async function takeQueued(m) {
-  const id = S.chat.id;
-  try {
-    const q = await api(`/api/chats/${id}/queue/${m.id}`, { method: 'DELETE' });
-    if (S.chat && S.chat.id === id) { S.queue = S.queue.filter((x) => x.id !== m.id); renderQueue(); }
-    return q;
-  } catch (e) { toast(e.message, true); return null; }
-}
-
-/// Put a message in front of what is in the message box.
-function toComposer(q) {
-  const input = $('#input');
-  input.value = [q.text, input.value].filter((t) => t.trim()).join('\n\n');
-  S.attachments.push(...imageAttachments(q.images));
-  renderAttachments();
-  autoGrow();
-  input.focus();
-}
-
-async function sendQueued(m) {
-  const id = S.chat.id;
-  const q = await takeQueued(m);
-  if (!q) return;
-  if (S.busy || !S.chat || S.chat.id !== id) toComposer(q); // something else began meanwhile
-  else await send(q.text, undefined, q.images, q.text);
-}
-
-/// `rewindTo`: the message this one replaces. `keepImages`: send these images
-/// and leave the attachments in the message box alone.
-async function send(text, rewindTo, keepImages, typed) {
-  if (S.busy) return;
-  const attachments = keepImages ? imageAttachments(keepImages) : rewindTo == null ? S.attachments : [];
-  const { full, imageUrls } = withAttachments(text, attachments);
-  const body = JSON.stringify({ text: full, rewind_to: rewindTo ?? null, images: imageUrls.map(dataUrlParts) });
-  if (attachments === S.attachments && attachments.length) { S.attachments = []; renderAttachments(); }
-  const restore = () => giveBack(typed, rewindTo == null ? attachments : []);
-  const post = async (chat) => {
-    const headers = { 'Content-Type': 'application/json' };
-    if (S.token) headers.Authorization = 'Bearer ' + S.token;
-    const res = await fetch(`/api/chats/${chat.id}/send`, { method: 'POST', headers, body });
-    if (res.ok) return res;
-    let msg = res.statusText;
-    try { msg = (await res.json()).error.message; } catch { /* */ }
-    throw new Error(msg);
-  };
-  const chat = await startTurn(restore);
-  if (!chat) return;
-  if (!S.chat || S.chat.id !== chat.id) {
-    // Another chat was opened meanwhile: this one answers in the background.
-    try { await (await post(chat)).body.cancel(); } catch (e) { toast('Message not sent: ' + e.message, true); restore(); }
-    loadChats();
-    return;
-  }
-  if (rewindTo != null) {
-    const pos = S.items.findIndex((x) => x.role === 'user' && x.index === rewindTo);
-    if (pos >= 0) S.items = S.items.slice(0, pos);
-  }
-  let item = { role: 'assistant', parts: [] };
-  const ran = /^\/([\w.\-]+)/.exec(full);
-  const skill = ran && skillCache.list.some((s) => s.name === ran[1] && s.enabled) ? ran[1] : undefined;
-  S.items.push({ role: 'user', text: full, images: imageUrls, skill }, item);
-  S.streamItem = item;
-  S.tps = null;
-  const ctl = new AbortController();
-  S.stream = { id: chat.id, ctl };
-  setBusy(true);
-  renderHeader();
-  renderThread();
-  scrollBottom();
-  loadChats();
-  let reached = false;
-  try {
-    const res = await post(chat); // also when the user leaves the chat meanwhile: the message must arrive
-    reached = true;
-    if (S.stream && S.stream.ctl === ctl) openQueue();
-    await readSSE(res, (ev) => {
-      if (ctl.signal.aborted) return;
-      if (ev.type === 'user') { // the first one is this message, shown already
-        if (ev.queued) item = addTurn(ev);
-        return;
-      }
-      if (ev.type === 'climb') { item = beginClimb(item, ev); return; }
-      applyEvent(item, ev);
-      scheduleRender();
-    }, ctl.signal);
-  } catch (e) {
-    if (e.name !== 'AbortError') {
-      item.parts.push({ type: 'error', text: e.message });
-      if (!reached) { toast('Message not sent: ' + e.message, true); restore(); }
-    }
-  }
-  if (!S.stream || S.stream.ctl !== ctl) { loadChats(); return; } // left the chat; it keeps running on the server
-  S.stream = null;
-  setBusy(false);
-  S.streamItem = null;
-  if (S.ui.notifications && document.hidden && 'Notification' in window && Notification.permission === 'granted') {
-    const text = item.parts.filter((p) => p.type === 'text').map((p) => p.text).join(' ').trim();
-    try { new Notification((S.chat && S.chat.title) || 'Noesys', { body: text.slice(0, 160) || 'Reply finished', icon: '/assets/icon.png' }); } catch { /* unsupported */ }
-  }
-  if (S.chat && S.chat.id === chat.id) {
-    await openChat(chat.id, { after: item }); // authoritative transcript (with edit indices)
-  }
-  loadChats();
-}
-
-/// The chat for a new message. The composer is locked from here on, so a second
-/// Enter can't start another chat while the first is being made. Null when it failed.
-async function startTurn(restore) {
-  const nav = S.nav;
-  if (addressed() && addressed() !== (S.chat && S.chat.id)) { // it would go to the chat before it
-    toast('The chat is still opening. Send it again in a moment.', true);
-    restore();
-    return null;
-  }
-  setBusy(true, true);
-  try { return await ensureChat(); } catch (e) {
-    toast(e.message, true);
-    if (nav === S.nav) setBusy(false);
-    restore();
-    return null;
-  }
-}
-
-/// Replace the conversation with a summary to free up context.
-async function compactChat(c) {
-  if (S.busy) { toast('Wait for the current reply to finish', true); return; }
-  if (!(await confirm2('Compact this chat?', 'A summary takes the place of all messages so far, for you and for the model. '
-    + 'This can\'t be undone, and file changes made in this chat can no longer be reverted here. Export the chat first if you want to keep it.', 'Compact'))) return;
-  if (S.busy || !S.chat || S.chat.id !== c.id) return;
-  const stream = { id: c.id, ctl: new AbortController() }; // leaving the chat doesn't stop it
-  S.stream = stream;
-  S.items.push({ role: 'notice', text: 'Summarising the conversation…' });
-  setBusy(true);
-  renderThread();
-  scrollBottom();
-  try {
-    await api(`/api/chats/${c.id}/compact`, { method: 'POST' });
-  } catch (e) { toast(e.message, true); }
-  if (S.stream !== stream) return; // the user is looking at something else
-  S.stream = null;
-  setBusy(false);
-  await openChat(c.id);
-}
 
 // ------------------------------------------------------------------ image generation
 
 const imagesReady = () => !!(S.ui.images && S.ui.images.enabled && S.ui.images.connection && S.ui.images.model);
 
-function setImageMode(on) {
-  S.imageMode = on && imagesReady();
-  $('#image-mode').hidden = !S.imageMode;
-  updateSend();
-  renderHeader();
-  if (S.imageMode) $('#input').focus();
-}
-
-async function generateImage(prompt, rewindTo, typed) {
-  if (S.busy) return;
-  const chat = await startTurn(() => restoreComposer(typed));
-  if (!chat) return;
-  const item = { role: 'assistant', parts: [{ type: 'image_pending' }] };
-  const stream = { id: chat.id, ctl: new AbortController() }; // leaving the chat doesn't stop the image
-  if (S.chat && S.chat.id === chat.id) {
-    if (rewindTo != null) {
-      const pos = S.items.findIndex((x) => x.role === 'user' && x.index === rewindTo);
-      if (pos >= 0) S.items = S.items.slice(0, pos);
-    }
-    S.items.push({ role: 'user', text: 'Generate an image: ' + prompt }, item);
-    S.streamItem = item;
-    S.stream = stream;
-    renderHeader();
-    renderThread();
-    scrollBottom();
-  }
-  loadChats();
-  try {
-    await api(`/api/chats/${chat.id}/image`, { method: 'POST', body: { prompt, rewind_to: rewindTo ?? null } });
-    item.parts = [];
-  } catch (e) {
-    item.parts = [{ type: 'error', text: e.message }];
-    if (S.stream === stream) restoreComposer(typed); else toast('Image generation failed: ' + e.message, true);
-  }
-  if (S.stream === stream) { // else the user is looking at something else
-    S.stream = null;
-    S.streamItem = null;
-    setBusy(false);
-    // A failed request isn't saved: keep it and its error on the screen. One that
-    // was to replace a picture left that picture alone: show it again.
-    if (item.parts.length && rewindTo == null) renderThread();
-    else await openChat(chat.id, { after: item });
-  }
-  loadChats();
-}
-
-function setBusy(b, noStop) {
-  S.busy = b;
-  S.canQueue = false; // see openQueue
-  $('#stop').hidden = !b || !!noStop; // image generation can't be stopped half-way
-  renderStatus();
-  renderQueue();
-  updateSend();
-  if (!b) refreshBudget();
-}
-
-/// While a reply runs, Send appears next to Stop once there is something to add.
-function updateSend() {
-  const btn = $('#send');
-  const some = !!$('#input').value.trim() || S.attachments.length > 0;
-  const queue = S.busy && S.canQueue && !S.imageMode;
-  btn.hidden = S.busy && !(queue && some);
-  const reading = !S.imageMode && S.attachments.some((a) => a.reading);
-  btn.disabled = !some || reading || (S.busy && !queue);
-  btn.title = reading ? 'Reading the attached files…' : queue ? 'Add to the running reply' : 'Send';
-  btn.setAttribute('aria-label', btn.title);
-}
-
 // ------------------------------------------------------------------ composer
 
-function autoGrow() {
-  const ta = $('#input');
-  if (!ta.offsetParent) { ta.style.height = ''; updateSend(); return; } // hidden (projects page): measure later
-  ta.style.height = 'auto';
-  ta.style.height = Math.min(ta.scrollHeight, 280) + 'px';
-  ta.style.overflowY = ta.scrollHeight > 280 ? 'auto' : 'hidden';
-  updateSend();
-}
-
-function renderAttachments() {
-  const box = $('#attachments');
-  box.innerHTML = '';
-  S.attachments.forEach((a, i) => {
-    const remove = h('button', { type: 'button', html: ICON.x, 'aria-label': 'Remove ' + a.name, onclick: () => { a.reading?.abort(); S.attachments.splice(i, 1); renderAttachments(); updateSend(); } });
-    if (a.image && !a.reading) {
-      box.append(h('span', { class: 'att att-img', title: a.name }, h('img', { src: a.url, alt: a.name, onclick: () => lightbox(a.url, a.name) }), remove));
-    } else {
-      box.append(h('span', { class: 'att' + (a.reading ? ' reading' : ''), title: a.reading ? 'Reading the file…' : `${a.text.length} characters` }, h('span', { html: a.reading ? ICON.spin : ICON.file }), a.name, remove));
-    }
-  });
-}
+/// A drag brings files, not text or a link.
+const hasFiles = (e) => e.dataTransfer && [...e.dataTransfer.types].includes('Files');
 
 const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
 const MAX_IMAGE_EDGE = 2048; // larger images are scaled down before sending
@@ -2360,30 +1108,6 @@ async function documentText(f, signal) {
   return api('/api/extract-text', { method: 'POST', body: f, signal });
 }
 
-/// It shows up at once and can be removed while it is read; Send waits for it.
-/// `read` returns what the attachment `a` holds.
-async function attach(a, read) {
-  a.reading = new AbortController();
-  const { signal } = a.reading;
-  const show = () => { renderAttachments(); updateSend(); };
-  S.attachments.push(a);
-  show();
-  try {
-    Object.assign(a, await read(signal));
-  } catch (e) {
-    if (!signal.aborted) toast(`${a.name}: ${e.message}`, true);
-    S.attachments = S.attachments.filter((x) => x !== a);
-  }
-  a.reading = null;
-  show();
-}
-
-const attachDocument = (f) => attach({ name: f.name, text: '' }, async (signal) => {
-  const doc = await documentText(f, signal);
-  if (doc.note && !signal.aborted) toast(`${f.name}: ${doc.note}`);
-  return { text: doc.text };
-});
-
 /// The text of a file. One that isn't Unicode is most likely in Windows' older
 /// encoding, such as a CSV from Excel: as UTF-8 it would lose every ä, é and €.
 async function fileText(f) {
@@ -2392,33 +1116,10 @@ async function fileText(f) {
   return old ? new TextDecoder('windows-1252').decode(await f.arrayBuffer()) : text;
 }
 
-async function addFiles(files) {
-  const reading = [];
-  let image = Promise.resolve(); // one after the other: scaling a photo takes much memory
-  for (const f of files) {
-    if (isDocument(f)) { reading.push(attachDocument(f)); continue; }
-    if (f.type.startsWith('image/') && f.type !== 'image/svg+xml') {
-      if (S.attachments.filter((a) => a.image).length >= 10) { toast('Attach at most 10 images per message', true); break; }
-      const before = image;
-      image = attach({ name: f.name || 'pasted image', image: true, url: '' }, async (signal) => { await before; return signal.aborted ? {} : imageAttachment(f); });
-      reading.push(image);
-      continue;
-    }
-    if (f.size > 2_000_000) { toast(`${f.name} is too large (2 MB max)`, true); continue; }
-    let text;
-    try { text = await fileText(f); } catch { toast(`${f.name} can't be read (folders can't be attached)`, true); continue; }
-    if (text.includes('\u0000')) { toast(`${f.name} looks like a binary file`, true); continue; }
-    S.attachments.push({ name: f.name, text });
-  }
-  renderAttachments();
-  updateSend();
-  await Promise.all(reading);
-}
-
 // ------------------------------------------------------------------ settings (Open WebUI layout)
 
 const UI_DEFAULTS = {
-  theme: 'dark', notifications: false, system: '', params: {},
+  theme: 'dark', notifications: false, session_sound: true, system: '', params: {},
   chat_bubble: true, widescreen: false, direction: 'ltr', ui_scale: 1, show_name: false,
   suggestions: true, show_usage: true, title_generation: true, expand_details: false,
   ctrl_enter: false, autoscroll: true, name: 'User', hidden_models: [],
@@ -2447,19 +1148,15 @@ function applyUi() {
   const c = document.body.classList;
   c.toggle('wide', !!S.ui.widescreen);
   c.toggle('hide-usage', !S.ui.show_usage);
-  const dir = S.ui.direction === 'rtl' ? 'rtl' : 'ltr';
-  $('#thread').dir = dir;
-  $('#input').dir = dir;
   const scale = +S.ui.ui_scale || 1;
   document.body.style.zoom = scale !== 1 ? scale : '';
   document.body.style.setProperty('--ui-scale', scale); // vh and vw grow with the zoom too; the CSS divides by this
   renderUserButton();
-  if (S.imageMode && !imagesReady()) setImageMode(false);
+  for (const v of views) v.applyLook();
 }
 
 function rerenderAll() {
-  renderHeader();
-  renderThread();
+  for (const v of views) { v.renderHeader(); v.renderThread(); }
   fillModelOptions();
 }
 
@@ -2779,7 +1476,8 @@ function generalTab(el, m) {
           if ((await Notification.requestPermission()) !== 'granted') toast('This browser is blocking notifications for this page', true);
         }
         return saveUi({ notifications: on });
-      }), 'Notify me when a reply finishes while this tab is in the background.')),
+      }), 'Notify me when a reply finishes while this tab is in the background.'),
+      row('Sound of sessions', toggle(S.ui.session_sound !== false, (on) => wkMute(!on)), 'When several sessions work side by side: a soft sound when one is done, failed or waits for you.')),
     hr(),
     section('System Prompt', sys,
       h('div', { class: 'st-help' }, 'Added to every chat. In Agent mode it is appended to Noesys\'s own instructions.')),
@@ -3320,6 +2018,9 @@ function aboutTab(el) {
       kv('Projects', 'Ctrl+Shift+P'),
       kv('Toggle sidebar', 'Ctrl+Shift+S'),
       kv('Toggle side panel', 'Ctrl+Shift+E'),
+      kv('Sessions: go to one', 'Alt+1 … Alt+6'),
+      kv('Sessions: maximize, minimize', 'Alt+↑ · Alt+↓'),
+      kv('Sessions: new one', 'Alt+N'),
       kv('Stop the reply', 'Esc')));
 }
 
@@ -3440,6 +2141,7 @@ function projectsPage() {
 function projectMenu(anchor, p, onPage = false) {
   const entries = [];
   if (!onPage) entries.push({ label: 'Open', icon: ICON.folder, run: () => (location.hash = '#/p/' + p.id) });
+  if (!p.archived) entries.push({ label: 'Multi-session workspace', sub: 'Up to six chats side by side', icon: ICON.windows, run: () => (location.hash = '#/w/' + p.id) });
   entries.push(
     { label: 'Edit details', icon: ICON.edit, run: () => editProjectDetails(p) },
     { label: p.pinned ? 'Unpin' : 'Pin', icon: ICON.star, run: () => patchProject(p.id, { pinned: !p.pinned }) },
@@ -3561,7 +2263,8 @@ function projectHeader() {
       p.pinned ? h('span', { class: 'pc-pin', title: 'Pinned', html: ICON.star }) : null,
       h('button', { class: 'icon-btn sm', html: ICON.more, title: 'Project options', 'aria-label': 'Project options',
         onclick: (e) => projectMenu(e.currentTarget, { ...p, chat_count: S.project.chats.length }, true) })),
-    p.description ? h('p', { class: 'ph-desc' }, p.description) : null);
+    p.description ? h('p', { class: 'ph-desc' }, p.description) : null,
+    p.archived ? null : wkProjectCard(p));
 }
 
 function renderProjectChats() {
@@ -3710,8 +2413,7 @@ async function moveToProject(c) {
 
 const skillCache = { at: 0, cwd: null, list: [], include_claude: false, user_dir: '', python_available: null, error: '' };
 
-async function loadSkills(force = false) {
-  const cwd = current().cwd || '';
+async function loadSkills(force = false, cwd = current().cwd || '') {
   if (!force && skillCache.cwd === cwd && skillCache.at && Date.now() - skillCache.at < 15000) return skillCache.list;
   try {
     const r = await api('/api/skills' + (cwd ? '?cwd=' + encodeURIComponent(cwd) : ''));
@@ -3733,122 +2435,6 @@ async function loadSkills(force = false) {
 }
 
 const SKILL_SOURCE = { user: 'Yours', claude: 'Claude', project: 'This folder' };
-
-// --- the menu above the message box: skills with /, files with @
-
-/// `asked` counts the questions, so that an old answer doesn't open the menu again.
-const slash = { el: null, rows: [], hl: 0, asked: 0 };
-
-function openSlash(title, hint) {
-  if (!slash.el) {
-    slash.el = h('div', { class: 'slash-menu', role: 'listbox' });
-    slash.el.onmousedown = (e) => e.preventDefault(); // keep focus in the message box
-    $('#composer').append(slash.el);
-  }
-  slash.el.setAttribute('aria-label', title);
-  slash.el.innerHTML = '';
-  slash.el.append(h('div', { class: 'slash-head' }, h('span', {}, title), h('span', { class: 'kbd-hint' }, `↑↓ to choose · Enter to ${hint} · Esc to close`)));
-}
-
-function closeSlash() {
-  slash.asked++;
-  if (slash.el) slash.el.remove();
-  slash.el = null;
-  slash.rows = [];
-}
-
-function updateMenu() {
-  const word = fileWord();
-  if (word) updateFiles(word); else updateSlash();
-}
-
-/// The word with an @ that the caret is at the end of: where it starts, and what follows the @.
-/// A path with spaces is in quotes.
-function fileWord() {
-  const input = $('#input'), before = input.value.slice(0, input.selectionStart);
-  const m = /(?:^|[\s(])(@(?:"([^"\n]*)|([^\s@"]*)))$/.exec(before);
-  return m && current().mode === 'agent' && !S.imageMode ? { at: before.length - m[1].length, q: m[2] ?? m[3] } : null;
-}
-
-async function updateFiles(word) {
-  const asked = ++slash.asked;
-  let files = [];
-  try { ({ files } = await api(`/api/files?path=${encodeURIComponent(workspaceCwd())}&q=${encodeURIComponent(word.q)}`)); } catch { /* then there is nothing to choose */ }
-  if (asked !== slash.asked) return; // typed on meanwhile
-  if (!files.length) { closeSlash(); return; }
-  openSlash('Files', 'insert');
-  slash.rows = files.map((file) => {
-    const folder = file.endsWith('/');
-    return h('button', { type: 'button', class: 'slash-row', role: 'option', onclick: () => chooseFile(file) },
-      h('span', { class: 'slash-icon', html: folder ? ICON.folder : ICON.file }),
-      h('span', { class: 'slash-txt' }, h('span', { class: 'slash-name' }, baseName(file) + (folder ? '/' : '')), h('span', { class: 'slash-desc' }, file)));
-  });
-  slash.el.append(...slash.rows);
-  slash.hl = 0;
-  markSlash();
-}
-
-function chooseFile(file) {
-  const input = $('#input'), word = fileWord();
-  if (!word) { closeSlash(); return; }
-  const folder = file.endsWith('/'), rest = input.value.slice(input.selectionStart);
-  const quote = /\s/.test(file) ? '"' : '';
-  const before = input.value.slice(0, word.at) + '@' + quote + file + (folder ? '' : quote + ' ');
-  input.value = before + (folder ? rest : rest.replace(/^ /, ''));
-  autoGrow();
-  input.focus();
-  input.setSelectionRange(before.length, before.length);
-  if (folder) updateMenu(); else closeSlash(); // a folder: go on with what is in it
-}
-
-async function updateSlash() {
-  const asked = ++slash.asked;
-  const v = $('#input').value;
-  // The menu is for the first word, while the caret is in it.
-  const m = /^\/([\w.\-]*)(?=\s|$)/.exec(v);
-  if (!m || S.imageMode || $('#input').selectionStart > m[0].length) { closeSlash(); return; }
-  const list = await loadSkills();
-  if (asked !== slash.asked || $('#input').value !== v) return; // typed on meanwhile
-  const needle = m[1].toLowerCase();
-  const shown = list.filter((s) => s.enabled && (!needle || s.name.toLowerCase().includes(needle) || s.description.toLowerCase().includes(needle)))
-    .sort((a, b) => (b.name.toLowerCase().startsWith(needle) - a.name.toLowerCase().startsWith(needle)) || a.name.localeCompare(b.name));
-  openSlash('Skills', 'use');
-  slash.rows = shown.map((s) => h('button', { type: 'button', class: 'slash-row', role: 'option', onclick: () => chooseSlash(s.name) },
-    h('span', { class: 'slash-icon', html: ICON.bolt }),
-    h('span', { class: 'slash-txt' }, h('span', { class: 'slash-name' }, '/' + s.name), h('span', { class: 'slash-desc' }, s.description || 'No description')),
-    h('span', { class: 'slash-src' }, SKILL_SOURCE[s.source] || s.source)));
-  if (slash.rows.length) slash.el.append(...slash.rows);
-  else if (!list.length && skillCache.error) slash.el.append(h('div', { class: 'slash-empty' }, 'Could not load skills: ' + skillCache.error + ' ',
-    h('button', { type: 'button', class: 'link-btn', onclick: () => { skillCache.at = 0; updateSlash(); } }, 'Retry')));
-  else slash.el.append(h('div', { class: 'slash-empty' }, list.length ? 'No skill matches.' : 'No skills yet. ',
-    h('button', { type: 'button', class: 'link-btn', onclick: () => { closeSlash(); openSettings('skills'); } }, list.length ? 'Manage skills' : 'Create one')));
-  slash.hl = 0;
-  markSlash();
-}
-
-function markSlash() {
-  slash.rows.forEach((r, i) => { r.classList.toggle('hl', i === slash.hl); if (i === slash.hl) r.scrollIntoView({ block: 'nearest' }); });
-}
-
-function chooseSlash(name) {
-  const input = $('#input');
-  input.value = '/' + name + ' ' + input.value.replace(/^\/[\w.\-]*\s*/, '');
-  closeSlash();
-  autoGrow();
-  input.focus();
-  input.setSelectionRange(input.value.length, input.value.length);
-}
-
-/// Keys for the menu; true when the key was used.
-function slashKey(e) {
-  if (!slash.el) return false;
-  if (e.key === 'Escape') { closeSlash(); return true; }
-  if (!slash.rows.length) return false;
-  if (e.key === 'ArrowDown') { slash.hl = (slash.hl + 1) % slash.rows.length; markSlash(); return true; }
-  if (e.key === 'ArrowUp') { slash.hl = (slash.hl - 1 + slash.rows.length) % slash.rows.length; markSlash(); return true; }
-  if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') { slash.rows[slash.hl].click(); return true; }
-  return false;
-}
 
 // --- Settings → Personalization (memory)
 
@@ -4274,6 +2860,7 @@ function route() {
   else if ((m = hash.match(/^#\/planner\/item\/(\w+)/))) showPlannerItem(m[1]);
   else if ((m = hash.match(/^#\/planner(?:\/(list|board|calendar|trash))?/))) showPlanner(m[1] || 'today');
   else if ((m = hash.match(/^#\/p\/([\w-]+)/))) openProject(m[1]);
+  else if ((m = hash.match(/^#\/w\/([\w-]+)(?:\/([\w-]+))?/))) showWorkspace(m[1], m[2]);
   else if (S.chat || S.view !== 'chat' || S.draft.project) newChat();
   if (innerWidth <= 860) document.body.classList.add('sb-closed');
   if (!PANEL_WIDE.matches) showPanel(false);
@@ -4343,8 +2930,6 @@ function bind() {
   let searchTimer;
   $('#search').oninput = (e) => { clearTimeout(searchTimer); searchTimer = setTimeout(() => { S.search = e.target.value.trim(); loadChats(); }, 200); };
 
-  $('#model-btn').onclick = (e) => ($('#menu-root').firstChild ? closeMenu() : modelPicker(e.currentTarget));
-  $('#role-btn').onclick = (e) => ($('#menu-root').firstChild ? closeMenu() : agentMenu(e.currentTarget));
   $('#set-default').onclick = async () => {
     const model = current().model;
     try {
@@ -4355,62 +2940,10 @@ function bind() {
       toast(`${model} is now the default model`);
     } catch (e) { toast(e.message, true); }
   };
-  document.querySelectorAll('#mode-seg button').forEach((b) => (b.onclick = () => { if (b.dataset.mode !== current().mode) setField('mode', b.dataset.mode); }));
-  $('#perm-btn').onclick = (e) => permMenu(e.currentTarget);
-  $('#plus').onclick = (e) => plusMenu(e.currentTarget);
-  $('#cwd-btn').onclick = chooseWorkspace;
   $('#chat-menu').onclick = (e) => S.chat && chatMenu(e.currentTarget, S.chat);
 
-  const input = $('#input');
-  input.oninput = () => { autoGrow(); updateMenu(); };
-  input.addEventListener('blur', () => setTimeout(() => { if (document.activeElement !== input) closeSlash(); }, 150));
-  input.onkeydown = (e) => {
-    if (!e.isComposing && slashKey(e)) { e.preventDefault(); e.stopPropagation(); return; }
-    if (e.key !== 'Enter' || e.isComposing) return;
-    const go = S.ui.ctrl_enter ? (e.ctrlKey || e.metaKey) : !e.shiftKey && !e.ctrlKey;
-    if (go) { e.preventDefault(); $('#composer').requestSubmit(); }
-  };
-  $('#composer').onsubmit = (e) => {
-    e.preventDefault();
-    const text = input.value.trim();
-    if ((!text && !S.attachments.length) || (S.busy && (!S.canQueue || S.imageMode))) return;
-    const typed = input.value;
-    if (S.imageMode) {
-      if (!text) { toast('Describe the image to generate', true); return; }
-      input.value = '';
-      autoGrow();
-      generateImage(text, undefined, typed);
-      return;
-    }
-    if (S.attachments.some((a) => a.reading)) { toast('Wait until the attached files are read, or remove them'); return; }
-    input.value = '';
-    autoGrow();
-    closeSlash();
-    const onlyImages = S.attachments.length && S.attachments.every((a) => a.image);
-    const message = text || (onlyImages ? '' : 'Please look at the attached file(s).');
-    if (S.busy) queueMessage(message, typed);
-    else send(message, undefined, undefined, typed);
-  };
-  $('#stop').onclick = async () => { if (S.chat) { try { await api(`/api/chats/${S.chat.id}/stop`, { method: 'POST' }); } catch (e) { toast(e.message, true); } } };
-  $('#image-mode').onclick = () => setImageMode(false);
-  input.addEventListener('paste', (e) => {
-    const files = [...(e.clipboardData ? e.clipboardData.files : [])].filter((f) => f.type.startsWith('image/'));
-    if (files.length) { e.preventDefault(); addFiles(files); }
-  });
-  $('#file').onchange = (e) => { addFiles([...e.target.files]); e.target.value = ''; };
-  // Drop files anywhere on the chat area; the composer shows a dashed outline meanwhile.
-  const main = $('#main');
-  const isFiles = (e) => e.dataTransfer && [...e.dataTransfer.types].includes('Files');
-  main.addEventListener('dragover', (e) => { if (isFiles(e)) { e.preventDefault(); $('#composer').classList.add('drag'); } });
-  main.addEventListener('dragleave', (e) => { if (!main.contains(e.relatedTarget)) $('#composer').classList.remove('drag'); });
-  main.addEventListener('drop', (e) => {
-    if (!isFiles(e)) return;
-    e.preventDefault();
-    $('#composer').classList.remove('drag');
-    if (!isPage(S.view)) addFiles([...e.dataTransfer.files]); // no composer there
-  });
   // Anywhere else the browser would open the file in place of Noesys.
-  for (const type of ['dragover', 'drop']) window.addEventListener(type, (e) => { if (isFiles(e)) e.preventDefault(); });
+  for (const type of ['dragover', 'drop']) window.addEventListener(type, (e) => { if (hasFiles(e)) e.preventDefault(); });
 
   document.addEventListener('click', (e) => {
     const b = e.target.closest('[data-copy-code]');
@@ -4432,12 +2965,12 @@ function bind() {
     if (mod && e.shiftKey && !e.altKey && k === 'e' && S.view === 'chat') { e.preventDefault(); showPanel(!panelOpen()); }
     // While an input method is composing, Esc only takes back what it is composing.
     if (e.key === 'Escape' && !e.isComposing) {
-      const menuOpen = $('#menu-root').children.length;
       const top = $('#modal-root').lastElementChild;
-      if (menuOpen) $('#menu-root').innerHTML = '';
+      if (menuOpen()) closeMenu();
       else if (top) { if (top.closeModal) top.closeModal(); }
       else if (e.target.id === 'search' && e.target.value) return; // Esc empties the search box
       else if (plClose()) return;
+      else if (S.view === 'workspace') wkStop();
       else if (!$('#stop').hidden) $('#stop').click();
     }
   });
@@ -4447,14 +2980,16 @@ function bind() {
 
 // ------------------------------------------------------------------ spending
 
-/// Say above the message box that the monthly limit is reached.
+/// Say above the message box, and above the windows of the sessions, that the monthly limit is reached.
 function showBudget(s) {
-  const el = $('#budget');
-  el.hidden = !(s && s.over);
-  if (el.hidden) return;
-  el.className = s.stop ? 'stop' : '';
-  el.textContent = s.problem || `Monthly spending limit reached: about ${money(s.spent)} of ${money(s.dollars)}.` + (s.stop ? ' New messages are refused. Click to change the limit.' : '');
-  el.onclick = () => openSettings('spending');
+  for (const el of [$('#budget'), $('#wk-budget')]) {
+    if (!el) continue;
+    el.hidden = !(s && s.over);
+    if (el.hidden) continue;
+    el.className = s.stop ? 'stop' : '';
+    el.textContent = s.problem || `Monthly spending limit reached: about ${money(s.spent)} of ${money(s.dollars)}.` + (s.stop ? ' New messages are refused. Click to change the limit.' : '');
+    el.onclick = () => openSettings('spending');
+  }
 }
 
 let budgetAsked = 0;
@@ -4578,12 +3113,13 @@ async function boot() {
   resetDraft();
   renderHeader();
   // Open a linked chat or project right away instead of flashing the new-chat screen first.
-  if (!/^#\/(c|p|projects|planner)/.test(location.hash)) renderThread();
+  if (!/^#\/(c|p|w|projects|planner)/.test(location.hash)) renderThread();
   if (PANEL_WIDE.matches) showPanel(localStorage.getItem('noesys.panel') !== '0', false);
   const lists = Promise.all([loadChats(), refreshModels(), loadProjects()]);
   route();
   await lists;
   if (S.view === 'planner') renderThread(); // now with the names of the projects
+  if (S.view === 'workspace') { renderHeader(); return; }
   autoGrow();
   $('#input').focus();
 }

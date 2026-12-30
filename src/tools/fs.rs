@@ -82,6 +82,7 @@ fn read_text(path: &Path) -> Result<Decoded> {
 fn existing(ctx: &ToolCtx, input: &Value) -> Result<PathBuf> {
     let path = ctx.resolve(str_arg(input, "file_path")?);
     if !path.exists() {
+        ctx.mark_seen(&path); // the model knows now, also when another chat deleted it
         bail!("{} does not exist.{}", path.display(), instead(ctx, &path));
     }
     Ok(path)
@@ -90,15 +91,18 @@ fn existing(ctx: &ToolCtx, input: &Value) -> Result<PathBuf> {
 pub fn read(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
     let path = existing(ctx, input)?;
     if is_image(&path) {
+        ctx.mark_seen(&path);
         return read_image(&path);
     }
     if std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > MAX_FILE_BYTES) {
+        ctx.mark_seen(&path);
         return read_part(ctx, &path, input);
     }
-    ctx.mark_read(&path); // before reading: a change meanwhile must show later
-    let text = read_text(&path).inspect_err(|_| {
-        ctx.read_files.lock().unwrap().remove(&super::normalize(&path));
-    })?;
+    let text = {
+        let _still = ctx.still(&path); // not when another chat has written only half of it
+        ctx.mark_read(&path); // before reading: a change meanwhile must show later
+        read_text(&path).inspect_err(|_| ctx.forget_read(&path))?
+    };
     numbered(ctx, &path, &text.text, input)
 }
 
@@ -191,6 +195,7 @@ pub async fn read_document(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
     if std::fs::metadata(&path)?.len() > crate::documents::MAX_BYTES as u64 {
         bail!("{}: {}", path.display(), crate::documents::too_large());
     }
+    ctx.mark_seen(&path);
     let doc = crate::documents::extract(std::fs::read(&path)?).await.map_err(|e| anyhow!("{}: {e}", path.display()))?;
     // A paragraph is one line here, and long lines would be cut.
     let text: Vec<String> = doc.text.lines().flat_map(wrap).collect();
@@ -261,6 +266,7 @@ fn numbered(ctx: &ToolCtx, path: &Path, text: &str, input: &Value) -> Result<Too
 pub fn write(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
     let path = ctx.resolve(str_arg(input, "file_path")?);
     let content = str_arg(input, "content")?;
+    let mut target = ctx.change(&path);
     let existed = path.exists();
     if existed && !ctx.was_read(&path) {
         bail!("{} already exists; Read it before overwriting", path.display());
@@ -270,12 +276,9 @@ pub fn write(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
     }
     // A UTF-16 file stays one.
     let bytes = if existed { read_text(&path)?.encode(content) } else { content.as_bytes().to_vec() };
-    ctx.before_change(&path)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&path, bytes)?;
+    target.write(&path, &bytes)?;
     ctx.mark_read(&path);
+    target.done();
     Ok(ToolOutput::ok(format!(
         "{} {} ({} lines)",
         if existed { "Overwrote" } else { "Created" },
@@ -298,9 +301,31 @@ pub fn edit(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
     if !ctx.was_read(&path) {
         bail!("Read {} before editing it", path.display());
     }
-    // Asked before the file is read: after a change the model hasn't seen, Write must go on refusing.
-    let as_read = ctx.is_as_read(&path);
-    let file = read_text(&path)?;
+    // Other chats can get to the file while the new text is worked out. When one did, the
+    // edit begins again with what is there then.
+    for _ in 0..100 {
+        let (as_read, file) = {
+            let _still = ctx.still(&path);
+            // Asked before the file is read: after a change the model hasn't seen, Write must go on refusing.
+            (ctx.is_as_read(&path), read_text(&path)?)
+        };
+        let (updated, out) = edited(&path, &file, old, new, replace_all)?;
+        let mut target = ctx.change(&path);
+        if !target.holds(&path, &file.encode(&file.text)) {
+            continue;
+        }
+        target.write(&path, &file.encode(&updated))?;
+        if as_read {
+            ctx.mark_read(&path);
+        }
+        target.done();
+        return Ok(ToolOutput::ok(out));
+    }
+    bail!("{} was changed again and again meanwhile; try once more", path.display())
+}
+
+/// The new text of a file, and what the model is told about it.
+fn edited(path: &Path, file: &Decoded, old: &str, new: &str, replace_all: bool) -> Result<(String, String)> {
     if !file.exact {
         // Writing it back would replace every character that wasn't understood, for good.
         bail!("{} is not UTF-8 text, so Edit would damage it; change it with a command that knows its encoding", path.display());
@@ -347,11 +372,6 @@ pub fn edit(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
     if updated == *text {
         bail!("this edit changes nothing in {}", path.display());
     }
-    ctx.before_change(&path)?;
-    std::fs::write(&path, file.encode(&updated))?;
-    if as_read {
-        ctx.mark_read(&path);
-    }
     // Show a little context around the first change.
     let line_no = line_at(places[0].0); // the text before it is unchanged
     let snippet: Vec<String> = updated
@@ -361,13 +381,14 @@ pub fn edit(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
         .take(new.lines().count().max(1) + 5)
         .map(|(i, l)| format!("{:>6}\t{}", i + 1, short(l)))
         .collect();
-    Ok(ToolOutput::ok(format!(
+    let out = format!(
         "Edited {} ({count} replacement{}){note}. Around line {}:\n{}",
         path.display(),
         if count != 1 { "s" } else { "" },
         line_no,
         snippet.join("\n")
-    )))
+    );
+    Ok((updated, out))
 }
 
 /// The files below `root`, and the names of the folders that were left out: those of
@@ -661,8 +682,9 @@ pub fn ls(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_ctx;
+    use super::super::{test_chats, test_ctx, test_end};
     use super::*;
+    use crate::journal::{self, Kind};
     use serde_json::json;
 
     #[test]
@@ -791,6 +813,102 @@ mod tests {
         // What the agent wrote or edited itself needs no new Read.
         edit(&ctx, &json!({"file_path": "a.txt", "old_string": "agent", "new_string": "agent 2"})).unwrap();
         over().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn two_chats_that_change_one_file_at_the_same_moment_lose_nothing() {
+        let ([a, b], ws, dir) = test_chats("moment");
+        let lines: String = (0..30).flat_map(|i| ["a", "b"].map(|c| format!("{c}{i};\n"))).collect();
+        std::fs::write(ws.join("both.txt"), &lines).unwrap();
+        let made = std::sync::atomic::AtomicUsize::new(0);
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            for (ctx, c) in [(&a, "a"), (&b, "b")] {
+                let (made, start) = (&made, &start);
+                s.spawn(move || {
+                    read(ctx, &json!({"file_path": "both.txt"})).unwrap();
+                    start.wait();
+                    for i in 0..30 {
+                        let edited = edit(ctx, &json!({"file_path": "both.txt", "old_string": format!("{c}{i};"), "new_string": format!("{c}{i} done;")}));
+                        // Neither goes on before both have changed it. Or one could be done before
+                        // the other begins, and then nothing is shared.
+                        if i == 0 {
+                            start.wait();
+                        }
+                        edited.unwrap();
+                        // Only one of them creates a file. The other one has to read it first.
+                        match write(ctx, &json!({"file_path": format!("new/{i}.txt"), "content": c})) {
+                            Ok(_) => { made.fetch_add(1, Ordering::Relaxed); }
+                            Err(e) => assert!(e.to_string().contains("already exists; Read it"), "{e}"),
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(std::fs::read_to_string(ws.join("both.txt")).unwrap(), lines.replace(';', " done;"));
+        assert_eq!(made.into_inner(), 30);
+        let (of_a, of_b) = (test_end(&a, &dir), test_end(&b, &dir));
+        assert_eq!(of_a.len() + of_b.len(), 32, "each new file belongs to one of them: {of_a:?} {of_b:?}");
+        assert!(of_a.iter().chain(&of_b).any(|f| f == "edited both.txt*"), "{of_a:?} {of_b:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn what_another_chat_did_is_news_until_the_file_is_read() {
+        let ([a, b], ws, dir) = test_chats("news");
+        let f = ws.join("f.txt");
+        let input = json!({"file_path": "f.txt"});
+        let others = |ctx: &ToolCtx, name: &str| -> Vec<(String, Kind, bool)> {
+            journal::by_others(ctx, &ws.join(name)).into_iter().map(|t| (t.chat.replace("news-", ""), t.kind, t.unseen)).collect()
+        };
+        let of_b = |kind, unseen| vec![("b".to_string(), kind, unseen)];
+        write(&b, &json!({"file_path": "f.txt", "content": "one\ntwo\n"})).unwrap();
+        assert_eq!(others(&a, "f.txt"), of_b(Kind::Created, true));
+        assert!(others(&b, "f.txt").is_empty() && others(&a, "other.txt").is_empty());
+        read(&a, &input).unwrap();
+        assert_eq!(others(&a, "f.txt"), of_b(Kind::Created, false));
+        edit(&b, &json!({"file_path": "f.txt", "old_string": "one", "new_string": "1"})).unwrap();
+        assert_eq!(others(&a, "f.txt"), of_b(Kind::Edited, true));
+        let e = write(&a, &json!({"file_path": "f.txt", "content": "all of it"})).err().expect("an error").to_string();
+        assert!(e.contains("changed since you read it"), "{e}");
+        // An edit fits in, but the model still hasn't seen what b did.
+        edit(&a, &json!({"file_path": "f.txt", "old_string": "two", "new_string": "2"})).unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "1\n2\n");
+        assert_eq!(others(&a, "f.txt"), of_b(Kind::Edited, true));
+        read(&a, &input).unwrap();
+        std::fs::write(&f, "the user\n").unwrap();
+        assert_eq!(others(&a, "f.txt"), of_b(Kind::Edited, false), "that was not b");
+
+        // What can't be read as text, or is no longer there, has been seen too.
+        b.change(&ws.join("i.dat")).write(&ws.join("i.dat"), &crate::images::tests::png(2, 2)).unwrap();
+        assert_eq!(others(&a, "i.dat"), of_b(Kind::Created, true));
+        read(&a, &json!({"file_path": "i.dat"})).unwrap();
+        assert_eq!(others(&a, "i.dat"), of_b(Kind::Created, false));
+        assert!(!a.was_read(&ws.join("i.dat")));
+        std::fs::remove_file(&f).unwrap();
+        journal::wrote(&b.chat, &journal::hold(&f), Some(1), None);
+        assert_eq!(others(&a, "f.txt"), of_b(Kind::Deleted, true));
+        assert!(read(&a, &input).is_err());
+        assert_eq!(others(&a, "f.txt"), of_b(Kind::Deleted, false));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_terminal_is_no_chat() {
+        let ([a, _], ws, dir) = test_chats("terminal");
+        let (mut ctx, own) = test_ctx("terminal-itself");
+        ctx.cwd = ws.clone();
+        ctx.chat.clear();
+        write(&a, &json!({"file_path": "f.txt", "content": "a"})).unwrap();
+        // It neither waits for others nor asks who they were, and nobody hears of it.
+        let held = journal::hold(&ws.join("f.txt"));
+        read(&ctx, &json!({"file_path": "f.txt"})).unwrap();
+        edit(&ctx, &json!({"file_path": "f.txt", "old_string": "a", "new_string": "b"})).unwrap();
+        write(&ctx, &json!({"file_path": "f.txt", "content": "c"})).unwrap();
+        drop(held);
+        assert!(journal::by_others(&ctx, &ws.join("f.txt")).is_empty() && journal::by_others(&a, &ws.join("f.txt")).is_empty());
+        let _ = std::fs::remove_dir_all(own);
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -267,16 +267,23 @@ pub fn create(include_secrets: bool) -> Result<(Vec<u8>, Summary)> {
 }
 
 fn create_in(base: &Path, include_secrets: bool) -> Result<(Vec<u8>, Summary)> {
-    let files = collect(base);
-    let names: Vec<String> = files.iter().map(|(r, _)| r.clone()).collect();
-    let (chats, images) = count(&names);
+    pack(&collect(base), include_secrets)
+}
+
+fn pack(files: &[(String, PathBuf)], include_secrets: bool) -> Result<(Vec<u8>, Summary)> {
+    let mut names = Vec::new();
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let deflate = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     // Images and other compressed formats gain nothing from deflate.
     let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     let mut bytes = 0u64;
-    for (rel, path) in &files {
-        let mut data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    for (rel, path) in files {
+        let mut data = match std::fs::read(path) {
+            // Listed a moment ago, and deleted since: a chat, for example.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            read => read.with_context(|| format!("reading {}", path.display()))?,
+        };
+        names.push(rel.clone());
         if has_secrets(rel) && !include_secrets {
             // Never fall back to the raw file: it would carry the keys along.
             let mut v = parse(rel, &data)
@@ -290,6 +297,7 @@ fn create_in(base: &Path, include_secrets: bool) -> Result<(Vec<u8>, Summary)> {
         zip.start_file(rel.as_str(), opts)?;
         zip.write_all(&data)?;
     }
+    let (chats, images) = count(&names);
     let manifest = json!({
         "app": "noesys",
         "format": 1,
@@ -298,12 +306,12 @@ fn create_in(base: &Path, include_secrets: bool) -> Result<(Vec<u8>, Summary)> {
         "secrets": include_secrets,
         "chats": chats,
         "images": images,
-        "files": files.len(),
+        "files": names.len(),
     });
     zip.start_file(MANIFEST, deflate)?;
     zip.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
     let out = zip.finish()?.into_inner();
-    Ok((out, Summary { chats, images, files: files.len(), bytes }))
+    Ok((out, Summary { chats, images, files: names.len(), bytes }))
 }
 
 /// Unpack a backup into ~/.noesys. Files in the backup replace those with the
@@ -485,6 +493,17 @@ mod tests {
 
     fn text(dir: &Path, f: &str) -> String {
         std::fs::read_to_string(dir.join(f)).unwrap()
+    }
+
+    #[test]
+    fn a_chat_that_is_deleted_meanwhile_does_not_stop_the_backup() {
+        let here = folder("gone", &[("NOESYS.md", "notes"), ("webui/chats/a.json", "{}"), ("webui/chats/b.json", "{}")]);
+        let files = collect(&here);
+        std::fs::remove_file(here.join("webui/chats/a.json")).unwrap();
+        let (zip, sum) = pack(&files, false).unwrap();
+        assert_eq!((sum.chats, sum.files), (1, 2));
+        assert_eq!(restore_in(&here, &zip).unwrap().0.files, 2);
+        let _ = std::fs::remove_dir_all(here);
     }
 
     #[test]

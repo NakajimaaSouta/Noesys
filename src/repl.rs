@@ -73,6 +73,7 @@ fn new_chat(old: &tools::ToolCtx) -> Arc<tools::ToolCtx> {
     let perms = Permissions::new(&old.config.permissions, Approver::Terminal);
     perms.set_mode(old.perms.mode.lock().unwrap().clone());
     Arc::new(tools::ToolCtx {
+        chat: String::new(),
         cwd: old.cwd.clone(),
         config: old.config.clone(),
         router: std::sync::RwLock::new(old.router()).into(),
