@@ -110,6 +110,14 @@ body.sb-closed #sidebar { margin-left: calc(-1 * var(--sidebar-w)); }
 .search input:focus::placeholder { color: var(--text-3); font-weight: 400; }
 .search input::-webkit-search-cancel-button { filter: grayscale(1); }
 .search:focus-within kbd { opacity: 0; }
+/* Chat | Code */
+.sides { display: grid; grid-template-columns: 1fr 1fr; gap: 2px; margin: 4px 8px 8px; padding: 3px; border-radius: 12px; background: var(--bg-3); }
+.sides button { display: flex; align-items: center; justify-content: center; gap: 7px; min-height: 32px; border-radius: 9px; font-size: 13.5px; font-weight: 500; color: var(--text-2); transition: background .15s, color .15s; }
+.sides svg { width: 15px; height: 15px; }
+.sides button:hover { color: var(--text); }
+.sides button.on { background: var(--bg-4); color: var(--text); font-weight: 600; }
+[data-theme="light"] .sides button.on { background: #fff; box-shadow: var(--shadow-sm); }
+body.side-chat #ws-card { display: none; }
 /* active workspace card */
 .ws-card { margin: 4px 8px 8px; padding: 8px 8px 8px 9px; display: flex; align-items: center; gap: 6px; border: 1px solid var(--hairline); border-radius: 12px; background: var(--card); transition: background .14s, border-color .14s; }
 .ws-card:hover { background: var(--card-hover); border-color: var(--hairline-strong); }
@@ -593,7 +601,7 @@ a.sb-item { text-decoration: none; }
 .modal-actions .btn svg, .page-head .btn svg, .proj-empty .btn svg { width: 16px; height: 16px; }
 
 /* list page */
-#main.is-page #composer-wrap, #main.is-page #below, #main.is-page .model-sel, #main.is-page #mode-seg,
+#main.is-page #composer-wrap, #main.is-page #below, #main.is-page .model-sel,
 #main.is-page #usage, #main.is-page #chat-menu { display: none !important; }
 #main.is-page #thread { max-width: 1040px; }
 .page { padding: 8px 0 40px; }
@@ -642,6 +650,7 @@ a.sb-item { text-decoration: none; }
 .ph-title h1 { margin: 0; font-size: 26px; font-weight: 600; letter-spacing: -.02em; line-height: 1.25; min-width: 0; overflow-wrap: anywhere; }
 .ph-desc { margin: 0; color: var(--text-2); font-size: 14px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 .proj-chats { max-width: var(--col); margin: 0 auto; }
+.pchat + .sugg-head { margin-top: 18px; }
 .pchat { display: flex; flex-direction: column; gap: 2px; padding: 11px 14px; border-radius: var(--r); color: var(--text); text-decoration: none; border-bottom: 1px solid var(--border); transition: background .12s; }
 .pchat:hover { background: var(--bg-2); }
 .pchat-t { font-weight: 500; font-size: 14px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }

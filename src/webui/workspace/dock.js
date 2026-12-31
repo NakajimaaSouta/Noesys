@@ -172,7 +172,7 @@ function wkMenu(anchor, chat, above = false) {
     { sep: true },
     ...(c ? [
       { label: 'Model', sub: w.$('#model-label').textContent, icon: ICON.cube, run: () => view.modelPicker(anchor) }, // in a narrow window its button gives way to the name
-      { el: h('div', { class: 'wk-mode' }, h('span', { html: ICON.bolt }), 'Mode', w.$('#mode-seg')) },
+      sideEntry(w.state.chat, (to) => view.setField('mode', to)),
       w.state.items.length > 2 ? { label: 'Compact', sub: view.contextText() || 'Summarise the chat to free up context', icon: ICON.minus, run: () => view.compactChat(w.state.chat) } : null,
     ] : []),
     { label: 'Duplicate', sub: 'A new session that knows the same', icon: ICON.copy, run: () => wkDuplicate(chat) },

@@ -2019,16 +2019,101 @@ export const pageChecks = {
     equal(await page.run(() => !!$('.hero')), true);
   },
 
-  async 'Quick Agent/Chat clicks end in the last one'({ page }) {
+  async 'Chat and Code have their own chats, start pages and models'({ page }) {
+    const r = await page.run(async () => {
+      const r = {};
+      const listed = () => [...document.querySelectorAll('.chat-item .t')].map((e) => e.textContent).filter((t) => /^side/.test(t));
+      const go = async (side, done) => { $(`#sides [data-side=${side}]`).click(); await T.until(done, 'the side ' + side); };
+      const on = () => [...document.querySelectorAll('#sides .on[aria-pressed=true]')].map((b) => b.dataset.side).join();
+      const make = async (title, mode) => (await api('/api/chats', { method: 'POST', body: { mode } }).then((c) => api('/api/chats/' + c.id, { method: 'PATCH', body: { title } }))).id;
+      const talk = await make('side talk', 'chat'), work = await make('side work', 'agent');
+      await loadChats();
+      r.start = [on(), listed(), $('#new-label').textContent, !!$('#ws-card').offsetParent];
+      await setField('model', 'mock/m2');
+      await go('chat', () => S.side === 'chat');
+      r.chat = [on(), listed(), $('#new-label').textContent, !!$('#ws-card').offsetParent, !!$('#cwd-btn').offsetParent, S.draft.mode, S.draft.model, $('.hero-title').textContent];
+
+      // Each side comes back to the chat that was open on it, also from another page.
+      await T.open(talk);
+      await go('agent', () => !S.chat);
+      r.model = [S.draft.mode, S.draft.model];
+      await T.open(work);
+      await go('chat', () => S.chat && S.chat.id === talk);
+      location.hash = '#/planner';
+      await T.until(() => S.view === 'planner', 'the planner');
+      await go('agent', () => S.view === 'chat' && S.chat && S.chat.id === work);
+      $('#new-chat').click();
+      await go('chat', () => S.chat && S.chat.id === talk);
+      await go('agent', () => !S.chat && S.view === 'chat');
+
+      // A link to a chat of the other side goes there, and what is searched for is found on both.
+      await T.open(talk);
+      r.link = [on(), listed()];
+      const q = $('#search');
+      q.value = 'side'; q.dispatchEvent(new Event('input'));
+      await T.until(() => listed().length === 2, 'both');
+      r.search = [listed(), [...document.querySelectorAll('.group-label')].at(-1).textContent];
+      q.value = ''; q.dispatchEvent(new Event('input'));
+      await T.until(() => listed().length === 1, 'the list');
+
+      // The menu of a chat gives it to the other side, open or not.
+      const move = async (id, label) => { chatMenu($('#sides'), S.chats.find((c) => c.id === id)); [...document.querySelectorAll('#menu-root button')].find((b) => b.innerText.startsWith(label)).click(); await T.until(() => !S.chats.some((c) => c.id === id && sideOf(c) === (/Code/.test(label) ? 'chat' : 'agent')), label); await T.sleep(100); };
+      await move(talk, 'Move to Code');
+      r.moved = [on(), listed().sort(), S.chat.mode];
+      await move(work, 'Move to Chat');
+      r.other = [on(), listed(), S.chat.id === talk];
+      await go('chat', () => !S.chat);
+      return r;
+    });
+    await page.load();
+    r.again = await page.run(() => [S.side, S.draft.mode, document.querySelector('#sides .on').dataset.side]);
+    await page.load('#/', { clear: true });
+    deepEqual(r, {
+      start: ['agent', ['side work'], 'New Code Chat', true],
+      chat: ['chat', ['side talk'], 'New Chat', false, false, 'chat', 'mock/m1', 'What can I help with?'],
+      model: ['agent', 'mock/m2'],
+      link: ['chat', ['side talk']], search: [['side talk', 'side work'], 'In Code'],
+      moved: ['agent', ['side talk', 'side work'], 'agent'], other: ['agent', ['side talk'], true],
+      again: ['chat', 'chat', 'chat'],
+    });
+  },
+
+  async 'A project page starts chats of the side one is on, and lists both'({ page, api, ws }) {
+    const p = (await api.call('/api/projects', 'POST', { name: 'Both sides' })).value;
+    const q = (await api.call('/api/projects', 'POST', { name: 'Talk only' })).value;
+    await api.call('/api/projects/' + q.id, 'PATCH', { mode: 'chat' });
+    for (const mode of ['agent', 'chat', 'chat']) await api.call('/api/chats', 'POST', { mode, project: p.id, cwd: ws });
+    const r = await page.run(async (p, q) => {
+      const heads = () => [...document.querySelectorAll('.proj-chats .sugg-head')].map((e) => e.textContent);
+      const open = async (id) => { location.hash = '#/p/' + id; await T.until(() => S.project && S.project.project.id === id && S.view === 'project', 'the project'); };
+      const r = {};
+      await open(p);
+      r.code = [heads(), document.querySelectorAll('.pchat').length, S.draft.mode];
+      $('#sides [data-side=chat]').click();
+      r.chat = [S.view, heads(), S.draft.mode, S.draft.project === p, !!$('#cwd-btn').offsetParent];
+      $('#sides [data-side=agent]').click();
+      await open(q); // its own setting counts
+      r.own = [S.side, S.draft.mode];
+      return r;
+    }, p.id, q.id);
+    await page.load('#/', { clear: true });
+    deepEqual(r, {
+      code: [['1 code chat in this project', '2 chats in this project'], 3, 'agent'],
+      chat: ['project', ['2 chats in this project', '1 code chat in this project'], 'chat', true, false],
+      own: ['chat', 'chat'],
+    });
+  },
+
+  async 'Quick moves between Chat and Code end in the last one'({ page }) {
     const r = await page.run(async () => {
       const id = await T.chat('x');
       await T.open(id);
       T.rules.push([/PATCH/, { delay: 250 }]);
-      $('#mode-seg [data-mode=chat]').click();
+      moveToSide(S.chat, 'chat');
       await T.sleep(30);
-      $('#mode-seg [data-mode=agent]').click();
+      moveToSide(S.chat, 'agent');
       await T.sleep(1100);
-      return { shown: $('#mode-seg .on').dataset.mode, saved: (await api('/api/chats/' + id)).meta.mode };
+      return { shown: $('#sides .on').dataset.side, saved: (await api('/api/chats/' + id)).meta.mode };
     });
     deepEqual(r, { shown: 'agent', saved: 'agent' });
   },

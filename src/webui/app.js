@@ -110,6 +110,8 @@ const S = {
   nav: 0, // counts view changes: an answer that belongs to an earlier view is dropped
   stream: null, // the reply this page is reading: { id: chat id, ctl }
   streamItem: null, // assistant item being streamed
+  side: 'agent', // 'chat' | 'agent' (Code): whose chats the sidebar lists and what a new chat is
+  last: { chat: null, agent: null }, // the chat that was open on each side, to come back to
   draft: { model: '', mode: 'agent', cwd: '', permission_mode: 'ask' },
   view: 'chat', // 'chat' | 'projects' (list) | 'project' (one project's page) | 'planner' (planner/*.js)
   project: null, // the open project page: {project, chats, knowledge_chars, capacity}
@@ -485,6 +487,66 @@ async function loadChats() {
   renderSidebar();
 }
 
+// Chat and Code are two sides of the app, each with chats of its own. A chat's mode says where it is.
+const SIDES = {
+  chat: { name: 'Chat', new: 'New Chat', what: 'Conversations, without tools', none: ['No conversations yet', 'Ask a question or pick a suggested prompt'] },
+  agent: { name: 'Code', new: 'New Code Chat', what: 'An agent that reads, edits and runs code in a folder', none: ['No code chats yet', 'Say what to build, fix or explain in your folder'] },
+};
+const sideOf = (c) => (c.mode === 'chat' ? 'chat' : 'agent');
+
+/// Show the chats of a side. What the page itself shows stays as it is.
+function useSide(side) {
+  const changed = S.side !== side;
+  S.side = side;
+  document.body.classList.toggle('side-chat', side === 'chat');
+  for (const b of $('#sides').children) {
+    b.classList.toggle('on', b.dataset.side === side);
+    b.setAttribute('aria-pressed', String(b.dataset.side === side));
+  }
+  $('#new-label').textContent = SIDES[side].new;
+  if (!changed) return;
+  localStorage.setItem('noesys.draft', JSON.stringify({ ...savedDraft(), mode: side }));
+  renderSidebar();
+}
+
+/// Go to a side: to the chat that was open there, or to a new one. A project has chats of
+/// both, so its page stays and only starts the other kind.
+function goSide(side) {
+  if (S.view === 'project') {
+    if (side === S.side) return;
+    useSide(side);
+    S.draft = { ...S.draft, mode: side, model: S.project.project.model || draftModel(side) };
+    renderHeader();
+    renderThread();
+    return;
+  }
+  if (side === S.side && S.view === 'chat') return;
+  useSide(side);
+  const id = S.last[side];
+  if (!id) { newChat(); return; }
+  S.keepSidebar = true; // on a small screen: its list is what one came for
+  location.hash = '#/c/' + id;
+}
+
+/// The menu entry that gives a chat to the other side. `set` changes its mode.
+function sideEntry(c, set) {
+  const to = sideOf(c) === 'chat' ? 'agent' : 'chat';
+  return { label: 'Move to ' + SIDES[to].name, sub: to === 'chat' ? 'It goes on without tools' : 'It can then work in a folder', icon: to === 'chat' ? ICON.chat : ICON.code, run: () => set(to) };
+}
+
+async function moveToSide(c, to) {
+  const open = () => S.view === 'chat' && S.chat && S.chat.id === c.id;
+  if (open()) await setField('mode', to);
+  else await patchChat(c.id, { mode: to });
+  for (const side of ['chat', 'agent']) if (S.last[side] === c.id) S.last[side] = null;
+  if (open()) { S.last[sideOf(S.chat)] = c.id; useSide(sideOf(S.chat)); }
+}
+
+/// A chat is gone from the lists: don't come back to it.
+function forgetLast(id) {
+  for (const side of ['chat', 'agent']) if (!id || S.last[side] === id) S.last[side] = null;
+}
+
 function chatMenu(anchor, c) {
   menu(anchor, [
     { label: 'Rename', icon: ICON.edit, run: async () => {
@@ -494,6 +556,7 @@ function chatMenu(anchor, c) {
     { label: c.pinned ? 'Unpin' : 'Pin', icon: ICON.pin, run: () => patchChat(c.id, { pinned: !c.pinned }) },
     { label: c.project ? 'Move to another project' : 'Add to project', icon: ICON.folder, run: () => moveToProject(c) },
     c.project && !c.archived && !wkSession(c.id) ? { label: 'Open as a session', sub: 'Side by side with others of its project', icon: ICON.windows, run: () => wkTakeIn(c) } : null,
+    sideEntry(c, (to) => moveToSide(c, to)),
     { label: 'Duplicate', icon: ICON.copy, run: () => branchChat(c) },
     { label: 'Export as Markdown', icon: ICON.down, run: () => exportChat(c.id) },
     S.view === 'chat' && S.chat && S.chat.id === c.id && S.items.length > 2
@@ -501,7 +564,7 @@ function chatMenu(anchor, c) {
     c.archived
       ? { label: 'Unarchive', icon: ICON.unarchive, run: async () => { if (await patchChat(c.id, { archived: false })) toast('Chat restored'); } }
       : { label: 'Archive', icon: ICON.archive, run: async () => {
-        if (await patchChat(c.id, { archived: true })) { if (S.chat && S.chat.id === c.id) newChat(); toast('Chat archived'); }
+        if (await patchChat(c.id, { archived: true })) { forgetLast(c.id); if (S.chat && S.chat.id === c.id) newChat(); toast('Chat archived'); }
       } },
     { label: 'Delete', icon: ICON.trash, danger: true, run: () => deleteChat(c) },
   ].filter(Boolean));
@@ -510,7 +573,9 @@ function chatMenu(anchor, c) {
 function renderSidebar() {
   const nav = $('#chat-list');
   nav.innerHTML = '';
-  if (!S.chats.length) {
+  const mine = S.chats.filter((c) => sideOf(c) === S.side);
+  const others = S.search ? S.chats.filter((c) => sideOf(c) !== S.side) : []; // a search finds both
+  if (!mine.length && !others.length) {
     nav.classList.add('is-empty');
     nav.append(S.search
       ? h('div', { class: 'empty-state' },
@@ -519,14 +584,14 @@ function renderSidebar() {
           h('span', {}, 'Try a different search term.'))
       : h('div', { class: 'empty-state' },
           h('span', { class: 'es-ic', html: ICON.sparkles }),
-          h('b', {}, 'No conversations yet'),
-          h('span', {}, 'Ask a question or pick a suggested prompt')));
+          h('b', {}, SIDES[S.side].none[0]),
+          h('span', {}, SIDES[S.side].none[1])));
     return;
   }
   nav.classList.remove('is-empty');
   let lastGroup = null;
-  for (const c of S.chats) {
-    const g = c.pinned ? 'Pinned' : groupLabel(c.updated);
+  for (const c of [...mine, ...others]) {
+    const g = sideOf(c) !== S.side ? 'In ' + SIDES[sideOf(c)].name : c.pinned ? 'Pinned' : groupLabel(c.updated);
     if (g !== lastGroup) { nav.append(h('div', { class: 'group-label' }, g)); lastGroup = g; }
     const session = wkSession(c.id), here = S.view === 'workspace' && session; // a click goes to its window
     const busy = (S.busy && S.chat && S.chat.id === c.id) || (session && session.status === 'running');
@@ -548,6 +613,7 @@ async function deleteChat(c) {
   if (!(await confirm2('Delete chat?', `"${c.title}" will be deleted permanently.`))) return;
   try {
     await api('/api/chats/' + c.id, { method: 'DELETE' }).catch((e) => { if (e.status !== 404) throw e; }); // 404: another tab did it
+    forgetLast(c.id);
     if (S.chat && S.chat.id === c.id) location.hash = '#/';
     await loadChats();
   } catch (e) { toast(e.message, true); }
@@ -663,15 +729,26 @@ function viewOutput(f) {
 
 const fmtN = (n) => (n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : String(n || 0));
 
-/// The mode and model last picked for a new chat. How much the agent may do
+/// What was last picked for a new chat: the side, and the model of each side. How much the agent may do
 /// without asking is not remembered: that always starts from the setting.
 function savedDraft() {
   try { return JSON.parse(localStorage.getItem('noesys.draft')) || {}; } catch { return {}; }
 }
 
+/// The model a new chat on this side starts with. `model` is from before the sides had their own.
+function draftModel(side) {
+  const saved = savedDraft();
+  return (saved.models || {})[side] || saved.model || S.info.default_model;
+}
+
+function rememberModel(side, model) {
+  const saved = savedDraft();
+  localStorage.setItem('noesys.draft', JSON.stringify({ ...saved, models: { ...saved.models, [side]: model } }));
+}
+
 /// The default model was changed: new chats start with it, also in this tab.
 function useDefaultModel() {
-  localStorage.setItem('noesys.draft', JSON.stringify({ ...savedDraft(), model: undefined }));
+  localStorage.setItem('noesys.draft', JSON.stringify({ ...savedDraft(), model: undefined, models: undefined }));
   if (!S.draft.project) S.draft.model = S.info.default_model;
 }
 
@@ -996,8 +1073,13 @@ const main = ChatView(S, $, {
   },
   address: addressed,
   show: (meta) => { location.hash = '#/c/' + meta.id; },
-  made: (meta) => history.replaceState(null, '', '#/c/' + meta.id),
-  opened() { renderSidebar(); wkLooked(); },
+  made(meta) { S.last[sideOf(meta)] = meta.id; history.replaceState(null, '', '#/c/' + meta.id); },
+  opened() {
+    S.last[sideOf(S.chat)] = S.chat.id;
+    useSide(sideOf(S.chat));
+    renderSidebar();
+    wkLooked();
+  },
   lost: () => { location.hash = '#/'; },
   answered(item) {
     if (S.chat && wkAnswered(S.chat.id)) return;
@@ -1023,7 +1105,8 @@ function newChat() {
   S.view = 'chat';
   S.project = null;
   if (S.draft.project) resetDraft();
-  S.draft.agent = ''; // that was chosen for the last chat
+  S.draft = { ...S.draft, mode: S.side, model: draftModel(S.side), agent: '' }; // not the agent of the last chat
+  S.last[S.side] = null;
   if (location.hash !== '#/') location.hash = '#/';
   renderHeader();
   renderSidebar();
@@ -1480,7 +1563,7 @@ function generalTab(el, m) {
       row('Sound of sessions', toggle(S.ui.session_sound !== false, (on) => wkMute(!on)), 'When several sessions work side by side: a soft sound when one is done, failed or waits for you.')),
     hr(),
     section('System Prompt', sys,
-      h('div', { class: 'st-help' }, 'Added to every chat. In Agent mode it is appended to Noesys\'s own instructions.')),
+      h('div', { class: 'st-help' }, 'Added to every chat. In Code it is appended to Noesys\'s own instructions.')),
     hr(),
     h('div', { class: 'st-row' }, h('div', { class: 'st-title', style: 'margin:0' }, 'Advanced Parameters'), advBtn),
     adv,
@@ -1785,7 +1868,7 @@ async function imagesTab(el, m) {
   el.append(models, sizes,
     section('Image Generation',
       row('Image Generation', toggle(enabled, (on) => { enabled = on; }),
-        'Adds an Image button to the message box. In Agent mode the agent also gets a GenerateImage tool, which asks before saving files.'),
+        'Adds an Image button to the message box. In Code the agent also gets a GenerateImage tool, which asks before saving files.'),
       h('div', { class: 'st-help', style: 'margin:4px 0 10px' },
         'Uses an OpenAI-compatible /images/generations endpoint: OpenAI (gpt-image, DALL·E), Azure OpenAI, LocalAI, or a local Stable Diffusion server behind an OpenAI-compatible API. Claude models read images but do not generate them.'),
       field('Connection', conn, conns.length ? null : 'Add an OpenAI-compatible connection under Connections first.'),
@@ -1855,7 +1938,7 @@ async function webSearchTab(el, m) {
   };
   el.append(
     section('Web Search',
-      row('Web Search', toggle(enabled, (on) => { enabled = on; }), 'In Agent mode the agent gets a WebSearch tool. It asks before each search, because the query goes to the service you choose.'),
+      row('Web Search', toggle(enabled, (on) => { enabled = on; }), 'In Code the agent gets a WebSearch tool. It asks before each search, because the query goes to the service you choose.'),
       field('Service', service),
       chosen,
       field('Results per search', results),
@@ -1881,7 +1964,7 @@ async function exportAllChats() {
 async function bulkChats(action) {
   try {
     const r = await api('/api/chats-bulk', { method: 'POST', body: { action } });
-    if (action !== 'unarchive_all' && S.chat) newChat();
+    if (action !== 'unarchive_all') { forgetLast(); if (S.chat) newChat(); }
     await loadChats();
     return r.count;
   } catch (e) { toast(e.message, true); return null; }
@@ -2027,10 +2110,9 @@ function aboutTab(el) {
 // ------------------------------------------------------------------ projects (like Claude's)
 
 function resetDraft() {
-  const saved = savedDraft();
   S.draft = {
-    model: saved.model || S.info.default_model,
-    mode: saved.mode || 'agent',
+    model: draftModel(S.side),
+    mode: S.side,
     cwd: S.info.cwd,
     permission_mode: S.info.permission_mode,
   };
@@ -2233,7 +2315,9 @@ async function openProject(id) {
   if (switching) {
     if (S.draft.project) resetDraft();
     const p = v.project;
-    S.draft = { ...S.draft, project: p.id, model: p.model || S.draft.model, mode: p.mode || S.draft.mode, cwd: p.cwd || S.info.cwd };
+    const mode = p.mode || S.side;
+    S.draft = { ...S.draft, project: p.id, model: p.model || draftModel(mode), mode, cwd: p.cwd || S.info.cwd };
+    useSide(mode);
   }
   renderHeader();
   renderSidebar();
@@ -2271,10 +2355,13 @@ function renderProjectChats() {
   const box = $('#below');
   box.innerHTML = '';
   const chats = S.project.chats;
+  // The side one is on comes first.
+  const groups = [S.side, S.side === 'chat' ? 'agent' : 'chat'].map((side) => [side, chats.filter((c) => sideOf(c) === side)]).filter(([, list]) => list.length);
   box.append(h('div', { class: 'proj-chats' },
-    h('div', { class: 'sugg-head', html: ICON.chat + `<span>${chats.length ? plural(chats.length, 'chat') : 'Chats'} in this project</span>` }),
-    chats.length ? chats.map((c) => h('a', { class: 'pchat', href: '#/c/' + c.id },
-      h('span', { class: 'pchat-t' }, c.title), h('span', { class: 'pchat-d' }, 'Last message ' + relTime(c.updated))))
+    groups.length ? groups.flatMap(([side, list]) => [
+      h('div', { class: 'sugg-head', html: (side === 'chat' ? ICON.chat : ICON.code) + `<span>${plural(list.length, side === 'chat' ? 'chat' : 'code chat')} in this project</span>` }),
+      ...list.map((c) => h('a', { class: 'pchat', href: '#/c/' + c.id },
+        h('span', { class: 'pchat-t' }, c.title), h('span', { class: 'pchat-d' }, 'Last message ' + relTime(c.updated))))])
       : h('div', { class: 'pchat-empty' }, 'Start a chat above to keep conversations organised and reuse the project knowledge.')));
 }
 
@@ -2285,7 +2372,7 @@ function renderProjectPanel() {
   const pct = Math.min(100, Math.round((used / capacity) * 100));
   const fileInput = h('input', { type: 'file', multiple: true, hidden: true, onchange: (e) => { uploadKnowledge([...e.target.files]); e.target.value = ''; } });
   const card = (title, action, ...kids) => h('section', { class: 'pp-card' }, h('div', { class: 'pp-head' }, h('h3', {}, title), action), ...kids);
-  const modeLabel = { agent: 'Agent', chat: 'Chat' }[p.mode] || 'Default';
+  const modeLabel = p.mode ? SIDES[p.mode].name : 'Chat or Code';
   panel.append(
     plProjectCard(p),
     card('Instructions', h('button', { class: 'icon-btn sm', html: p.instructions ? ICON.edit : ICON.plus, title: 'Edit instructions', 'aria-label': 'Edit instructions', onclick: editInstructions }),
@@ -2304,7 +2391,7 @@ function renderProjectPanel() {
         : h('button', { class: 'pp-hint', onclick: () => fileInput.click() }, 'Add files (text, code, PDF, Word). Noesys reads them in every chat of this project. You can also drop files here.')),
     card('Defaults for new chats', h('button', { class: 'icon-btn sm', html: ICON.edit, title: 'Edit defaults', 'aria-label': 'Edit defaults', onclick: editProjectDefaults }),
       h('div', { class: 'pp-kv' },
-        h('span', {}, 'Mode'), h('b', {}, modeLabel),
+        h('span', {}, 'Kind'), h('b', {}, modeLabel),
         h('span', {}, 'Model'), h('b', { title: p.model || 'Your default model' }, p.model || 'Default'),
         h('span', {}, 'Folder'), h('b', { title: p.cwd || 'The server\'s working folder' }, p.cwd ? baseName(p.cwd) : 'Default'))));
   panel.ondragover = (e) => { if ([...e.dataTransfer.types].includes('Files')) { e.preventDefault(); e.stopPropagation(); panel.classList.add('drag'); } };
@@ -2327,7 +2414,7 @@ function editInstructions() {
 function editProjectDefaults() {
   const p = S.project.project;
   const model = h('input', { value: p.model, placeholder: 'Your default model', list: 'model-options', spellcheck: 'false' });
-  const mode = h('select', {}, [['', 'Default'], ['agent', 'Agent (reads, edits and runs code)'], ['chat', 'Chat (no tools)']].map(([v, l]) => h('option', { value: v }, l)));
+  const mode = h('select', {}, [['', 'The side you are on'], ['agent', 'Code (reads, edits and runs code)'], ['chat', 'Chat (no tools)']].map(([v, l]) => h('option', { value: v }, l)));
   mode.value = p.mode || '';
   const cwd = h('input', { value: p.cwd, placeholder: (S.info && S.info.cwd) || 'Folder path', spellcheck: 'false' });
   const m = modal('Defaults for new chats', h('form', { onsubmit: async (e) => {
@@ -2337,13 +2424,14 @@ function editProjectDefaults() {
       m.close();
       if (!onProject(p.id)) return;
       S.draft = { ...S.draft, model: r.model || S.draft.model, mode: r.mode || S.draft.mode, cwd: r.cwd || S.info.cwd };
+      useSide(S.draft.mode);
       renderHeader();
       renderThread();
     }
   } },
-    h('div', { class: 'field' }, h('label', {}, 'Mode'), mode),
+    h('div', { class: 'field' }, h('label', {}, 'Kind'), mode),
     h('div', { class: 'field' }, h('label', {}, 'Model'), model, h('div', { class: 'help' }, 'Leave empty to use your default model.')),
-    h('div', { class: 'field' }, h('label', {}, 'Working folder'), folderField(cwd), h('div', { class: 'help' }, 'Agent chats in this project read, edit and run code here. Leave empty for the server\'s folder.')),
+    h('div', { class: 'field' }, h('label', {}, 'Working folder'), folderField(cwd), h('div', { class: 'help' }, 'Code chats in this project read, edit and run code here. Leave empty for the server\'s folder.')),
     h('div', { class: 'modal-actions' },
       h('button', { type: 'button', class: 'btn', onclick: () => m.close() }, 'Cancel'),
       h('button', { type: 'submit', class: 'btn primary' }, 'Save'))), { small: true });
@@ -2671,7 +2759,7 @@ function mcpTab(el) {
     if (!el.isConnected) { clearTimeout(poll); return; }
     S.mcp = v.servers;
     renderPanel();
-    pathNote.textContent = `Saved in ${v.path}, in the mcpServers format of Claude Desktop and Claude Code. Agent mode only: MCP tools ask before running unless the server marks them read-only.`;
+    pathNote.textContent = `Saved in ${v.path}, in the mcpServers format of Claude Desktop and Claude Code. Only for Code: MCP tools ask before running unless the server marks them read-only.`;
     listBox.innerHTML = '';
     if (!v.servers.length) {
       listBox.append(h('div', { class: 'skill-empty' }, h('div', { class: 'proj-empty-icon', html: ICON.plug }), h('b', {}, 'No MCP servers yet'),
@@ -2862,7 +2950,8 @@ function route() {
   else if ((m = hash.match(/^#\/p\/([\w-]+)/))) openProject(m[1]);
   else if ((m = hash.match(/^#\/w\/([\w-]+)(?:\/([\w-]+))?/))) showWorkspace(m[1], m[2]);
   else if (S.chat || S.view !== 'chat' || S.draft.project) newChat();
-  if (innerWidth <= 860) document.body.classList.add('sb-closed');
+  if (innerWidth <= 860 && !S.keepSidebar) document.body.classList.add('sb-closed');
+  S.keepSidebar = false;
   if (!PANEL_WIDE.matches) showPanel(false);
 }
 
@@ -2919,6 +3008,11 @@ function initDesktopWindow() {
 
 function bind() {
   $('#new-chat').onclick = newChat;
+  // In a browser these keys are for its own tabs.
+  [...$('#sides').children].forEach((b, i) => {
+    b.title = SIDES[b.dataset.side].what + (window.__NOESYS_DESKTOP__ ? ` (Ctrl+${i + 1})` : '');
+    b.onclick = () => goSide(b.dataset.side);
+  });
   $('#collapse').onclick = () => document.body.classList.add('sb-closed');
   $('#expand').onclick = () => document.body.classList.remove('sb-closed');
   $('#panel-btn').onclick = () => showPanel(!panelOpen());
@@ -2959,6 +3053,7 @@ function bind() {
       const s = $('#search');
       if (s) { s.focus(); s.select(); }
     }
+    if (window.__NOESYS_DESKTOP__ && mod && !e.shiftKey && !e.altKey && (k === '1' || k === '2')) { e.preventDefault(); goSide(k === '1' ? 'chat' : 'agent'); }
     if (mod && e.shiftKey && !e.altKey && k === 'p') { e.preventDefault(); location.hash = '#/projects'; }
     if (mod && e.shiftKey && !e.altKey && k === 'o') { e.preventDefault(); newChat(); }
     if (mod && e.shiftKey && !e.altKey && k === 's') { e.preventDefault(); document.body.classList.toggle('sb-closed'); }
@@ -3110,6 +3205,8 @@ async function boot() {
   // A name set before profiles existed counts as a profile.
   if (!S.ui.profile_done && (!S.ui.name || S.ui.name === 'User')) await showWelcome();
   updateHint();
+  S.side = sideOf(savedDraft());
+  useSide(S.side);
   resetDraft();
   renderHeader();
   // Open a linked chat or project right away instead of flashing the new-chat screen first.

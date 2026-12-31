@@ -403,10 +403,6 @@ function ChatView(S, $, host) {
     const c = current();
     $('#model-label').textContent = c.model === 'climb' ? 'Climb' : c.model || 'Select a model';
     $('#set-default').hidden = !c.model || !S.info || c.model === S.info.default_model;
-    for (const b of $('#mode-seg').children) {
-      b.classList.toggle('on', b.dataset.mode === c.mode);
-      b.setAttribute('aria-selected', String(b.dataset.mode === c.mode));
-    }
     const cwd = c.cwd || (S.info && S.info.cwd) || '';
     $('#cwd-label').textContent = baseName(cwd);
     $('#cwd-btn').title = 'Working folder: ' + cwd + ' (click to change)';
@@ -532,7 +528,7 @@ function ChatView(S, $, host) {
     } else {
       S.draft[field] = value;
       // Project pages fill the draft from the project; keep those out of the saved defaults.
-      if (!S.draft.project) localStorage.setItem('noesys.draft', JSON.stringify({ model: S.draft.model, mode: S.draft.mode }));
+      if (field === 'model' && !S.draft.project) rememberModel(S.draft.mode, value);
       renderHeader();
     }
     if (!S.items.length && (field === 'mode' || field === 'model' || field === 'cwd')) renderThread();
@@ -584,7 +580,7 @@ function ChatView(S, $, host) {
         h('span', { class: 'hero-model' }, model.name)) : null,
       h('h1', { class: 'hero-title' }, title),
       h('p', { title: where }, c.mode === 'chat' ? 'Chat with any model you have connected.'
-        : `Agent mode · reads, edits and runs code in ${place || 'the working folder'}`));
+        : `Reads, edits and runs code in ${place || 'the working folder'}`));
   }
 
   function renderSuggestions() {
@@ -1679,7 +1675,6 @@ function ChatView(S, $, host) {
   function bind() {
     $('#model-btn').onclick = (e) => (menuOpen() ? closeMenu() : modelPicker(e.currentTarget));
     $('#role-btn').onclick = (e) => (menuOpen() ? closeMenu() : agentMenu(e.currentTarget));
-    for (const b of $('#mode-seg').children) b.onclick = () => { if (b.dataset.mode !== current().mode) setField('mode', b.dataset.mode); };
     $('#perm-btn').onclick = (e) => permMenu(e.currentTarget);
     $('#plus').onclick = (e) => plusMenu(e.currentTarget);
     $('#cwd-btn').onclick = chooseWorkspace;

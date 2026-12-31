@@ -15,6 +15,7 @@ function showWorkspace(id, chat = null) {
     S.nav++;
     stopStream();
     S.view = 'workspace';
+    useSide('agent'); // what sessions are for
     S.project = null;
     setPageMode();
     if (S.draft.project) resetDraft();

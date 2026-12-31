@@ -74,9 +74,16 @@ With **Plan first** the agent only reads your project and answers with a plan. W
 
 ## What it can do
 
-### Agent and Chat
+### Chat and Code
 
-In **Agent** mode the model works in your folder. Each step is a line you can open, and edits are shown as a diff. Longer jobs get a task list, and pieces of the work can go to [agents](#agents). **Chat** mode is a plain conversation that can't touch your files or run commands.
+The switch at the top of the sidebar divides Noesys in two. Each side has its own list of chats, its own start page and remembers its own model.
+
+- **Chat** is for conversations. It can't touch your files or run commands.
+- **Code** is the agent that works in your folder.
+
+The switch brings you back to the chat you had open on the other side. The search finds chats on both, and **Move to Code** or **Move to Chat** in a chat's ⋯ menu gives it to the other side. In the Windows app, Ctrl+1 and Ctrl+2 switch too. Projects and the planner are shared.
+
+In **Code**, each step is a line you can open, and edits are shown as a diff. Longer jobs get a task list, and pieces of the work can go to [agents](#agents).
 
 - Write while a reply is running: the agent reads it before its next step. Esc stops the reply.
 - If Noesys is closed or the computer stops in the middle of a reply, the chat still has everything up to the last step, and you can tell the agent to go on.
@@ -291,7 +298,7 @@ port = 4141
 # api_key = "..."   # see "Your data and safety"
 ```
 
-**Context size.** When a conversation fills 85% of the model's context, Noesys first shortens the older results of tools. If that doesn't free enough, it replaces the conversation with a summary, which keeps your last request, the task list and the names of the changed files as they are. **Compact** in the chat's ⋯ menu does that right away; it can't be undone. For local models, set the size your server was started with, here or in **Settings → Models**. Agent mode needs about 16,000 tokens or more.
+**Context size.** When a conversation fills 85% of the model's context, Noesys first shortens the older results of tools. If that doesn't free enough, it replaces the conversation with a summary, which keeps your last request, the task list and the names of the changed files as they are. **Compact** in the chat's ⋯ menu does that right away; it can't be undone. For local models, set the size your server was started with, here or in **Settings → Models**. The agent needs about 16,000 tokens or more.
 
 **A project's own settings.** A project can have its own `.noesys/config.toml`. Projects come from other people too, so it can only set models, aliases, fallbacks, Climb, sizes and limits, and add `deny` rules. Everything else in it is ignored, unless the folder is in your `trusted_folders`.
 

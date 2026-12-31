@@ -14,7 +14,7 @@
 
 /* ---------- the page ---------- */
 #main.is-work { background: var(--wk-desk); }
-#main.is-work > :is(#messages, #composer-wrap, #below, #panel, #proj-panel), #main.is-work #topbar :is(.model-sel, #mode-seg, #usage, #chat-menu, #panel-btn), #main.is-work #topbar > .spacer { display: none; }
+#main.is-work > :is(#messages, #composer-wrap, #below, #panel, #proj-panel), #main.is-work #topbar :is(.model-sel, #usage, #chat-menu, #panel-btn), #main.is-work #topbar > .spacer { display: none; }
 #main.is-work .crumb { flex: 0 1 auto; min-width: 40px; }
 #workspace { flex: 1; min-height: 0; display: flex; flex-direction: column; position: relative; }
 .wk-row { flex: 1; min-height: 0; display: flex; position: relative; }
@@ -228,9 +228,6 @@ body.wk-dragging .wk-item:not(.dragged) { transition: transform .15s var(--ease)
 .wk-label { display: block; margin-bottom: 7px; color: var(--text-2); font-size: 12.5px; font-weight: 500; }
 .wk-chips { display: flex; flex-wrap: wrap; gap: 4px; margin: 7px 0 0 -4px; }
 .wk-chips .pill-btn { border: 1px solid var(--hairline); }
-.wk-mode { display: flex; align-items: center; gap: 10px; padding: 4px 6px 4px 10px; font-size: 14px; }
-.wk-mode > span { display: inline-grid; }
-.wk-mode .seg { margin-left: auto; }
 .wk-form-end { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 18px; }
 .wk-form-end .link-btn { font-size: 13px; }
 .wk-pick { min-width: 0; display: flex; flex-direction: column; }
