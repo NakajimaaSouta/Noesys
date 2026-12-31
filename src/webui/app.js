@@ -489,7 +489,7 @@ async function loadChats() {
 
 // Chat and Code are two sides of the app, each with chats of its own. A chat's mode says where it is.
 const SIDES = {
-  chat: { name: 'Chat', new: 'New Chat', what: 'Conversations, without tools', none: ['No conversations yet', 'Ask a question or pick a suggested prompt'] },
+  chat: { name: 'Chat', new: 'New Chat', what: 'Ask, write and think things through', none: ['No conversations yet', 'Ask a question or pick a suggested prompt'] },
   agent: { name: 'Code', new: 'New Code Chat', what: 'An agent that reads, edits and runs code in a folder', none: ['No code chats yet', 'Say what to build, fix or explain in your folder'] },
 };
 const sideOf = (c) => (c.mode === 'chat' ? 'chat' : 'agent');
@@ -754,28 +754,10 @@ function useDefaultModel() {
 
 // ------------------------------------------------------------------ thread
 
-/// Turn a raw provider/model slug into a readable label and provider, e.g.
-/// "9inference/deepseek-v4.1-flash-1017" -> { provider: "9inference", name: "DeepSeek V4.1 Flash" }.
-const MODEL_WORDS = { deepseek: 'DeepSeek', gpt: 'GPT', claude: 'Claude', llama: 'Llama', qwen: 'Qwen', gemini: 'Gemini', gemma: 'Gemma', mistral: 'Mistral', glm: 'GLM', kimi: 'Kimi', grok: 'Grok', phi: 'Phi', command: 'Command', o1: 'o1', o3: 'o3' };
-const MODEL_NOISE = new Set(['uncensored', 'uncen', 'latest', 'preview', 'instruct', 'chat', 'base', 'gguf', 'fp8', 'fp16', 'q4', 'q8', 'awq', 'bits', 'distill', 'reasoning']);
-
-function prettyModel(id) {
-  const raw = String(id || '');
-  if (!raw) return null;
-  const slash = raw.indexOf('/');
-  const provider = slash > 0 ? raw.slice(0, slash) : '';
-  const slug = slash > 0 ? raw.slice(slash + 1) : raw;
-  const words = slug.split(/[-_]+/).filter(Boolean)
-    .filter((w, i) => !/^\d{3,4}$/.test(w) && !(i > 0 && MODEL_NOISE.has(w.toLowerCase())))
-    .slice(0, 4);
-  if (!words.length) return null;
-  const name = words.map((w) => {
-    const low = w.toLowerCase();
-    if (MODEL_WORDS[low]) return MODEL_WORDS[low];
-    if (/^v\d/.test(low)) return 'V' + w.slice(1);
-    return low.charAt(0).toUpperCase() + low.slice(1);
-  }).join(' ');
-  return { provider, name };
+/// For the start page of Chat, by the time of day and with the user's name, once they gave one.
+function greeting(hour = new Date().getHours()) {
+  const name = S.ui.name && S.ui.name !== 'User' ? ', ' + S.ui.name : '';
+  return (hour < 5 || hour >= 22 ? 'Hello' : hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening') + name;
 }
 
 const SUGGESTION_ICONS = {

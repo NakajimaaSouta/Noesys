@@ -1,9 +1,9 @@
 /* The workspace: windows on a desk, the dock below them, the side panel and the notices. Greys,
    sizes and shadows come from app.css. Only what tells the sessions apart has colours of its own. */
 
-[data-theme="dark"] { --wk-desk: #0f0f0f; --wk-win: var(--bg); --wk-bar: #1b1b1b; --wk-tab: #1b1b1b; --wk-ok: var(--ok); --wk-wait: var(--warn); --wk-bad: var(--danger); }
-[data-theme="oled"] { --wk-desk: #000; --wk-win: #070707; --wk-bar: #0d0d0d; --wk-tab: #0f0f0f; --wk-ok: var(--ok); --wk-wait: var(--warn); --wk-bad: var(--danger); }
-[data-theme="light"] { --wk-desk: #ececec; --wk-win: #fff; --wk-bar: #fafafa; --wk-tab: #fafafa; --wk-ok: #146c34; --wk-wait: #9a4507; --wk-bad: #b91c1c; }
+[data-theme="dark"] { --wk-desk: #1a1918; --wk-win: var(--bg); --wk-bar: #2e2d2b; --wk-tab: #2e2d2b; --wk-ok: var(--ok); --wk-wait: var(--warn); --wk-bad: var(--danger); }
+[data-theme="oled"] { --wk-desk: #000; --wk-win: #080807; --wk-bar: #11100f; --wk-tab: #11100f; --wk-ok: var(--ok); --wk-wait: var(--warn); --wk-bad: var(--danger); }
+[data-theme="light"] { --wk-desk: #ebe8dd; --wk-win: var(--bg); --wk-bar: #f5f4ed; --wk-tab: #f5f4ed; --wk-ok: #146c34; --wk-wait: #9a4507; --wk-bad: #b91c1c; }
 
 /* A session's colour: --id behind a white letter, --tint as a line on a dark page. */
 .wk-indigo { --id: #5b5ee8; --tint: #818cf8; } .wk-teal { --id: #0f766e; --tint: #2dd4bf; }
@@ -237,7 +237,7 @@ body.wk-dragging .wk-item:not(.dragged) { transition: transform .15s var(--ease)
 /* ---------- before there is a session ---------- */
 .wk-welcome { position: absolute; inset: 0; display: grid; place-items: safe center; overflow-y: auto; }
 .wk-welcome-in { width: min(760px, 100%); padding: 24px 16px 40px; animation: rise .3s var(--ease); }
-.wk-welcome h1 { margin: 0 0 8px; font-size: 26px; font-weight: 600; letter-spacing: -.02em; line-height: 1.25; text-wrap: balance; }
+.wk-welcome h1 { margin: 0 0 8px; font: 400 30px/1.25 var(--serif); letter-spacing: -.015em; text-wrap: balance; }
 .wk-welcome p { max-width: 66ch; margin: 0 0 20px; color: var(--text-2); font-size: 14.5px; line-height: 1.6; }
 .wk-team { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 8px; }
 .wk-role { display: grid; grid-template-columns: auto 1fr auto; align-items: start; gap: 11px; padding: 12px; border: 1px solid var(--hairline); border-radius: var(--r); background: var(--wk-bar); cursor: pointer; transition: border-color .15s, background .15s; }

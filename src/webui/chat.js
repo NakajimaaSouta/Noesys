@@ -418,7 +418,7 @@ function ChatView(S, $, host) {
     $('#chat-menu').hidden = !S.chat;
     renderRole();
     $('#input').placeholder = S.imageMode ? 'Describe the image to generate…'
-      : c.mode === 'chat' ? 'Send a Message' : 'Ask Noesys to read, change or run code…';
+      : c.mode === 'chat' ? 'How can I help you today?' : 'Ask Noesys to read, change or run code…';
     host.header(c);
     renderPanel();
   }
@@ -566,21 +566,15 @@ function ChatView(S, $, host) {
         h('button', { type: 'button', class: 'icon-btn sm', html: ICON.x, title: 'Remove', 'aria-label': 'Remove the waiting message', onclick: () => takeQueued(m) }))));
   }
 
-  /// New-chat screen: readable model badge and workspace prompt above the centred composer.
+  /// New-chat screen: a greeting above the centred composer.
   function emptyState() {
     const c = current();
     const where = c.cwd || (S.info && S.info.cwd) || '';
-    const place = baseName(where);
-    const model = prettyModel(c.model);
-    const title = c.mode === 'chat' ? 'What can I help with?'
-      : place ? `What are we building in ${place}?` : 'What are we building?';
+    const place = baseName(where), chat = c.mode === 'chat';
+    const title = chat ? greeting() : place ? `What are we building in ${place}?` : 'What are we building?';
     return h('div', { class: 'hero' },
-      model ? h('div', { class: 'hero-badge', title: c.model },
-        model.provider ? h('span', { class: 'hero-prov' }, model.provider) : null,
-        h('span', { class: 'hero-model' }, model.name)) : null,
-      h('h1', { class: 'hero-title' }, title),
-      h('p', { title: where }, c.mode === 'chat' ? 'Chat with any model you have connected.'
-        : `Reads, edits and runs code in ${place || 'the working folder'}`));
+      h('h1', { class: 'hero-title' }, h('img', { src: '/assets/icon.png', alt: '' }), h('span', {}, title)),
+      h('p', { title: chat ? null : where }, chat ? 'What\'s on your mind?' : 'Describe a change, a bug or a question.'));
   }
 
   function renderSuggestions() {
@@ -593,13 +587,10 @@ function ChatView(S, $, host) {
       : [['Get oriented', 'Give me an overview of this project: what it does and how it is organised.'], ['Find a bug', 'Run the tests and fix any failures.'],
          ['Make a change', 'Add input validation to the main entry point and test it.'], ['Review recent work', 'Review the most recently changed files for bugs.']];
     box.append(h('div', { class: 'suggestions' },
-      h('div', { class: 'sugg-head', html: ICON.bolt + '<span>Suggested</span>' }),
       h('div', { class: 'sugg-grid' }, sugg.map(([t, p]) => h('button', {
-        class: 'suggestion',
+        type: 'button', class: 'suggestion', title: p,
         onclick: () => { $('#input').value = p; autoGrow(); $('#input').focus(); },
-      },
-      h('span', { class: 'sg-ic', html: ICON[SUGGESTION_ICONS[t]] || ICON.bolt }),
-      h('span', { class: 'sg-txt' }, h('b', {}, t), h('span', {}, p)))))));
+      }, h('span', { class: 'sg-ic', html: ICON[SUGGESTION_ICONS[t]] || ICON.bolt }), t)))));
   }
 
   function renderUser(item, idx) {

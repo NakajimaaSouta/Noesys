@@ -2088,7 +2088,8 @@ export const pageChecks = {
       r.start = [on(), listed(), $('#new-label').textContent, !!$('#ws-card').offsetParent];
       await setField('model', 'mock/m2');
       await go('chat', () => S.side === 'chat');
-      r.chat = [on(), listed(), $('#new-label').textContent, !!$('#ws-card').offsetParent, !!$('#cwd-btn').offsetParent, S.draft.mode, S.draft.model, $('.hero-title').textContent];
+      r.chat = [on(), listed(), $('#new-label').textContent, !!$('#ws-card').offsetParent, !!$('#cwd-btn').offsetParent, S.draft.mode, S.draft.model, $('.hero-title').textContent === greeting()];
+      r.greet = [3, 9, 15, 20].map(greeting).map((g) => g.split(',')[0]);
 
       // Each side comes back to the chat that was open on it, also from another page.
       await T.open(talk);
@@ -2127,7 +2128,8 @@ export const pageChecks = {
     await page.load('#/', { clear: true });
     deepEqual(r, {
       start: ['agent', ['side work'], 'New Code Chat', true],
-      chat: ['chat', ['side talk'], 'New Chat', false, false, 'chat', 'mock/m1', 'What can I help with?'],
+      chat: ['chat', ['side talk'], 'New Chat', false, false, 'chat', 'mock/m1', true],
+      greet: ['Hello', 'Good morning', 'Good afternoon', 'Good evening'],
       model: ['agent', 'mock/m2'],
       link: ['chat', ['side talk']], search: [['side talk', 'side work'], 'In Code'],
       moved: ['agent', ['side talk', 'side work'], 'agent'], other: ['agent', ['side talk'], true],
