@@ -17,6 +17,8 @@ use crate::config;
 use crate::journal::{self, Held, Kind, Run, Whose};
 use crate::permissions::real_path;
 use crate::proof::{self, Change, Comparison, Proof};
+pub mod review;
+
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -1005,16 +1007,26 @@ fn file_list(files: &[PathBuf], cwd: &Path) -> String {
 
 /// For the system prompt: the history still says these changes were made.
 pub fn note(chat_dir: &Path, turns: &[TurnMark], cwd: &Path) -> String {
+    let undone = review::undone(chat_dir, turns);
+    let parts = match undone.is_empty() {
+        true => String::new(),
+        false => format!(
+            "The user looked through your changes and undid some of them in the files below, whatever the conversation says. \
+             Read these files again before relying on their content, and don't make the undone changes again unless the user asks.\n{}",
+            file_list(&undone, cwd)
+        ),
+    };
     let files = reverted(chat_dir, turns);
     if files.is_empty() {
-        return String::new();
+        return parts;
     }
-    format!(
+    let whole = format!(
         "The user reverted changes you made to files earlier in this conversation: the files below went back to what \
          they were before that reply, whatever the conversation says. Read them again before relying on their content, \
          and don't make the reverted changes again unless the user asks.\n{}",
         file_list(&files, cwd)
-    )
+    );
+    [whole, parts].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n")
 }
 
 /// The same for a chat copied from another one, whose records it doesn't have.

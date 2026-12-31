@@ -350,7 +350,7 @@ function ChatView(S, $, host) {
     const sum = files.reduce((a, f) => ({ added: a.added + f.added, removed: a.removed + f.removed }), { added: 0, removed: 0 });
     panel.replaceChildren(...[env, agent ? agentsPart(folded, row) : null, context, connectors, background,
       made.length ? part('Outputs', ...made.map((f) => row('out:' + f.path, 'code', baseName(f.path), { title: f.path, run: () => viewOutput(f) }))) : null,
-      files.length ? part('Changes', row('changes', 'diff', plusMinus(sum), { right: plural(files.length, 'file'), title: 'Show what this chat changed', run: () => diffDialog(files) })) : null].filter(Boolean));
+      files.length ? part('Changes', row('changes', 'diff', plusMinus(sum), { right: plural(files.length, 'file'), title: 'Look through the changes, keep or undo each part, and commit', run: () => review() })) : null].filter(Boolean));
     if (focused) panel.querySelector(`[data-k="${CSS.escape(focused)}"]`)?.focus();
   }
 
@@ -698,6 +698,7 @@ function ChatView(S, $, host) {
       h('span', { class: 'ch-names', title: names.join('\n') }, names.join(', ')),
       shared.length ? h('span', { class: 'ch-shared', title: ['Another chat may have changed this too, so Revert leaves it alone:', ...shared.map((f) => f.path)].join('\n') }, h('span', { html: ICON.warn }), shared.length + ' shared') : null,
       h('span', { class: 'ch-act' },
+        back < all ? h('button', { class: 'link-btn', title: 'Look through all changes of this chat, keep or undo each part, and commit', onclick: review }, 'Review') : null,
         back < all ? button('Revert', 'Put these files back to how they were before this reply', false) : null,
         back ? button('Undo revert', 'Bring the reverted changes back', true) : null));
   }
@@ -796,6 +797,11 @@ function ChatView(S, $, host) {
     item.climb = { attempts: ev.attempts, model: ev.model };
     scheduleRender(true);
     return item;
+  }
+
+  /// Look through all changes of the chat.
+  function review() {
+    reviewDialog(S.chat.id, { busy: () => S.busy, changed: loadDiff, all: (S.diff && S.diff.id === S.chat.id && S.diff.files) || [] });
   }
 
   /// Show what happens to each file, then do it.
@@ -1063,6 +1069,7 @@ function ChatView(S, $, host) {
     renderThread();
     if (stay) sc.scrollTop = top; else scrollBottom();
     loadDiff();
+    reviewNews(S.chat.id);
     loadCommands();
     if (!running) return;
     // A reply still running (page reloaded, or opened in another tab): follow it here.

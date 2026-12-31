@@ -2,6 +2,7 @@
 // settings. Functions given to `page.run` run inside the page: they see the
 // page's own globals (`S`, `api`, `md`, ...) and the helpers `T` of browser.mjs.
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { docx, lockedPdf, page as pageOf, pdf } from './documents.mjs';
@@ -1410,6 +1411,7 @@ export const pageChecks = {
       row('context').click();
       const context = text();
       row('changes').click();
+      await T.until(() => $('.review-modal .df-file'), 'the review');
       const diff = [...document.querySelectorAll('.df-file')].map((d) => d.innerText);
       $('.modal [aria-label="Close"]').click();
       row('out:sub/made.txt').click();
@@ -1442,6 +1444,61 @@ export const pageChecks = {
     deepEqual([r.hidden, r.saved], [true, '0']);
     await page.load();
     equal(await page.run(() => $('#panel').hidden), true, 'it stays closed');
+  },
+
+  async 'Review: keep, undo, take back and commit'({ page, ws }) {
+    const cwd = path.join(ws, 'review-page');
+    fs.mkdirSync(cwd);
+    const git = (...args) => execFileSync('git', args, { cwd, encoding: 'utf8', windowsHide: true }).trim();
+    const lines = (a, b) => [a, ...'0123456789', b, ''].join('\n');
+    fs.writeFileSync(path.join(cwd, 'a.txt'), lines('one', 'two'));
+    git('init', '-q', '-b', 'topic');
+    for (const [k, v] of [['user.name', 'T'], ['user.email', 't@example.test'], ['commit.gpgsign', 'false'], ['core.autocrlf', 'false']]) git('config', k, v);
+    git('add', '.');
+    git('commit', '-qm', 'first');
+    const edit = (a, b) => ['Edit', { file_path: 'a.txt', old_string: a, new_string: b }];
+    const steps = [['Read', { file_path: 'a.txt' }], edit('one', '<b>ONE</b>'), edit('two', 'TWO'), ['Write', { file_path: 'new.txt', content: 'n\n' }], ['Write', { file_path: 'out.txt', content: 'o\n' }]];
+    const r = await page.run(async (cwd, prompt) => {
+      const r = {}, box = () => $('.review-modal');
+      const file = (name) => [...box().querySelectorAll('.df-file')].find((d) => d.querySelector('.df-path').textContent === name);
+      const button = (at, label) => [...at.querySelectorAll('button')].find((b) => b.textContent === label);
+      const parts = (name) => file(name).querySelectorAll('.rw-part');
+      await T.open(await T.chat(prompt, { cwd, permission_mode: 'bypass' }));
+      T.button('.changes', 'Review').click();
+      await T.until(() => box().querySelector('.df-file'), 'the files');
+      r.start = [box().querySelectorAll('.df-file').length, parts('a.txt').length, box().querySelectorAll('.df-lines b').length, box().querySelector('.rw-where').textContent];
+      r.lines = [...file('a.txt').querySelectorAll('.rw-bar span')].map((s) => s.textContent);
+      button(parts('a.txt')[0], 'Keep').click();
+      await T.until(() => parts('a.txt').length === 1, 'the part to go');
+      r.focus = [document.activeElement.dataset.act, box().contains(document.activeElement)];
+      button(file('a.txt'), 'Undo').click();
+      await T.until(() => /Undone/.test(file('a.txt').innerText), 'the mark');
+      button(file('a.txt'), 'Take back').click();
+      await T.until(() => parts('a.txt').length === 1, 'the part again');
+      button(file('a.txt'), 'Undo').click();
+      await T.until(() => /Undone/.test(file('a.txt').innerText), 'the mark again');
+      T.button('.rw-top', 'Keep all').click();
+      await T.until(() => !box().querySelector('.rw-part'), 'nothing to look at');
+      r.kept = box().querySelector('.rw-sum').textContent;
+      const go = () => box().querySelector('.rw-go .btn');
+      r.empty = [go().textContent, go().disabled];
+      file('out.txt').querySelector('.rw-pick').click();
+      const msg = box().querySelector('.rw-msg');
+      msg.value = 'Shout'; msg.dispatchEvent(new Event('input'));
+      r.ready = [go().textContent, go().disabled];
+      go().click();
+      await T.until(() => box().querySelectorAll('.df-file').length === 1, 'the commit');
+      r.left = [file('out.txt').querySelector('.rw-pick').checked, msg.value];
+      box().querySelector('[aria-label="Close"]').click();
+      r.closed = REVIEW;
+      return r;
+    }, cwd, `#steps ${JSON.stringify(steps)} #then Done.`);
+    deepEqual(r, {
+      start: [3, 2, 0, 'On topic'], lines: ['Line 1', 'Line 12'], focus: ['undo', true], kept: 'Everything is looked at and ready to commit.',
+      empty: ['Commit 3 files', true], ready: ['Commit 2 files', false], left: [false, ''], closed: null,
+    });
+    deepEqual([git('log', '-1', '--format=%s'), git('show', '--format=', '--name-only'), git('status', '--porcelain')], ['Shout', 'a.txt\nnew.txt', '?? out.txt']);
+    equal(fs.readFileSync(path.join(cwd, 'a.txt'), 'utf8'), lines('<b>ONE</b>', 'two'));
   },
 
   async 'Background commands are in the side panel, with their output and a Stop'({ page, ws }) {

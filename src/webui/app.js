@@ -710,7 +710,7 @@ function diffDialog(files) {
     return d;
   };
   modal('Changes in this chat', h('div', {},
-    h('p', { class: 'small muted', style: 'margin:0 0 10px' }, 'What this chat changed in its folder, all replies together. Files that Git ignores are listed only when a file tool changed them. To take changes back, use Revert under a reply.'),
+    h('p', { class: 'small muted', style: 'margin:0 0 10px' }, 'What this chat changed in its folder, all replies together. Files that Git ignores are listed only when a file tool changed them. To take changes back, use Review or Revert under a reply.'),
     ...files.map(file))).el.classList.add('diff-modal');
 }
 

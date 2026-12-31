@@ -9,6 +9,7 @@ mod climb;
 mod diff;
 mod documents;
 mod folder_picker;
+mod git;
 mod config;
 mod desktop;
 mod images;

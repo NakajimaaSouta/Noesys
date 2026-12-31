@@ -92,7 +92,7 @@ In **Code**, each step is a line you can open, and edits are shown as a diff. Lo
 - Servers, watchers and long builds can run in the background while the agent works on. A command that takes longer than expected goes on there, too, instead of being stopped. The side panel lists them, with their output and a **Stop**. They run on after the reply, and end when you delete the chat or close Noesys.
 - Small models often get details wrong. Noesys corrects a tool call that is almost right, such as another name for a field, a different indentation in an edit, or `&&` in Windows PowerShell. When a model goes in circles or stops before the work is done, Noesys tells it so, and you see a note in the reply.
 - Edit an earlier message, regenerate a reply, or choose **Branch from here** to try another direction in a new chat.
-- The side panel (top right) also shows the Git branch, the agents and their models, how full the model's context is, and a diff of everything the chat changed.
+- The side panel (top right) also shows the Git branch, the agents and their models, how full the model's context is, and what the chat changed, to [review and commit](#review-and-commit).
 - Put instructions for a project in a file named `NOESYS.md` in its folder. `AGENTS.md` and `CLAUDE.md` work too. `~/.noesys/NOESYS.md` counts for every project.
 
 ### Several sessions at once
@@ -139,6 +139,18 @@ A reply that changed code ends with a card. Noesys writes it from what it saw, n
 - Keep tests in files of their own, or for Rust in a `#[cfg(test)]` module at the end of the file.
 
 </details>
+
+### Review and commit
+
+**Review**, under a reply and in the side panel, shows everything the chat changed that you haven't accepted yet, file by file and part by part. For each part:
+
+- **Undo** puts the lines from before back on disk. The model is told, so it doesn't build on them.
+- **Keep** accepts the part, and it is not shown again.
+- **Take back** cancels the last step in a file.
+
+In a Git repository you can then tick files, write a message and commit them to the current branch. Only the ticked files are committed, each as it is on disk; what else you changed or staged stays as it is. Your Git hooks run, and Noesys never pushes. What the agent commits itself counts as accepted.
+
+Review shows what is on disk now, so lines that you or another chat changed in the same file are in it too.
 
 ### Revert
 
@@ -234,7 +246,7 @@ noesys serve                            # web UI and API on http://127.0.0.1:414
 The terminal uses the same connections as the app. Type `/help` to see the commands; `/agent` lists the agents and lets one of them answer, `/permissions plan` lets it only read and write a plan (then `/permissions ask` and a message like *go* start the work), and `/background` lists the commands in the background and stops them. Ctrl+C interrupts a reply, and `\` at the end of a line lets you go on in the next one.
 
 - With `-p` Noesys can't ask you anything. What needs your approval is refused, unless a rule or `--permission-mode` allows it.
-- Proof, Revert, moving up in Climb and several sessions at once are only in the app.
+- Proof, Review, Revert, moving up in Climb and several sessions at once are only in the app.
 - The AppImage takes the same options: `./Noesys-*.AppImage -C ~/project`. Without any, it opens the app.
 
 **On Windows**, the setup doesn't add `noesys` to your `PATH`. In PowerShell, start it like this:
@@ -366,7 +378,7 @@ Everything is in `~/.noesys`. The environment variable `NOESYS_HOME` moves it so
 | `sessions/` | conversations in the terminal |
 | `planner/`, `memory.json`, `skills/`, `mcp.json` | planner, memories, skills and MCP servers |
 | `usage/` | what each model call cost, without any text from your chats |
-| `changes/`, `checkpoints/` | copies of files for Revert |
+| `changes/`, `checkpoints/` | copies of files for Review and Revert |
 | `backups/` | your data as it was before you restored a backup |
 
 - To keep an API key out of files, put it in an environment variable. Noesys knows `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `OPENROUTER_API_KEY`; for others, use `api_key_env`. On Linux it also finds those that `~/.bashrc` sets.
@@ -435,6 +447,7 @@ src/
   team.rs, rests.rs           the agents; models that have nothing left for now
   proof.rs, climb.rs          Proof and Climb
   changes.rs, checkpoint.rs   Revert
+  changes/review.rs, git.rs   Review and commit
   journal.rs                  which chat changed which file, when several work in one folder
   activity.rs                 what the sessions of a project know of each other
   spending.rs                 what model calls cost

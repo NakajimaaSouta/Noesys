@@ -33,6 +33,7 @@ use tokio_stream::StreamExt;
 const INDEX_HTML: &str = include_str!("webui/index.html");
 const APP_JS: &str = include_str!("webui/app.js");
 const TEAM_JS: &str = include_str!("webui/team.js");
+const REVIEW_JS: &str = include_str!("webui/review.js");
 const CHAT_JS: &str = include_str!("webui/chat.js");
 const APP_CSS: &str = include_str!("webui/app.css");
 const PLANNER_CSS: &str = include_str!("webui/planner/planner.css");
@@ -97,6 +98,7 @@ mod search;
 mod spending;
 mod documents;
 mod files;
+mod review;
 mod sessions;
 pub use sessions::{files_changed as session_changed_files, is_session, last_answer, leaves_note as session_leaves_note, sight as session_sight, writes as session_writes, was_told as session_was_told};
 mod unfinished;
@@ -498,6 +500,7 @@ pub fn routes() -> axum::Router<Shared> {
         .route("/", get(|| async { ([(header::CONTENT_SECURITY_POLICY, CSP), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], asset("text/html; charset=utf-8", INDEX_HTML)) }))
         .route("/assets/app.js", get(|| async { asset("text/javascript; charset=utf-8", APP_JS) }))
         .route("/assets/team.js", get(|| async { asset("text/javascript; charset=utf-8", TEAM_JS) }))
+        .route("/assets/review.js", get(|| async { asset("text/javascript; charset=utf-8", REVIEW_JS) }))
         .route("/assets/chat.js", get(|| async { asset("text/javascript; charset=utf-8", CHAT_JS) }))
         .route("/assets/app.css", get(|| async { asset("text/css; charset=utf-8", APP_CSS) }))
         .route("/assets/planner/planner.css", get(|| async { asset("text/css; charset=utf-8", PLANNER_CSS) }))
@@ -552,6 +555,7 @@ pub fn routes() -> axum::Router<Shared> {
         .merge(spending::routes())
         .merge(documents::routes())
         .merge(files::routes())
+        .merge(review::routes())
         .merge(sessions::routes())
 }
 
@@ -2109,6 +2113,7 @@ async fn run_revert(st: &Shared, id: &str, turn: &str, undo: bool, dry: bool) ->
     if !dry {
         // The model must look at these files again before it edits them.
         let paths = changes::paths(&dir, turn);
+        changes::review::forget(&dir, &paths);
         agent.ctx.read_files.lock().unwrap().retain(|p, _| !paths.contains(&permissions::real_path(p)));
     }
     Json(json!({"steps": steps, "changes": changes::view(&dir, turn, &cwd)})).into_response()

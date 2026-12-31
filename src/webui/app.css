@@ -754,6 +754,35 @@ button.pl-row:hover, .pl-head:hover { background: var(--bg-3); }
 .df-lines .del { color: var(--danger); background: color-mix(in srgb, var(--danger) 9%, transparent); }
 .df-lines .at { color: var(--text-3); }
 .df-note { margin: 0; padding: 10px 12px; color: var(--text-3); font-size: 13px; }
+
+/* Review: what a chat changed, part by part */
+.review-modal .modal-body { padding-bottom: 0; }
+.rw { padding-bottom: 18px; }
+.rw-top { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; min-height: 34px; }
+.rw-sum { flex: 1; min-width: 0; margin: 0; font-size: 13px; }
+.rw-top .btn { flex: none; padding: 6px 14px; font-size: 13px; }
+.rw-head { display: flex; align-items: center; gap: 8px; padding: 8px 12px; font-size: 13px; }
+.rw-pick { flex: none; width: 16px; height: 16px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.rw-act { display: flex; flex: none; gap: 14px; margin-left: 6px; }
+.rw-act .link-btn, .rw-bar .link-btn { padding: 4px 0; font-size: 13px; font-weight: 500; }
+.rw-state { display: inline-flex; align-items: center; gap: 4px; flex: none; color: var(--text-2); font-size: 12.5px; }
+.rw-state span { display: inline-grid; }
+.rw-state svg { width: 14px; height: 14px; }
+.rw-bar { display: flex; align-items: center; gap: 14px; padding: 3px 12px; border-top: 1px solid var(--border); background: var(--bg-2); color: var(--text-2); font-size: 12.5px; }
+.rw-bar > span { flex: 1; font-variant-numeric: tabular-nums; }
+.rw-all { display: block; margin: 12px 0 4px; font-size: 13px; }
+.rw-problem { margin-top: 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.rw-foot { position: sticky; bottom: 0; margin: 14px -24px 0; padding: 12px 24px 18px; border-top: 1px solid var(--border); background: var(--bg); }
+.rw:has(.rw-foot:not([hidden])) { padding-bottom: 0; }
+[data-theme="dark"] .rw-foot { background: #1a1a1a; }
+.rw-msg { width: 100%; min-height: 58px; }
+.rw-go { display: flex; align-items: center; gap: 12px; margin-top: 8px; }
+.rw-where { flex: 1; min-width: 0; color: var(--text-2); font-size: 12.5px; overflow-wrap: anywhere; }
+@media (max-width: 640px) {
+  .rw-head { flex-wrap: wrap; }
+  .rw-head .df-path { flex-basis: 60%; }
+  .rw-act { margin-left: auto; }
+}
 .out-head { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; color: var(--text-3); }
 @media (max-width: 1099px) {
   #main.has-panel { display: flex; }

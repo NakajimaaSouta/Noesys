@@ -699,6 +699,59 @@ export const serverChecks = {
     match(calc(cwd), /a - b/);
   },
 
+  async 'Review: parts are kept or undone, and the chosen files are committed'({ api, ws, mock }) {
+    const cwd = path.join(ws, 'review');
+    fs.mkdirSync(cwd);
+    const git = (...args) => execFileSync('git', args, { cwd, encoding: 'utf8', windowsHide: true }).trim();
+    const lines = (a, b) => [a, ...'0123456789', b, ''].join('\n');
+    const read = (f) => fs.readFileSync(path.join(cwd, f), 'utf8');
+    fs.writeFileSync(path.join(cwd, 'a.txt'), lines('one', 'two'));
+    git('init', '-q', '-b', 'topic');
+    for (const [k, v] of [['user.name', 'T'], ['user.email', 't@example.test'], ['commit.gpgsign', 'false'], ['core.autocrlf', 'false']]) git('config', k, v);
+    git('add', '.');
+    git('commit', '-qm', 'first');
+    fs.writeFileSync(path.join(cwd, 'mine.txt'), 'mine\n');
+    const id = await api.chat({ cwd, permission_mode: 'bypass' });
+    const url = `/api/chats/${id}/review`;
+    const look = async () => (await api.call(url)).value;
+    const decide = async (step, file, part = null) => api.call(url, 'POST', { step, part, files: [{ file: file.file, print: file.print }] });
+    deepEqual(await look(), { files: [], git: { branch: 'topic', others: 1 }, problem: null });
+    const edit = (a, b) => ['Edit', { file_path: 'a.txt', old_string: a, new_string: b }];
+    await api.turn(id, steps([['Read', { file_path: 'a.txt' }], edit('one', 'ONE'), edit('two', 'TWO'), ['Write', { file_path: 'new.txt', content: 'n\n' }]], 'Done.'));
+    let [a, added] = (await look()).files;
+    deepEqual([a.path, a.parts.length, a.commit, added.path, added.kind], ['a.txt', 2, true, 'new.txt', 'created']);
+    // Undo the second part. What the page shows must be what is there.
+    const undone = await decide('undo', a, 1);
+    deepEqual([undone.status, read('a.txt')], [200, lines('ONE', 'two')]);
+    const late = await decide('undo', a, 0);
+    deepEqual([late.status, /changed meanwhile/.test(late.value.error.message), read('a.txt')], [409, true, lines('ONE', 'two')]);
+    equal((await api.call(url, 'POST', { step: 'undo', part: null, files: [{ file: path.join(cwd, 'mine.txt'), print: '-' }] })).status, 409, 'only what the chat changed');
+    ok(fs.existsSync(path.join(cwd, 'mine.txt')));
+    // The model hears of it, and has to read the file again.
+    const after = await api.turn(id, steps([edit('two', 'three')], 'Done.'));
+    match(result(after), /[Rr]ead/);
+    equal(read('a.txt'), lines('ONE', 'two'));
+    await api.turn(id, 'what now');
+    match(mock.systems.get('what now'), /undid some of them in the files below[\s\S]*- a\.txt/);
+
+    const commit = (files, message) => api.call(`/api/chats/${id}/commit`, 'POST', { files: files.map(({ file, print }) => ({ file, print })), message });
+    [a, added] = (await look()).files;
+    equal((await commit([a], '  ')).status, 400);
+    equal((await commit([], 'x')).status, 409);
+    const done = await commit([a], 'Shout\n\nLouder.');
+    deepEqual([done.status, done.value.commit], [200, git('rev-parse', '--short', 'HEAD')]);
+    deepEqual([git('log', '-1', '--format=%s|%b'), git('show', '--format=', '--name-only'), git('status', '--porcelain')], ['Shout|Louder.', 'a.txt', '?? mine.txt\n?? new.txt']);
+    deepEqual(done.value.files.map((f) => f.path), ['new.txt']);
+    // A folder without Git can be reviewed too.
+    const plain = path.join(ws, 'review-plain');
+    fs.mkdirSync(plain);
+    const other = await api.chat({ cwd: plain, permission_mode: 'bypass' });
+    await api.turn(other, steps([['Write', { file_path: 'b.txt', content: 'b\n' }]], 'Done.'));
+    const v = (await api.call(`/api/chats/${other}/review`)).value;
+    deepEqual([v.git, v.files[0].commit, v.files[0].parts.length], [null, false, 1]);
+    equal((await api.call(`/api/chats/${other}/commit`, 'POST', { files: [], message: 'x' })).status, 409);
+  },
+
   async 'Revert leaves alone what another chat changed before the reply ended'({ api, ws }) {
     const cwd = calcProject(ws, 'two-files');
     const read = (f) => fs.readFileSync(path.join(cwd, f), 'utf8');
