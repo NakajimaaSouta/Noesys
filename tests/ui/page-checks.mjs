@@ -709,6 +709,36 @@ export const pageChecks = {
     deepEqual(r, { top: 50, open: true, follows: true });
   },
 
+  async 'Steps in a row are one line that opens, and a quiet one says what changed'({ page, ws }) {
+    const steps = [['Write', { file_path: 'fold/a.txt', content: 'one\ntwo\n' }], ['Edit', { file_path: 'fold/a.txt', old_string: 'two', new_string: 'TWO\nthree' }],
+      ['Read', { file_path: 'fold/a.txt' }], ['Read', { file_path: 'fold/none.txt' }], ['Bash', { command: 'echo hi; sleep 1' }]];
+    const r = await page.run(async (cwd, prompt) => {
+      const id = await T.chat('', { cwd, permission_mode: 'accept-edits' });
+      await T.open(id);
+      const turn = send(prompt);
+      await T.until(() => $('.perm'), 'the question');
+      const r = { ask: $('.steps summary').innerText.trim() };
+      T.button('.perm', 'Allow').click();
+      await T.until(() => /^Running echo hi/.test($('.steps summary').innerText) && $('.steps > summary .run'), 'the command');
+      await turn;
+      await T.sleep(300);
+      r.done = $('.steps summary').innerText.trim();
+      r.seen = $('.steps .tool').checkVisibility({ contentVisibilityAuto: true }) && $('.steps').open;
+      r.calm = [document.querySelectorAll('.perm, .steps .run, .typing').length, document.querySelectorAll('.steps').length];
+      $('.steps summary').click();
+      await T.sleep(50);
+      r.lines = [...document.querySelectorAll('.steps-body .tool summary')].map((e) => e.innerText.replace(/\s+/g, ' ').trim());
+      await send('and now');
+      await T.sleep(300);
+      r.open = $('.steps').open;
+      return r;
+    }, ws, `#steps ${JSON.stringify(steps)} #then Done.`);
+    match(r.ask, /^Edited a\.txt, read none\.txt\s+· 1 failed$/, 'the command did not run yet');
+    match(r.done, /^Edited a\.txt, ran a command, read none\.txt\s+· 1 failed$/);
+    deepEqual([r.seen, r.calm, r.open], [false, [0, 1], true]);
+    deepEqual(r.lines, ['Write fold/a.txt', 'Edit fold/a.txt +2 −1', 'Read fold/a.txt', 'Read fold/none.txt failed', 'Bash echo hi; sleep 1']);
+  },
+
   async 'Switching away and back follows the running reply'({ page }) {
     const r = await page.run(async () => {
       const other = await T.chat('BBB');
@@ -1435,7 +1465,7 @@ export const pageChecks = {
       return { start, full, context, diff, output, chat, hidden: $('#panel').hidden, saved: localStorage.getItem('noesys.panel') };
     }, cwd, `#steps ${JSON.stringify(steps)} #then Done.`);
     deepEqual(r.start, { open: true, changes: false });
-    match(r.full, /Environment\s+Local\s+panel · [\s\S]*topic\s+Instructions\s+Add\s+Memory\s+Agents\s+3 on\s+Answers this chat\s+Main model ▾\s+explorer · m1[\s\S]*Backup models\s+Add\s+New agent\s+Context\s+\d+%\s+Connectors\s+None\s+Outputs\s+made\.txt\s+Changes\s+\+3 −1\s+2 files/);
+    match(r.full, /Environment\s+Local\s+panel · [\s\S]*topic\s+Instructions\s+Add\s+Memory\s+Agents\s+3 on\s+Context\s+\d+%\s+Connectors\s+None\s+Outputs\s+made\.txt\s+Changes\s+\+3 −1\s+2 files/);
     match(r.context, /In use\s+[\d.]+k? of [\d.]+k tokens/);
     match(r.diff[0], /old\.txt[\s\S]*\+1 −1[\s\S]*-two\s+\+TWO/);
     equal(r.output, 'x\ny');
@@ -1558,7 +1588,8 @@ export const pageChecks = {
       const line = (name) => part('agent:' + name).innerText.trim();
       const dot = (name) => part('agent:' + name).querySelector('.mcp-status').className.split(' ')[1] || '';
       const pick = async (id) => { T.button('.modal', 'Add a model').click(); const q = $('.model-menu input'); q.value = id; q.oninput(); $(`.model-menu [data-id="${id}"]`).click(); await T.sleep(30); };
-      await T.until(() => part('agent:builder'), 'the agents');
+      await T.until(() => part('agents'), 'the agents');
+      part('agents').click();
       r.start = [line('explorer'), line('builder')];
       // Give one its models: that turns it on.
       part('agent:builder').click();
@@ -1609,6 +1640,8 @@ export const pageChecks = {
     await page.load('#/c/' + r.id);
     const later = await page.run(async () => {
       const part = (k) => $(`#panel [data-k="${k}"]`);
+      await T.until(() => part('agents'), 'the agents');
+      if (!part('agent:doc-writer')) part('agents').click();
       await T.until(() => part('agent:doc-writer') && !$('#role-btn').hidden, 'the chat again');
       const again = $('#role-label').innerText;
       newChat();

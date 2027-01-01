@@ -351,6 +351,22 @@ details.thinking .th-body { border-left: 2px solid var(--border-2); padding: 2px
 .tool[open] .chev { transform: rotate(90deg); }
 @media (hover: none) { .tool .chev { opacity: 1; } }
 .tool + .md, .md + .tool { margin-top: 10px; }
+/* several steps in one line */
+.steps { margin: 6px 0; font-size: 14px; color: var(--text-3); }
+.steps > summary { list-style: none; cursor: pointer; display: flex; align-items: center; gap: 6px; width: fit-content; max-width: 100%; padding: 3px 0; transition: color .12s; }
+.steps > summary::-webkit-details-marker { display: none; }
+.steps > summary:hover, .steps[open] > summary { color: var(--text-2); }
+.steps > summary .arg { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; min-width: 0; }
+.steps > summary :is(.run, .chev) { display: inline-grid; flex: none; }
+.steps > summary svg { width: 14px; height: 14px; }
+.steps > summary .run svg { animation: spin 1s linear infinite; }
+.steps > summary .chev { opacity: .6; transition: transform .15s; }
+.steps[open] > summary .chev { transform: rotate(90deg); }
+.steps-body { margin: 2px 0 8px 6px; padding-left: 14px; border-left: 1px solid var(--border-2); font-size: 13.5px; }
+.steps-body :is(.tool, details.thinking) { margin: 0; font-size: inherit; }
+.steps-body details.thinking summary svg { display: none; }
+.size { flex: none; font-variant-numeric: tabular-nums; opacity: .8; }
+.steps + .md, .md + .steps { margin-top: 10px; }
 .tool .tool-body { border-left: 2px solid var(--border-2); padding: 0 0 4px 14px; margin: 4px 0 10px; }
 .tool .label { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--text-3); margin: 8px 0 5px; font-weight: 500; }
 .tool pre { margin: 0; max-height: 360px; overflow: auto; font: 12.5px/1.55 var(--mono); white-space: pre-wrap; word-break: break-word; background: var(--code-bg); padding: 9px 11px; border-radius: var(--r-sm); border: 1px solid var(--border); }
@@ -835,19 +851,23 @@ textarea.mono { font-family: var(--mono); font-size: 12.5px; }
 .mem-ic svg { width: 15px; height: 15px; }
 .mem-label { flex: none; }
 .mem-text { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--text-3); }
-.changes { display: flex; align-items: center; gap: 8px; margin: 8px 0 2px; padding: 7px 12px; border: 1px solid var(--border); border-radius: var(--r); font-size: 13px; color: var(--text-2); }
+.changes { display: flex; align-items: center; gap: 8px; margin: 12px 0 0; padding: 3px 0; font-size: 13px; color: var(--text-3); }
 .ch-ic { display: inline-grid; flex: none; color: var(--text-3); }
 .ch-ic svg { width: 15px; height: 15px; }
 .ch-label { flex: none; }
-.ch-names { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-3); font: 12px var(--mono); }
+.ch-names { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-3); font: 12px var(--mono); }
 .ch-shared { flex: none; display: inline-flex; align-items: center; gap: 4px; color: var(--warn); }
 .ch-shared svg { display: block; width: 13px; height: 13px; }
-.ch-act { flex: none; display: flex; gap: 14px; }
+.ch-proof { flex: none; }
+.ch-proof::before { content: '· '; }
+.ch-act { flex: none; display: flex; gap: 14px; margin-left: auto; }
+:is(.ch-act, .pf-head) .link-btn { color: var(--text-3); }
+:is(.ch-act, .pf-head) .link-btn:is(:hover, :focus-visible) { color: var(--accent); }
 .ch-act .link-btn { font-size: 13px; font-weight: 500; }
 .link-btn:disabled { opacity: .5; cursor: default; text-decoration: none; }
-.proof { margin: 6px 0 2px; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--r); font-size: 13px; color: var(--text-2); }
+.proof { margin: 2px 0; padding: 3px 0; font-size: 13px; color: var(--text-3); }
 .pf-head { display: flex; align-items: center; gap: 8px; }
-.pf-title { flex: 1; min-width: 0; font-weight: 500; color: var(--text); }
+.pf-title { flex: 1; min-width: 0; color: var(--text-2); }
 .pf-head .link-btn { flex: none; font-size: 13px; font-weight: 500; }
 .pf-line { display: flex; gap: 8px; margin-top: 5px; }
 .pf-line > span:last-child { min-width: 0; overflow-wrap: anywhere; }

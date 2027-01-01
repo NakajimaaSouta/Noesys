@@ -629,9 +629,10 @@ function ChatView(S, $, host) {
     if (p.name === 'Memory') return renderMemoryTool(p);
     if (p.name === 'Planner' && ['add', 'update', 'delete', 'restore'].includes((p.input || {}).action)) return renderPlannerTool(p);
     const running = p.result == null && S.busy;
+    const size = editSize(p);
     // A quiet line of text, as in Claude; only what still runs or went wrong stands out.
     const det = h('details', { class: 'tool' },
-      h('summary', {}, running ? h('span', { class: 'run', html: ICON.spin }) : null, p.name.startsWith('mcp__') ? h('span', { class: 'mcp-ic', html: ICON.plug, title: 'MCP tool' }) : null, h('span', { class: 'name' }, toolLabel(p.name)), h('span', { class: 'arg' }, toolArg(p)), p.is_error ? h('span', { class: 'failed' }, 'failed') : null, h('span', { class: 'chev', html: ICON.chev })));
+      h('summary', {}, running ? h('span', { class: 'run', html: ICON.spin }) : null, p.name.startsWith('mcp__') ? h('span', { class: 'mcp-ic', html: ICON.plug, title: 'MCP tool' }) : null, h('span', { class: 'name' }, toolLabel(p.name)), h('span', { class: 'arg', title: toolArg(p) }, shortPath(toolArg(p), current().cwd)), size ? h('span', { class: 'size' }, size) : null, p.is_error ? h('span', { class: 'failed' }, 'failed') : null, h('span', { class: 'chev', html: ICON.chev })));
     if (p.open ?? S.ui.expand_details) det.open = true;
     det.addEventListener('toggle', () => {
       p.open = det.open;
@@ -641,10 +642,32 @@ function ChatView(S, $, host) {
     return det;
   }
 
-  function renderPermission(p) {
-    if (p.state !== 'pending') {
-      return h('div', { class: 'perm done' }, `${p.state === 'denied' ? '✗ Denied' : '✓ Allowed'}: ${p.summary}`);
+  /// Steps that follow each other are one line, which opens to show each of them.
+  /// `busy`: the reply goes on; `live`: these are its last steps, so nothing asks the user.
+  function renderSteps(steps, was, live, busy) {
+    const tools = steps.map((s) => s.part).filter((p) => p.type === 'tool'), first = tools[0] || steps[0].part; // thoughts in a row are one
+    let det = was;
+    if (!det) {
+      det = h('details', { class: 'steps' }, h('summary'), h('div', { class: 'steps-body' }));
+      // What was open already stays in view.
+      det.open = first.stepsOpen ?? (!!S.ui.expand_details || steps.some((s) => s.part.open));
+      det.addEventListener('toggle', () => (first.stepsOpen = det.open));
     }
+    const now = live && tools.find((p) => p.result == null), failed = tools.filter((p) => p.is_error).length;
+    // Only what really ran: a command may still wait for the user's answer.
+    const ran = busy ? tools.filter((p) => p.result != null) : tools;
+    const text = now ? stepNow(now) : tools.length && !ran.length ? 'Waiting for your answer' : stepsText(ran), look = [live, text, failed].join('|');
+    if (det.look !== look) {
+      det.look = look;
+      det.firstChild.replaceChildren(...[live ? h('span', { class: 'run', html: ICON.spin }) : null, h('span', { class: 'arg', title: text }, text),
+        failed && !now ? h('span', { class: 'size' }, `· ${failed} failed`) : null, h('span', { class: 'chev', html: ICON.chev })].filter(Boolean));
+    }
+    setKids(det.lastChild, steps.map((s) => s.el));
+    return det;
+  }
+
+  function renderPermission(p) {
+    if (p.state !== 'pending') return h('div', { class: 'perm done' }, `✗ Denied: ${p.summary}`);
     const fb = h('input', {
       placeholder: 'Or tell Noesys what to do instead…',
       value: p.feedback || '',
@@ -681,18 +704,25 @@ function ChatView(S, $, host) {
     const back = c.files.filter((f) => f.reverted).length;
     const all = c.files.length;
     const label = !back ? `Changed ${files(all)}` : back === all ? `Reverted ${files(all)}` : `Reverted ${back} of ${files(all)}`;
-    const names = c.files.map((f) => f.path), shared = c.files.filter((f) => f.shared);
+    const names = c.files.map((f) => f.path), proof = quietProof(c), shared = c.files.filter((f) => f.shared);
     const button = (text, title, undo) => h('button', { class: 'link-btn', title, disabled: S.busy, onclick: () => revertDialog(c, item, undo) }, text);
     return h('div', { class: 'changes' },
       h('span', { class: 'ch-ic', html: back === all ? ICON.undo : ICON.file }),
       h('span', { class: 'ch-label' }, label),
       h('span', { class: 'ch-names', title: names.join('\n') }, names.join(', ')),
+      proof ? h('span', { class: 'ch-proof', title: proofHeadline(c.proof)[1] }, 'not tested') : null,
       shared.length ? h('span', { class: 'ch-shared', title: ['Another chat may have changed this too, so Revert leaves it alone:', ...shared.map((f) => f.path)].join('\n') }, h('span', { html: ICON.warn }), shared.length + ' shared') : null,
       h('span', { class: 'ch-act' },
         back < all ? h('button', { class: 'link-btn', title: 'Look through all changes of this chat, keep or undo each part, and commit', onclick: review }, 'Review') : null,
         back < all ? button('Revert', 'Put these files back to how they were before this reply', false) : null,
-        back ? button('Undo revert', 'Bring the reverted changes back', true) : null));
+        back ? button('Undo revert', 'Bring the reverted changes back', true) : null,
+        proof && !back ? proveButton(c) : null));
   }
+
+  /// Nothing was run and nothing wrong was said: two words beside the changed files are enough.
+  const quietProof = (c) => !!c.proof && !c.proving && !c.proof.comparison && proofHeadline(c.proof)[0] === 'none' && !(c.proof.runs.length + c.proof.warnings.length + c.proof.claims.length);
+
+  const proveButton = (c) => h('button', { class: 'link-btn', disabled: S.busy, title: 'Run the tests with and without this change, in a copy of the folder', onclick: () => proveDialog(c) }, c.proof.comparison ? 'Prove again' : 'Prove it');
 
   /// What shows that a reply's changes work, from what really ran.
   function renderProof(c) {
@@ -731,7 +761,7 @@ function ChatView(S, $, host) {
       h('div', { class: 'pf-head' },
         h('span', { class: 'pf-ic', html: c.proving ? ICON.spin : ICON.shield }),
         h('span', { class: 'pf-title' }, c.proving ? 'Running the tests with and without this change…' : headline),
-        reverted || c.proving ? null : h('button', { class: 'link-btn', disabled: S.busy, title: 'Run the tests with and without this change, in a copy of the folder', onclick: () => proveDialog(c) }, p.comparison ? 'Prove again' : 'Prove it')),
+        reverted || c.proving ? null : proveButton(c)),
       ...lines);
   }
 
@@ -832,12 +862,27 @@ function ChatView(S, $, host) {
       const was = made.get(part);
       const el = !was ? make() : was.look === look ? was.el : update(was.el);
       made.set(part, { look, el });
+      const step = part.type === 'thinking' || part.type === 'tool' && !['Agent', 'Memory', 'Planner'].includes(part.name);
+      if (step) { steps.push({ part, el }); return; }
+      fold();
       out.push(el);
+    };
+    // Steps in a row, until something else comes. One alone stays as it is.
+    let steps = [];
+    const streaming = S.busy && item === S.streamItem;
+    const fold = (live = false) => {
+      if (steps.length > 1) {
+        const key = (steps[0].part.stepsKey ||= {}), el = renderSteps(steps, made.get(key)?.el, live, streaming);
+        made.set(key, { el });
+        out.push(el);
+      } else out.push(...steps.map((s) => s.el));
+      steps = [];
     };
     const climb = () => add('climb', JSON.stringify(item.climb), () => renderClimb(item.climb));
     const climbing = !!(item.climb && item.climb.model && S.busy);
     if (climbing && !item.climb.checking) climb();
     for (const p of item.parts) {
+      if (p.type === 'text' && !p.text.trim()) continue; // some models write empty lines between steps
       if (p.type === 'text') add(p, p.text.length, () => h('div', { class: 'md', html: md(p.text) }), (el) => growText(el, p.text));
       else if (p.type === 'thinking') {
         add(p, p.text.length, () => {
@@ -847,18 +892,20 @@ function ChatView(S, $, host) {
           return d;
         }, (d) => { d.lastChild.textContent = p.text; return d; });
       } else if (p.type === 'tool') add(p, [S.busy, p.result == null, p.is_error, (p.sub || []).length].join(), () => renderTool(p));
+      else if (p.type === 'permission' && p.state === 'allowed') continue; // the step itself shows it
       else if (p.type === 'permission') add(p, p.state + !!p.sending, () => renderPermission(p));
       else if (p.type === 'notice') add(p, '', () => h('div', { class: 'notice', style: 'text-align:left;margin:6px 0' }, p.text));
       else if (p.type === 'error') add(p, '', () => h('div', { class: 'error-box' }, p.text));
       else if (p.type === 'image_pending') add(p, '', () => h('div', { class: 'img-pending' }, h('span', { html: ICON.spin }), 'Generating image…'));
     }
+    const folded = streaming && steps.length > 1;
+    fold(streaming);
     if (climbing && item.climb.checking) climb();
-    const streaming = S.busy && item === S.streamItem;
     const lastPart = item.parts[item.parts.length - 1];
-    if (streaming && (!lastPart || (lastPart.type !== 'text' && lastPart.type !== 'image_pending'))) add('typing', '', () => h('div', { class: 'typing' }, h('i'), h('i'), h('i')));
+    if (streaming && !folded && (!lastPart || (lastPart.type !== 'text' && lastPart.type !== 'image_pending'))) add('typing', '', () => h('div', { class: 'typing' }, h('i'), h('i'), h('i')));
     if (!streaming) {
       if (item.climb && !item.climb.model) climb();
-      for (const c of item.changes || []) out.push(...[renderChanges(c, item), c.proof && renderProof(c)].filter(Boolean));
+      for (const c of item.changes || []) out.push(...[renderChanges(c, item), c.proof && !quietProof(c) && renderProof(c)].filter(Boolean));
       const text = item.parts.filter((p) => p.type === 'text').map((p) => p.text).join('\n\n');
       // After "Stopped." or an error there is no plan.
       if (isLast && !S.busy && planning() && lastPart && lastPart.type === 'text') out.push(planButtons());
@@ -1025,6 +1072,7 @@ function ChatView(S, $, host) {
       if (S.stream.id === id) return; // the next message is on its way: its end loads the chat again
       stopStream(); // begun meanwhile in the chat before this one
     }
+    const before = after ? S.items : [];
     S.chat = v.meta;
     S.items = v.items;
     S.usage = v.usage;
@@ -1035,10 +1083,13 @@ function ChatView(S, $, host) {
     // A reply that still runs is replayed, with its errors.
     const saved = (lastReply ? lastReply.parts : []).filter((p) => p.type === 'notice').map((p) => p.text);
     const extra = after && !(v.busy && v.live) ? unsavedParts(after).filter((p) => !saved.includes(p.text)) : [];
-    for (const p of (after && lastReply && lastReply.parts) || []) { // cards that were opened stay open
-      const was = after.parts.find((q) => q.type === 'tool' && q.id === p.id);
-      if (was) p.open = was.open;
-    }
+    S.items.forEach((item, i) => { // cards that were opened stay open
+      const old = (item === lastReply ? after : before[i]) || {};
+      for (const p of item.parts || []) {
+        const was = p.type === 'tool' && (old.parts || []).find((q) => q.type === 'tool' && q.id === p.id);
+        if (was) Object.assign(p, { open: was.open, stepsOpen: was.stepsOpen });
+      }
+    });
     if (extra.length) {
       const last = S.items[S.items.length - 1];
       if (last && last.role === 'assistant') last.parts.push(...extra);

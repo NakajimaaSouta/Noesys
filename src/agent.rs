@@ -283,6 +283,7 @@ pub fn system_prompt(cwd: &Path, model: &str, sub_agent: bool, job: Option<&Memb
         Access::All => vec![
             "Understand before changing: use Glob/Grep/Read to find the relevant code; read files before editing them.",
             "Do all of what was asked, and no more. Fix the cause of a problem, not only the place where it shows.",
+            "What worked before must go on working: think of who else uses the code that you change, and of missing, empty and odd values.",
             "Make focused changes that match the surrounding style. Prefer Edit for existing files; don't create files you don't need.",
             "Verify your work: build, run tests or run the program when it is feasible, and fix what fails. \
              Run the tests after your last edit, as a command of their own without pipes or redirects (they hide the exit code, \
@@ -659,6 +660,7 @@ impl Agent {
             self.tell(format!("{e:#} - asking {next} for the summary"));
         }
         let summary = summary?;
+        let recent = self.recent_files();
         self.messages = vec![
             Message::user_text(format!("{COMPACT_MARKER}\n\n{summary}{}", self.facts())),
             Message::assistant_text(COMPACTED),
@@ -667,6 +669,7 @@ impl Agent {
             // It has seen none of them any more, and an edit from memory misses.
             self.ctx.read_files.lock().unwrap().clear();
         }
+        self.show_again(recent);
         self.last_prompt_tokens = 0;
         self.compact_from = 0;
         // The replies these belong to are gone from the history.
@@ -675,6 +678,39 @@ impl Agent {
         self.turn_start = 0;
         self.looked = 0; // what it was told is gone as well
         Ok(())
+    }
+
+    /// In the middle of the work: the files it read, wrote or edited, the last one first.
+    fn recent_files(&self) -> Vec<std::path::PathBuf> {
+        let mut files = Vec::new();
+        if self.messages.last().is_some_and(|m| m.role == Role::User) {
+            let calls: Vec<_> = answered_calls(&self.messages).collect();
+            for ((name, input), (_, _, result)) in calls.into_iter().rev() {
+                let worked = matches!(result, Block::ToolResult { is_error: false, .. });
+                let path = input["file_path"].as_str().filter(|_| worked && matches!(name, "Read" | "Write" | "Edit"));
+                if let Some(path) = path.map(|p| self.ctx.resolve(p)).filter(|p| !files.contains(p)) {
+                    files.push(path);
+                }
+            }
+        }
+        files
+    }
+
+    /// Put the files it worked on last behind the summary, as they are now. Otherwise it reads
+    /// them all again, one by one, or edits them from memory. Only whole ones, in a tenth of
+    /// the context at most.
+    fn show_again(&mut self, files: Vec<std::path::PathBuf>) {
+        let mut room = (self.ctx.config.context_window_for(&self.first_model()) * 4 / 10).min(60_000) as usize;
+        let mut shown = String::new();
+        for path in files.iter().take(5) {
+            let Some(text) = tools::whole(&self.ctx, path, room) else { continue };
+            room -= text.len();
+            shown.push_str(&format!("\n\n## {}\n{text}", path.display()));
+        }
+        if let Some(Block::Text { text }) = self.messages[0].content.first_mut().filter(|_| !shown.is_empty()) {
+            text.push_str("\n\n# The files you worked on last, as they are now (with line numbers; you need not read them again)");
+            text.push_str(&shown);
+        }
     }
 
     /// What a summary must not get wrong: added to it as it is.
@@ -1216,6 +1252,10 @@ impl Agent {
                 let (note, end) = watch.saw(step, &name, &input, &out, begun.elapsed());
                 circles |= end;
                 out.content.push_str(&note);
+                if i + 1 == count {
+                    let tasks = self.ctx.todos.lock().unwrap().clone();
+                    out.content.push_str(&watch.remind(step, &self.request.join("\n\n"), &tasks).unwrap_or_default());
+                }
                 // Nobody would notice a server that broke meanwhile.
                 if let Some(news) = Some(&self.ctx.background).filter(|_| !self.sub_agent).and_then(|b| b.news()) {
                     out.content.push_str(&news);
@@ -1618,6 +1658,32 @@ mod tests {
         ];
         a.compact(None).await.unwrap();
         assert!(a.messages[0].text().contains("We read a.txt."));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_files_it_works_on_come_with_the_summary() {
+        let (mut a, dir) = with_claude("compact-files", "", |_| (200, claude_says("We work on it.", "end_turn"))).await;
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(dir.join("big.txt"), "x\n".repeat(100_000)).unwrap();
+        let step = |name: &str, path: &str, is_error: bool| {
+            let call = Block::ToolUse { id: "t".into(), name: name.into(), input: serde_json::json!({ "file_path": path }) };
+            let result = Block::ToolResult { tool_use_id: "t".into(), content: "old".into(), is_error, images: Vec::new() };
+            [Message { role: Role::Assistant, content: vec![call] }, Message { role: Role::User, content: vec![result] }]
+        };
+        let steps = [step("Read", "a.txt", false), step("Read", "big.txt", false), step("Read", "gone.txt", true), step("Edit", "a.txt", false)];
+        a.messages = std::iter::once(Message::user_text("go")).chain(steps.into_iter().flatten()).collect();
+        a.compact(None).await.unwrap();
+        let said = a.messages[0].text();
+        assert!(said.contains("We work on it.") && said.contains("     1\tone\n     2\ttwo\n"), "{said}");
+        assert_eq!(said.matches("\n## ").count(), 1, "{said}");
+        assert!(a.ctx.is_as_read(&dir.join("a.txt")) && !a.ctx.was_read(&dir.join("big.txt")));
+        // After an answer the work is done.
+        a.messages = vec![Message::user_text("go")];
+        a.messages.extend(step("Read", "a.txt", false));
+        a.messages.push(Message::assistant_text("done"));
+        a.compact(None).await.unwrap();
+        assert!(!a.messages[0].text().contains("two") && !a.ctx.was_read(&dir.join("a.txt")));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2186,7 +2252,7 @@ mod tests {
         for part in ["SUMMARY\n\n#", "word for word\nKeep the name FOO. xxx", "# The task list\n[ ] one more", "- made.txt"] {
             assert!(summary.contains(part), "{part}: {summary}");
         }
-        assert!(!a.ctx.was_read(&dir.join("made.txt")), "it can't see it any more");
+        assert!(summary.contains("# The files you worked on last") && a.ctx.was_read(&dir.join("made.txt")), "it still sees that file: {summary}");
         a.compact(None).await.unwrap();
         assert!(!a.messages[0].text().contains("Keep the name FOO"), "that is done now");
         let _ = std::fs::remove_dir_all(dir);

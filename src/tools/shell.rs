@@ -24,6 +24,16 @@ pub fn has_bash() -> bool {
     Path::new("/bin/bash").exists()
 }
 
+/// In front of a command that uses `ls -la`, `| tail -20` and the like, which Windows
+/// PowerShell doesn't know: small functions with these names. Empty for all others.
+fn unix_names(cmd: &str) -> String {
+    static USED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)(?:^|[\s;|&({])(?:ls|pwd|head|tail|touch|which|grep)(?:[\s;|&)}]|$)").expect("valid pattern"));
+    if !USED.is_match(cmd) {
+        return String::new();
+    }
+    include_str!("unix.ps1").lines().filter(|l| !l.starts_with('#')).map(|l| format!("{l}\n")).collect()
+}
+
 fn shell_command(cmd: &str) -> Command {
     if cfg!(windows) {
         let mut c = Command::new("powershell.exe");
@@ -32,7 +42,8 @@ fn shell_command(cmd: &str) -> Command {
         // A console that reads UTF-8 already (`chcp 65001`) would add one of its own.
         // The command has a line of its own, which is the one that an error shows.
         let script = format!(
-            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.UTF8Encoding]::new($false); if ([Console]::InputEncoding.CodePage -eq 65001) {{ [Console]::InputEncoding=$OutputEncoding }}\n{cmd}"
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.UTF8Encoding]::new($false); if ([Console]::InputEncoding.CodePage -eq 65001) {{ [Console]::InputEncoding=$OutputEncoding }}\n{}{cmd}",
+            unix_names(cmd)
         );
         c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script]);
         c
@@ -537,6 +548,37 @@ mod tests {
         }
         tokio::time::sleep(Duration::from_secs(6)).await;
         assert!(!mark.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn everyday_unix_commands_run_in_powershell() {
+        let (ctx, dir) = ctx("unix-names");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("a.txt"), "one\nTwo\nthree\nfour\n").unwrap();
+        std::fs::write(dir.join("src/b.txt"), "two\n").unwrap();
+        let mut said = Vec::new();
+        for command in [
+            "pwd; echo ---; ls -a",
+            "ls -la src",
+            "head -n 2 a.txt; tail -1 a.txt",
+            "Get-Content a.txt | tail -n +3",
+            "cat a.txt | grep -in two",
+            "grep -rl two .",
+            "touch new.txt && ls new.txt | Select-Object -ExpandProperty Length",
+            "ls -Filter *.txt | Select-Object -ExpandProperty Name",
+        ] {
+            let out = bash(&ctx, &json!({ "command": command })).await.unwrap();
+            assert!(!out.is_error, "{command}: {}", out.content);
+            said.push(out.content.replace("\r", "").replace("\n[exit code 0]", ""));
+        }
+        assert_eq!(said[0], format!("{}\n---\nsrc/\na.txt", dir.display()));
+        assert!(said[1].trim_start().starts_with("4 20") && said[1].ends_with(" b.txt"), "{}", said[1]);
+        let list = |s: &str| s.replace('/', "\\").replace(".\\", "");
+        assert_eq!([&said[2], &said[3], &said[4], &list(&said[5]), &said[6], &said[7]], ["one\nTwo\nfour", "three\nfour", "2:Two", "src\\b.txt", "0", "a.txt\nnew.txt"]);
+        assert!(bash(&ctx, &json!({"command": "head nope.txt"})).await.unwrap().is_error);
+        assert!(unix_names("npm test; Get-ChildItem tail.txt").is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

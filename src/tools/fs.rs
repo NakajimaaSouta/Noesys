@@ -1,6 +1,7 @@
 //! File tools: Read, Write, Edit, Glob, Grep, LS.
 
 use super::{clip, locate, ToolCtx, ToolOutput};
+use crate::journal;
 use anyhow::{anyhow, bail, Context, Result};
 use globset::{Glob, GlobMatcher};
 use regex::RegexBuilder;
@@ -104,6 +105,26 @@ pub fn read(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
         read_text(&path).inspect_err(|_| ctx.forget_read(&path))?
     };
     numbered(ctx, &path, &text.text, input)
+}
+
+/// A text file the way Read shows it, when all of it fits in `room` characters. It counts as
+/// read then.
+pub fn whole(ctx: &ToolCtx, path: &Path, room: usize) -> Option<String> {
+    if std::fs::metadata(path).ok().filter(|m| m.is_file())?.len() as usize > room || crate::documents::is_document(path) || is_image(path) {
+        return None;
+    }
+    let _still = ctx.still(path);
+    let then = (journal::tick(), journal::look(path)); // before reading, as in `read`
+    let text = read_text(path).ok()?.text;
+    if text.is_empty() || text.lines().count() > DEFAULT_LIMIT || text.lines().any(|l| l.len() > MAX_LINE) {
+        return None;
+    }
+    let shown: String = text.lines().enumerate().map(|(i, l)| format!("{:>6}\t{l}\n", i + 1)).collect();
+    if shown.len() > room {
+        return None;
+    }
+    ctx.see(path, true, then);
+    Some(shown)
 }
 
 /// The files in the chat's folder that a path which leads nowhere may mean: those with the
@@ -388,7 +409,28 @@ fn edited(path: &Path, file: &Decoded, old: &str, new: &str, replace_all: bool) 
         line_no,
         snippet.join("\n")
     );
-    Ok((updated, out))
+    Ok((updated, out + &longer_names(text, &places)))
+}
+
+/// Replacing every `getUser` also changes `getUserName`, which is easily missed.
+fn longer_names(text: &str, places: &[(usize, usize)]) -> String {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    if places.len() < 2 || !places.iter().all(|(start, end)| text[*start..*end].chars().all(word)) {
+        return String::new();
+    }
+    let mut names = BTreeSet::new();
+    for &(start, end) in places {
+        let from = text[..start].rfind(|c| !word(c)).map_or(0, |i| i + text[i..].chars().next().map_or(1, char::len_utf8));
+        let to = text[end..].find(|c| !word(c)).map_or(text.len(), |i| end + i);
+        if (from, to) != (start, end) {
+            names.insert(&text[from..to]);
+        }
+    }
+    if names.is_empty() {
+        return String::new();
+    }
+    let some: Vec<&str> = names.iter().take(10).copied().collect();
+    format!("\n\n[This also changed longer names that contain it: {}{}. If they were to stay, put them back.]", some.join(", "), if names.len() > 10 { ", …" } else { "" })
 }
 
 /// The files below `root`, and the names of the folders that were left out: those of
@@ -684,7 +726,7 @@ pub fn ls(ctx: &ToolCtx, input: &Value) -> Result<ToolOutput> {
 mod tests {
     use super::super::{test_chats, test_ctx, test_end};
     use super::*;
-    use crate::journal::{self, Kind};
+    use crate::journal::Kind;
     use serde_json::json;
 
     #[test]
@@ -733,6 +775,22 @@ mod tests {
         edit(&ctx, &json!({"file_path": "a.js", "old_string": "a = 1", "new_string": "a = 11", "replace_all": true})).unwrap();
         assert_eq!(now(), "a = 11\nb\na = 11\n");
         assert_ne!(before, now());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn replacing_a_name_tells_about_longer_ones() {
+        let (ctx, dir) = test_ctx("longer");
+        let f = dir.join("a.js");
+        let run = |text: &str, old: &str| {
+            std::fs::write(&f, text).unwrap();
+            ctx.mark_read(&f);
+            edit(&ctx, &json!({"file_path": "a.js", "old_string": old, "new_string": "load", "replace_all": true})).unwrap().content
+        };
+        let out = run("get(1);\nconst getName = 1, «forget» = get;\n", "get");
+        assert!(out.contains("contain it: forget, getName."), "{out}");
+        assert!(!run("get(1); a.get();\n", "get").contains("longer names"));
+        assert!(!run("get (1); getName ();\n", "get (").contains("longer names"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

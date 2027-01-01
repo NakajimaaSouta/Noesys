@@ -30,6 +30,9 @@ const REPEATS_TOLD: u32 = 3;
 const REPEATS_END: u32 = 6;
 /// So many failures in a row call for another way.
 const FAILURES: u32 = 5;
+/// After so many steps the model reads again what it is working on. In a long turn the
+/// request is far behind, and small models end up doing something else.
+const REMIND: u32 = 15;
 /// In one turn. Each costs a request.
 const MAX_NOTES: usize = 4;
 /// A call that works and takes this long doesn't go in circles, it waits for something.
@@ -45,6 +48,8 @@ enum Early {
     Announced,
     /// It says that something works which the evidence doesn't show.
     Claim,
+    /// It changed code, and no check passed since.
+    Unchecked,
     /// Tasks of its list are open.
     Tasks,
 }
@@ -214,10 +219,23 @@ impl Watch {
         (aside(&note), times >= REPEATS_END)
     }
 
+    /// Every so many steps: what the user asked for, and the task list if this turn wrote one.
+    pub fn remind(&self, step: u32, request: &str, tasks: &[Todo]) -> Option<String> {
+        if step == 0 || step % REMIND != 0 || request.trim().is_empty() {
+            return None;
+        }
+        let mut note = format!("{step} steps are done. As a reminder, the user asked:\n{}", crate::tools::clip(request.trim(), 1_500));
+        if self.listed && tasks.iter().any(|t| t.status != "completed") {
+            note.push_str(&format!("\n\nYour task list:\n{}", crate::tools::render_todos(tasks)));
+        }
+        note.push_str("\n\nGo on with what is left of that. If you know enough by now, stop looking around and do it. If it is done, check it and give your final answer.");
+        Some(aside(&note))
+    }
+
     /// May this be a reason to go on? Not over and over: a model that did nothing after the
     /// last note has nothing more to do.
     fn may(&mut self, early: Early) -> bool {
-        let once = matches!(early, Early::Claim | Early::Tasks) && self.notes.iter().any(|(e, _)| *e == early);
+        let once = matches!(early, Early::Claim | Early::Unchecked | Early::Tasks) && self.notes.iter().any(|(e, _)| *e == early);
         if once || self.notes.len() >= MAX_NOTES || self.notes.last().is_some_and(|(_, made)| *made == self.made) {
             return false;
         }
@@ -267,6 +285,21 @@ impl Watch {
                 return Some(Note::new(
                     format!("the reply says \"{}\", but {}", claim.said, claim.why),
                     format!("Check it now: {run}, fix what fails, and then give your final answer again. If that isn't possible, or the user doesn't want it, say plainly what was not checked or still fails."),
+                ));
+            }
+        }
+        let unchecked = proof.map(|p| p.status()).and_then(|s| match s {
+            "none" => Some("the code was changed, but no test run shows that it works"),
+            "stale" => Some("files were changed after the last test run"),
+            "failed" => Some("the last check failed"),
+            _ => None,
+        });
+        let claimed = self.notes.iter().any(|(e, _)| *e == Early::Claim);
+        if let Some(why) = unchecked.filter(|_| !asks && !claimed && !test.is_empty()) {
+            if self.may(Early::Unchecked) {
+                return Some(Note::new(
+                    why,
+                    format!("Run `{test}` now, fix what your changes broke, and then give your complete final answer. If that isn't possible, the user doesn't want it, or it failed before your changes too, say so in one short sentence."),
                 ));
             }
         }
@@ -443,6 +476,32 @@ mod tests {
         ] {
             assert!(!announces(text), "{text}");
         }
+    }
+
+    #[test]
+    fn work_that_was_not_tested_is_noticed_once() {
+        let proof = Proof::default();
+        let mut w = Watch::default();
+        assert!(w.early("Fixed it.", &[], Some(&proof), "").is_none(), "nothing to run");
+        assert!(w.early("Shall I go on?", &[], Some(&proof), "npm test").is_none());
+        let note = w.early("Fixed it.", &[], Some(&proof), "npm test").expect("a note").text();
+        assert!(note.contains("no test run shows that it works]") && note.contains("Run `npm test`"), "{note}");
+        w.saw(0, "Bash", &json!({}), &ToolOutput::ok("ok"), FAST);
+        assert!(w.early("Fixed it.", &[], Some(&proof), "npm test").is_none(), "once is enough");
+        assert!(Watch::default().early("Here is how it works.", &[], None, "npm test").is_none(), "nothing was changed");
+    }
+
+    #[test]
+    fn a_long_turn_is_reminded_of_the_request() {
+        let mut w = Watch::default();
+        let tasks = [todo("a", "completed"), todo("b", "pending")];
+        let steps = |w: &Watch| (0..50).filter(|s| w.remind(*s, "fix the login", &tasks).is_some()).collect::<Vec<_>>();
+        assert_eq!(steps(&w), [15, 30, 45]);
+        let note = w.remind(15, "fix the login", &tasks).unwrap();
+        assert!(note.contains("the user asked:\nfix the login") && !note.contains("task list"), "{note}");
+        w.saw(0, "TodoWrite", &json!({}), &ToolOutput::ok("ok"), FAST);
+        assert!(w.remind(30, "fix the login", &tasks).unwrap().contains("[x] a\n[ ] b"));
+        assert!(w.remind(15, " ", &tasks).is_none());
     }
 
     #[test]

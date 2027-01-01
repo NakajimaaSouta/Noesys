@@ -11,10 +11,11 @@ use crate::agent::{AgentEvent, Sink};
 use crate::config::{plain_path, PermissionMode, PermissionsConfig};
 use crate::team::Access;
 use crate::ui;
+use regex::Regex;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
@@ -187,6 +188,91 @@ fn command_allowed(pattern: &str, command: &str) -> bool {
     // In bash also `--o\utput` and `--o$x"utput"` are that option.
     let hidden = !cfg!(windows) && command.contains(['\\', '$']);
     !(bare.starts_with("git ") && (hidden || bare.contains("--out")) && !pattern.contains("--out"))
+}
+
+/// The commands of a chain, each with the operator in front of it. None when it isn't
+/// certain where one ends: then the chain is only what a rule for all of it allows.
+fn commands(line: &str) -> Option<Vec<(&'static str, String)>> {
+    // Both streams in one, or errors thrown away: that changes no file.
+    static HARMLESS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(^|\s)2>(?:&1|\s?/dev/null|\s?\$null)(\s|[;|&]|$)").expect("valid pattern"));
+    let line = HARMLESS.replace_all(line.trim(), "$1$2");
+    // PowerShell takes these for quotes too, and in bash `\` hides one.
+    let odd = |c: char| matches!(c, '\u{2018}'..='\u{201F}' | '`') || !cfg!(windows) && c == '\\';
+    if line.contains(odd) {
+        return None;
+    }
+    let (mut all, mut op, mut cur, mut quote) = (Vec::new(), "", String::new(), None);
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        let next = match c {
+            '"' | '\'' => {
+                match quote {
+                    None => quote = Some(c),
+                    Some(q) if q == c => quote = None,
+                    _ => {}
+                }
+                None
+            }
+            '&' if chars.next_if_eq(&'&').is_some() => Some("&&"),
+            '|' => Some(if chars.next_if_eq(&'|').is_some() { "||" } else { "|" }),
+            ';' | '\n' | '\r' => Some(";"),
+            _ => None,
+        };
+        match next {
+            None => cur.push(c),
+            Some(_) if quote.is_some() => return None,
+            Some(next) => {
+                all.push((op, std::mem::take(&mut cur).trim().to_string()));
+                op = next;
+            }
+        }
+    }
+    all.push((op, cur.trim().to_string()));
+    all.retain(|(op, c)| *op != ";" || !c.is_empty()); // an empty line
+    quote.is_none().then_some(all)
+}
+
+/// A command that only shows what the agent may see anyway, or shortens what another one
+/// prints. `dir`: where it runs, which `cd` changes; never out of the workspace.
+fn only_looks(op: &str, command: &str, dir: &mut PathBuf, cwd: &Path) -> bool {
+    static SHORTENS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)^(?:(?:head|tail)(?: -n)?(?: -?\d+)?|select(?:-object)? -(?:first|last) \d+|out-string|(?:grep|findstr|select-string)(?: -[a-z]+)* (?:"[^"$]*"|'[^']*'|[\w.-]+))$"#).expect("valid pattern")
+    });
+    if op == "|" {
+        return SHORTENS.is_match(command);
+    }
+    let (name, rest) = command.split_once(char::is_whitespace).unwrap_or((command, ""));
+    // No variables, no other drives (`env:` is one), no network.
+    let plain = |s: &str| !s.contains(|c: char| is_shell_control(c) || matches!(c, '$' | '~' | '*' | '?' | '[' | '@' | '%' | '#' | ','));
+    let inside = |p: &Path| real_path(p).starts_with(real_path(cwd));
+    match name.to_lowercase().as_str() {
+        "pwd" | "get-location" => rest.is_empty(),
+        "echo" | "write-output" => plain(rest),
+        "cd" | "set-location" => {
+            let to = rest.trim().trim_matches(['"', '\'']);
+            if to.is_empty() || to.starts_with('-') || to.contains(['"', '\'']) || !plain(to) || !inside(&dir.join(to)) || !dir.join(to).is_dir() {
+                return false;
+            }
+            *dir = dir.join(to);
+            true
+        }
+        "ls" | "dir" | "get-childitem" => rest.split_whitespace().all(|arg| {
+            let flag = arg.strip_prefix('-').is_some_and(|a| a.chars().all(|c| c.is_ascii_alphanumeric()));
+            flag || plain(arg) && !arg.contains([':', '"', '\'']) && !arg.starts_with(['-', '/', '\\']) && inside(&dir.join(arg))
+        }),
+        _ => false,
+    }
+}
+
+/// Is each command of the line allowed, by one of `rules` or because it only looks?
+fn chain_allowed(rules: &[String], line: &str, cwd: &Path) -> bool {
+    let Some(all) = commands(line) else { return false };
+    let patterns: Vec<&str> = rules.iter().filter_map(|r| split_rule(r).1.filter(|_| split_rule(r).0 == "Bash")).collect();
+    let mut dir = cwd.to_path_buf();
+    // Words between other commands are fine; on their own they are a command like any other.
+    let echoes = |c: &str| matches!(c.split_whitespace().next(), Some("echo" | "Write-Output"));
+    all.iter().any(|(_, c)| !echoes(c))
+        && all.iter().all(|(op, c)| only_looks(op, c, &mut dir, cwd) || !c.is_empty() && patterns.iter().any(|p| command_allowed(p, c)))
 }
 
 /// The paths a rule may be written against, for one target.
@@ -444,7 +530,7 @@ impl Permissions {
             return Decision::Allow;
         }
         let by_rule = match &guard {
-            None => self.allow.iter().any(|r| allow_hits(r, a)),
+            None => self.allow.iter().any(|r| allow_hits(r, a)) || tool == "Bash" && chain_allowed(&self.allow, a.subject, a.cwd),
             Some(Guarded::Outside(_)) => self.allow.iter().any(|r| allow_hits_outside(r, a)),
             Some(Guarded::Settings) => false,
         };
@@ -612,6 +698,66 @@ mod tests {
         assert!(decide(&some, "WebSearch", "rust axum", here));
         assert!(!decide(&some, "WebSearch", "go gin", here));
         assert!(!decide(&some, "WebSearch", "rust Password", here) || !FOLD_CASE);
+    }
+
+    #[test]
+    fn a_chain_is_allowed_when_each_of_its_commands_is() {
+        let (ws, other) = dirs("chain");
+        let run = |cmd: &str| decide(&perms(PermissionMode::Ask, &["Bash(npm test*)", "Bash(git diff*)"], &["Bash(npm test -- --evil*)"]), "Bash", cmd, &ws);
+        let here = ws.display();
+        for cmd in [
+            "npm test 2>&1",
+            "npm test 2>&1 | tail -20",
+            "npm test 2>$null; git diff",
+            "npm test && git diff --stat",
+            "npm test\ngit diff",
+            "npm test -- \"a b\" && git diff",
+            "cd src && npm test",
+            &format!("cd \"{here}\"; npm test"),
+            "npm test 2>&1 | Select-Object -Last 30",
+            "npm test 2>&1 | grep -i \"not ok\"",
+            "pwd && echo \"---\" && ls -la",
+            "ls src",
+        ] {
+            assert!(run(cmd), "{cmd}");
+        }
+        for cmd in [
+            "npm test; rm x",
+            "npm test && rm x",
+            "npm test & rm x",
+            "npm test | sh",
+            "npm test > x",
+            "npm test 2> x",
+            "npm test 2>&1 > x",
+            "npm test $(rm x)",
+            "npm test && git diff --output=x",
+            // What looks like the end of a command isn't one.
+            "git diff \"a; npm test\" --output=x",
+            "git diff '\"' \"a; npm test\" --output=x",
+            "git diff \u{201C}a; npm test\u{201D} --output=x",
+            "npm test && npm test -- --evil",
+            "npm test &&",
+            "",
+            "cd ../other && npm test",
+            &format!("cd {} && npm test", other.display()),
+            "cd src && ls ../../other",
+            "ls ..",
+            "ls /",
+            "ls env:",
+            "ls \\\\server\\share",
+            "ls ~",
+            "echo hi",
+            "pwd; echo $env:KEY",
+            "pwd; echo x > y",
+            "npm test | grep a b.txt",
+            "head secret.txt",
+        ] {
+            assert!(!run(cmd), "{cmd}");
+        }
+        // What asks still asks, and a plan stays one.
+        assert!(!decide(&perms(PermissionMode::Plan, &[], &[]), "Bash", "pwd", &ws));
+        assert!(!decide(&perms(PermissionMode::Ask, &[], &["Bash(ls*)"]), "Bash", "pwd; ls", &ws));
+        let _ = std::fs::remove_dir_all(ws.parent().unwrap());
     }
 
     #[test]

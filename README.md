@@ -92,6 +92,7 @@ In **Code**, each step is a line you can open, and edits are shown as a diff. Lo
 - Servers, watchers and long builds can run in the background while the agent works on. A command that takes longer than expected goes on there, too, instead of being stopped. The side panel lists them, with their output and a **Stop**. They run on after the reply, and end when you delete the chat or close Noesys.
 - Small models often get details wrong. Noesys corrects a tool call that is almost right, such as another name for a field, a different indentation in an edit, or `&&` in Windows PowerShell. When a model goes in circles or stops before the work is done, Noesys tells it so, and you see a note in the reply.
 - Edit an earlier message, regenerate a reply, or choose **Branch from here** to try another direction in a new chat.
+- In a reply, the steps between two pieces of text are one line, such as *Edited index.html, ran 2 commands*. Click it to see each of them. To see all at once, turn on **Settings → Interface → Expand details by default**.
 - The side panel (top right) also shows the Git branch, the agents and their models, how full the model's context is, and what the chat changed, to [review and commit](#review-and-commit).
 - Put instructions for a project in a file named `NOESYS.md` in its folder. `AGENTS.md` and `CLAUDE.md` work too. `~/.noesys/NOESYS.md` counts for every project.
 
@@ -361,7 +362,7 @@ Requests are marked for prompt caching, so long chats pay the lower cache price 
 Rules in the settings file change that. `allow` skips the question; `deny` always blocks, also with *Never ask*.
 
 - `"Edit"` is a whole tool, `"Bash(cargo *)"` a pattern.
-- In an `allow` rule for Bash, `*` stays within one command. With `Bash(cargo *)`, `cargo test` runs without a question, but `cargo test; del x` asks. The same goes for `&`, `|`, `>`, `$(…)` and a second line. `deny` rules look at every command in such a chain.
+- For a chain such as `cd web && cargo test 2>&1 | tail -20`, each command needs an `allow` rule of its own. `cargo test; del x` asks, although `Bash(cargo *)` is allowed, and so do `>`, `&`, `$(…)` and anything hard to read. No rule is needed for `cd`, `ls` and `pwd` inside the folder, for `echo` between other commands, and for what only shortens their output (`tail`, `Select-Object -Last 20`, `grep` after a `|`). `deny` rules look at every command in a chain.
 - Rules with a path, such as `Edit(src/*)`, fit the path inside the folder or the whole path, with `/` or `\`.
 - **Always allow** in a question counts for that chat until Noesys restarts.
 - For files outside the folder and for Noesys's own settings the agent asks also with *Auto-accept edits*, unless a rule names them. A command can reach any file, though, so `Bash` can't be kept inside the folder.

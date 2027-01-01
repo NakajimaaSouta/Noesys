@@ -14,7 +14,7 @@ mod syntax;
 mod web;
 mod webaudit;
 
-pub use fs::listing;
+pub use fs::{listing, whole};
 pub use repair::{knows, mend_json, repair};
 pub use shell::{kill_all, run_exact, ProcessTree};
 
@@ -271,8 +271,7 @@ pub fn shell_name() -> &'static str {
 /// What models get wrong in the shell of this machine.
 fn shell_notes() -> String {
     let notes = if cfg!(windows) {
-        " It is Windows PowerShell 5.1, which has no head, tail, grep, sed, touch or which: use Select-Object -First/-Last, \
-         Select-String, New-Item and Get-Command. Write curl.exe for curl, Remove-Item -Recurse -Force for rm -rf, and a \
+        " It is Windows PowerShell 5.1, which has no sed and no awk, and only simple forms of ls -la, head, tail, grep, touch and which. Write curl.exe for curl, Remove-Item -Recurse -Force for rm -rf, and a \
          here-string (@' and '@, each on a line of its own) for a heredoc."
     } else {
         ""

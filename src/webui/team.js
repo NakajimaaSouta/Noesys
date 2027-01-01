@@ -86,6 +86,7 @@ function AgentsPart(S, $, { current, setField, renderPanel, modelPicker, panelOp
     const working = workingAgent();
     const chosen = v.agents.find((a) => a.name === c.agent && a.enabled);
     const first = v.chat.line[0], away = first && v.key === agentsKey(c) ? modelNote(first) : '';
+    if (away) S.panelParts.agents ??= true; // the user should see that
     return folded('agents', 'Agents', working ? `${working} is working` : `${v.agents.filter((a) => a.enabled).length} on`,
       row('role', 'user', 'Answers this chat', { right: `${chosen ? chosen.name : 'Main model'} ▾`, title: 'Choose who answers: the main model, or one of the agents', run: (e) => agentMenu(e.currentTarget) }),
       away ? h('div', { class: 'pl-note' }, `${shortModel(first.model)} ${away}. `, v.chat.now ? `${shortModel(v.chat.now)} goes on. ` : v.backups.length ? 'No backup is left. ' : 'Nobody can go on: add a backup model. ',

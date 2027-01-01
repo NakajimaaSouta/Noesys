@@ -120,7 +120,7 @@ const S = {
   attachments: [], // {name, text}, with `reading` while the server reads a document
   token: localStorage.getItem('noesys.token') || '',
   search: '',
-  panelParts: { agents: true }, // which parts of the side panel are unfolded
+  panelParts: {}, // which parts of the side panel are unfolded
   workspace: null, // active workspace card: { key, path, name, display, git_branch, exists }
   ui: {}, // Settings dialog preferences; filled from UI_DEFAULTS + /api/ui-settings at boot
 };
@@ -809,6 +809,54 @@ function toolLabel(name) {
 
 /// Tool input comes from the model: a field can have any type.
 const str = (v) => (typeof v === 'string' ? v : v == null ? '' : JSON.stringify(v));
+
+/// A path as short as it can be: from the chat's folder `cwd` on, when it is in there.
+function shortPath(path, cwd) {
+  const plain = (s) => s.replace(/\\/g, '/'), root = plain(cwd || '').replace(/\/+$/, '') + '/';
+  const same = /^[a-z]:/i.test(root) ? (s) => s.toLowerCase() : (s) => s;
+  return root.length > 1 && same(plain(path)).startsWith(same(root)) ? path.slice(root.length) || path : path;
+}
+
+const fileOf = (p) => str((p.input || {}).file_path || (p.input || {}).path);
+
+/// How many lines an Edit adds and removes: those between what stays at both ends.
+function editSize(p) {
+  const i = p.input || {};
+  if (p.name !== 'Edit' || typeof i.old_string !== 'string' || typeof i.new_string !== 'string') return null;
+  const lines = (s) => (s ? s.split('\n') : []), a = lines(i.old_string), b = lines(i.new_string);
+  while (a.length && b.length && a[0] === b[0]) { a.shift(); b.shift(); }
+  while (a.length && b.length && a[a.length - 1] === b[b.length - 1]) { a.pop(); b.pop(); }
+  return [b.length && '+' + b.length, a.length && '−' + a.length].filter(Boolean).join(' ');
+}
+
+const STEP_KINDS = { Edit: 'edit', Write: 'edit', Bash: 'run', Read: 'read', Grep: 'search', Glob: 'search', LS: 'search', WebSearch: 'web', WebFetch: 'web', TodoWrite: 'list' };
+
+/// Several steps in a few words: "Edited index.html, ran 2 commands, read 3 files".
+function stepsText(tools) {
+  const of = (kind) => tools.filter((p) => (STEP_KINDS[p.name] || 'other') === kind);
+  const some = (did, names, things) => { const all = new Set(names); return !all.size ? null : all.size === 1 ? `${did} ${baseName([...all][0])}` : `${did} ${all.size} ${things}`; };
+  const times = (kind, one, many) => { const n = of(kind).length; return !n ? null : n === 1 ? one : many.replace('#', n); };
+  const worked = of('edit').filter((p) => !p.is_error);
+  const text = [
+    some('edited', worked.map(fileOf), 'files'),
+    !worked.length && of('edit').length ? 'tried to edit' : null,
+    times('run', 'ran a command', 'ran # commands'),
+    some('read', of('read').map(fileOf).filter((f) => !worked.some((p) => fileOf(p) === f)), 'files'),
+    times('search', 'searched the files', 'searched the files # times'),
+    times('web', 'looked on the web', 'looked on the web # times'),
+    times('other', 'used a tool', 'used # tools'),
+  ].filter(Boolean).join(', ') || (of('list').length ? 'updated the task list' : 'thought');
+  return text[0].toUpperCase() + text.slice(1);
+}
+
+/// What a step does right now.
+function stepNow(p) {
+  const kind = STEP_KINDS[p.name], name = baseName(fileOf(p));
+  if (kind === 'edit') return 'Editing ' + name;
+  if (kind === 'read') return 'Reading ' + name;
+  if (kind === 'run') return 'Running ' + str((p.input || {}).command).trim().split('\n')[0];
+  return { search: 'Searching the files', web: 'Looking on the web', list: 'Updating the task list' }[kind] || 'Using ' + toolLabel(p.name);
+}
 
 function toolArg(p) {
   const i = p.input || {};
