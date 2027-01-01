@@ -25,19 +25,19 @@ async function showPlannerItem(id) {
   await showPlanner('today');
   if (S.view !== 'planner') return;
   if (plFind(id)) plOpen(id);
-  else toast('It is no longer in the planner.', true);
+  else toast('It is no longer in the schedule.', true);
 }
 
 function plannerPage() {
   const trash = PL.tab === 'trash', filters = ['list', 'board', 'calendar'].includes(PL.tab);
-  const tabs = h('div', { class: 'pn-tabs', role: 'tablist', 'aria-label': 'Planner view' }, PL_TABS.map(([k, label]) =>
+  const tabs = h('div', { class: 'pn-tabs', role: 'tablist', 'aria-label': 'Schedule view' }, PL_TABS.map(([k, label]) =>
     h('button', { role: 'tab', class: PL.tab === k ? 'on' : '', 'aria-selected': String(PL.tab === k),
       onclick: () => { location.hash = k === 'today' ? '#/planner' : '#/planner/' + k; } }, label)));
   const page = h('div', { class: 'page planner' },
-    h('div', { class: 'page-head' }, h('h1', {}, trash ? 'Planner trash' : 'Planner'),
+    h('div', { class: 'page-head' }, h('h1', {}, trash ? 'Schedule trash' : 'Schedule'),
       trash ? null : h('button', { class: 'btn primary', 'data-key': 'new', onclick: () => plNew() }, h('span', { html: ICON.plus }), 'New')),
     h('div', { class: 'page-tools' }, trash ? null : tabs, h('span', { class: 'spacer' }), filters ? plSearch() : null,
-      h('button', { class: 'pill-btn', onclick: () => { location.hash = trash ? '#/planner' : '#/planner/trash'; } }, trash ? 'Back to planner' : 'Trash')));
+      h('button', { class: 'pill-btn', onclick: () => { location.hash = trash ? '#/planner' : '#/planner/trash'; } }, trash ? 'Back to schedule' : 'Trash')));
   PL.filters = filters ? h('div', { class: 'pn-filters', role: 'group', 'aria-label': 'Filters' }) : null;
   if (filters) page.append(PL.filters);
   if (PL.tab === 'today' || PL.tab === 'list') page.append(plQuickAdd()); // the others add where a click is
@@ -170,7 +170,7 @@ function drawPlanner() {
 
 function drawBody(el) {
   if (PL.error) {
-    el.append(h('div', { class: 'proj-empty' }, h('b', {}, 'The planner can\'t be opened'), h('span', {}, PL.error), h('button', { class: 'btn', onclick: loadPlanner }, 'Try again')));
+    el.append(h('div', { class: 'proj-empty' }, h('b', {}, 'The schedule can\'t be opened'), h('span', {}, PL.error), h('button', { class: 'btn', onclick: loadPlanner }, 'Try again')));
     return;
   }
   if (!PL.items) { el.append(h('div', { class: 'proj-empty' }, 'Loading…')); return; }

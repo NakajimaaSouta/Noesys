@@ -193,6 +193,9 @@ tr:hover .pn-ren, .pn-ren:focus-visible { opacity: 1; }
 #pn-detail textarea, .pn-stitle { display: block; width: 100%; field-sizing: content; resize: none; border: 0; outline: 0; background: none; padding: 0; overflow-wrap: anywhere; }
 #pn-detail .pn-dtitle { font-size: 21px; font-weight: 600; line-height: 1.3; letter-spacing: -.01em; margin-bottom: 14px; }
 .pn-props { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 1px 6px; align-items: start; }
+.pn-skips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.pn-skips .pill-btn { border: 1px solid var(--border-2); display: inline-flex; align-items: center; gap: 6px; }
+.pn-skips svg { width: 13px; height: 13px; }
 .pn-plabel { padding: 6px 0; font-size: 13px; color: var(--text-3); }
 .pn-part { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--divider); }
 .pn-part h3 { display: flex; align-items: center; gap: 8px; min-height: 24px; margin: 0 0 4px; font-size: 13px; font-weight: 600; color: var(--text-2); }

@@ -88,7 +88,7 @@ macro_rules! tri {
 
 mod agents;
 mod projects;
-pub use projects::names as project_names;
+pub use projects::{adopt as adopt_chats, names as project_names};
 mod skills;
 mod memory;
 mod planner;
@@ -391,6 +391,14 @@ impl ChatHandle {
         let _ = std::fs::remove_file(chat_path(id));
         unfinished::done(id);
         changes::forget(id);
+    }
+
+    /// The chat's file goes elsewhere: nothing is saved here any more.
+    fn let_go(&self, id: &str) {
+        self.background.end_all();
+        let _file = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        self.deleted.store(true, Ordering::SeqCst);
+        unfinished::done(id);
     }
 
     fn is_deleted(&self) -> bool {
@@ -1030,6 +1038,8 @@ async fn info(State(st): State<Shared>, headers: HeaderMap) -> Response {
         "default_model": cfg.model,
         "fast_model": cfg.fast_model(),
         "cwd": st.cwd.display().to_string(),
+        // Opened without a folder: then the page goes on in the one last worked in.
+        "cwd_is_home": dirs::home_dir().is_some_and(|d| d == st.cwd),
         "auth_required": cfg.serve.api_key.is_some(),
         "permission_mode": permissions::mode_name(&cfg.permissions.mode),
         "platform": std::env::consts::OS,
@@ -1438,6 +1448,7 @@ async fn new_chat(st: &Shared, b: CreateBody, title: String) -> Result<Arc<ChatH
         .permission_mode
         .filter(|p| permissions::parse_mode(p).is_some())
         .unwrap_or_else(|| permissions::mode_name(&cfg.permissions.mode).to_string());
+    let project = project.map(|p| p.id).or_else(|| (mode == "agent").then(|| projects::of_folder(&cwd)).flatten());
     let now = now_ms();
     let meta = ChatMeta {
         id: crate::providers::new_id("c"),
@@ -1451,7 +1462,7 @@ async fn new_chat(st: &Shared, b: CreateBody, title: String) -> Result<Arc<ChatH
         updated: now,
         pinned: false,
         archived: false,
-        project: project.map(|p| p.id),
+        project,
         branched: None,
     };
     let cancel = Arc::new(AtomicBool::new(false));
@@ -1652,6 +1663,14 @@ async fn patch_chat(State(st): State<Shared>, UrlPath(id): UrlPath<String>, Json
     if needs_agent && agent.is_none() {
         return err(StatusCode::CONFLICT, "wait for the current reply to finish");
     }
+    // A code chat belongs to its folder. A session stays with the others, wherever it works,
+    // and so does a chat in a project without a folder.
+    let before = h.meta.lock().unwrap().clone();
+    let to_folder = b.project.is_none() && b.mode.as_ref().unwrap_or(&before.mode) != "chat" && match before.project.as_deref() {
+        None => true,
+        Some(p) => cwd.as_ref().is_some_and(|c| *c != before.cwd) && projects::load(p).is_none_or(|p| !p.cwd.is_empty()) && !sessions::seated(&id, p),
+    };
+    let folder = if to_folder { projects::of_folder(cwd.as_ref().unwrap_or(&before.cwd)) } else { None };
     let was_in;
     let meta = {
         let mut meta = h.meta.lock().unwrap();
@@ -1667,6 +1686,8 @@ async fn patch_chat(State(st): State<Shared>, UrlPath(id): UrlPath<String>, Json
         }
         if let Some(p) = b.project {
             meta.project = Some(p).filter(|p| !p.is_empty());
+        } else if folder.is_some() {
+            meta.project = folder;
         }
         if let Some(agent) = agent.as_deref_mut() {
             if let Some(m) = b.model {
@@ -1746,6 +1767,7 @@ fn delete_unused_images(names: Vec<String>) {
     }
     let mut still_used = std::collections::HashSet::new();
     each_chat_file(|_, data| still_used.extend(crate::images::referenced(&String::from_utf8_lossy(data))));
+    projects::trash::each_chat(|text| still_used.extend(crate::images::referenced(text)));
     for n in names {
         if !still_used.contains(&n) {
             let _ = std::fs::remove_file(crate::images::images_dir().join(&n));
@@ -3014,6 +3036,9 @@ async fn import_chats(State(st): State<Shared>, Json(v): Json<Value>) -> Respons
         if f.meta.project.as_deref().is_some_and(|p| projects::load(p).is_none()) {
             f.meta.project = None;
         }
+        if f.meta.project.is_none() && f.meta.mode != "chat" {
+            f.meta.project = projects::of_folder(&f.meta.cwd);
+        }
         match write_chat(&f) {
             Ok(()) => imported += 1,
             Err(_) => skipped += 1,
@@ -3040,15 +3065,28 @@ async fn bulk_chats(State(st): State<Shared>, Json(b): Json<BulkBody>) -> Respon
     match archive {
         None => {
             let loaded: Vec<_> = chats.drain().collect();
-            each_chat_file(|_, _| count += 1);
+            let mut ids = Vec::new();
+            each_chat_file(|p, _| {
+                count += 1;
+                ids.extend(p.file_stem().and_then(|s| s.to_str()).map(String::from));
+            });
             for (id, h) in loaded {
                 h.erase(&id);
             }
             each_chat_file(|p, _| {
                 let _ = std::fs::remove_file(p);
             });
-            let _ = std::fs::remove_dir_all(crate::images::images_dir());
-            changes::forget_all();
+            // Projects in the trash keep what they need.
+            let mut trashed = false;
+            projects::trash::each_chat(|_| trashed = true);
+            if trashed {
+                let images = std::fs::read_dir(crate::images::images_dir()).into_iter().flatten().flatten();
+                delete_unused_images(images.filter_map(|e| e.file_name().into_string().ok()).collect());
+                ids.iter().for_each(|id| changes::forget(id));
+            } else {
+                let _ = std::fs::remove_dir_all(crate::images::images_dir());
+                changes::forget_all();
+            }
             crate::checkpoint::forget_all();
             sessions::recheck();
         }

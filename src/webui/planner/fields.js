@@ -121,18 +121,24 @@ const plStatus = (s) => h('span', { class: 'pn-status s-' + s }, PL_STATUS.find(
 const plPriority = (p) => (p === 'none' ? null : h('span', { class: 'pn-prio p-' + p }, PL_PRIORITY.find((x) => x[0] === p)[1]));
 const plProject = (name) => h('span', { class: 'pn-proj' }, h('span', { html: ICON.folder }), h('span', { class: 'pn-cut' }, name));
 const plWhenEl = (i, text = plWhen(i.when)) => h('span', { class: 'pn-when' + (plOverdue(i) ? ' late' : ''), title: plOverdue(i) ? 'Overdue' : null }, text);
+const plRepeatName = (r) => PL_REPEAT.find((x) => x[0] === r)[1];
+const plRepeatText = (i) => 'Repeats ' + plRepeatName(i.repeat).replace(/^E/, 'e') + (i.until ? ', until ' + plWhen(i.until) : '');
 const plKinds = [['task', 'Task'], ['event', 'Event']];
 const plProjects = () => [['', 'No project'], ...S.projects.map((p) => [p.id, plProject(p.name)])];
 
 /// `show`: the value, null for none. `edit`: opens its editor at `anchor`.
 const PL_PROPS = {
   status: { label: 'Status', show: (i) => plStatus(i.status),
-    edit: (i, a) => plChoose(a, 'Status', PL_STATUS.map(([k]) => [k, plStatus(k)]), (v) => v === i.status, (status) => plSet(i, { status })) },
+    edit: (i, a) => plChoose(a, 'Status', PL_STATUS.map(([k]) => [k, plStatus(k)]), (v) => v === i.status, (status) => plFinish(i, status)) },
   priority: { label: 'Priority', show: (i) => plPriority(i.priority),
     edit: (i, a) => plChoose(a, 'Priority', [...PL_PRIORITY].reverse().map(([k, name]) => [k, plPriority(k) || name]), (v) => v === i.priority, (priority) => plSet(i, { priority })) },
   when: { label: 'Due', show: (i) => i.when && plWhenEl(i),
     edit: (i, a) => plChooseDate(a, i.kind === 'event' ? 'Starts' : 'Due', i.when, (when) => plSet(i, i.id === 'new' && i.end ? { when, end: plMoved(i.when, when, i.end) } : { when }), { clear: i.kind === 'task' }) },
   start: { label: 'Start', show: (i) => i.start && plWhen(i.start), edit: (i, a) => plChooseDate(a, 'Start', i.start, (start) => plSet(i, { start })) },
+  repeat: { label: 'Repeats', show: (i) => i.repeat && plRepeatName(i.repeat),
+    edit: (i, a) => plChoose(a, 'Repeats', PL_REPEAT, (v) => v === (i.repeat || 'none'), (repeat) => plSet(i, { repeat, ...(repeat !== 'none' && !i.when ? { when: plToday() } : {}) })) },
+  until: { label: 'Until', show: (i) => i.until && plWhen(i.until),
+    edit: (i, a) => plChooseDate(a, 'Until', i.until, (until) => plSet(i, { until: dayOf(until) })) },
   end: { label: 'Ends', show: (i) => i.end && plWhen(i.end), edit: (i, a) => plChooseDate(a, 'Ends', i.end, (end) => plSet(i, { end }), { base: dayOf(i.when) }) },
   project: { label: 'Project', show: (i) => { const p = plProjectOf(i); return p && plProject(p.name); },
     edit: (i, a) => plChoose(a, 'Project', plProjects(), (v) => v === (plProjectOf(i) ? i.project : ''), (project) => plSet(i, { project })) },
@@ -173,17 +179,24 @@ function plMarks(i) {
   const mark = (icon, title, n) => h('span', { class: 'pn-mark', title }, h('span', { html: icon }), n);
   const done = i.subtasks.filter((s) => s.done).length;
   return [
+    i.repeat ? mark(ICON.redo, plRepeatText(i)) : null,
     i.subtasks.length ? mark(ICON.review, `${done} of ${plural(i.subtasks.length, 'subtask')} done`, `${done}/${i.subtasks.length}`) : null,
     i.comments.length ? mark(ICON.chat, plural(i.comments.length, 'comment'), String(i.comments.length)) : null,
     i.notes ? mark(ICON.note, 'Has a description') : null,
   ];
 }
 
+/// Give a task a status. One that repeats goes to its next date when it is done.
+async function plFinish(i, status) {
+  const now = await plSet(i, { status });
+  if (now && status === 'done' && now.repeat && now.status !== 'done') toast(`Done. Next: ${plWhen(now.when)}`);
+}
+
 /// The box that finishes a task, or opens it again.
 function plCheck(i) {
   const done = i.status === 'done';
   return h('button', { type: 'button', class: 'pn-check' + (done ? ' on' : ''), role: 'checkbox', 'aria-checked': String(done), 'aria-label': 'Done: ' + i.title,
-    'data-key': 'c' + i.id, html: done ? ICON.check : '', onclick: () => plSet(i, { status: done ? 'todo' : 'done' }) });
+    'data-key': 'c' + i.id, html: done ? ICON.check : '', onclick: () => plFinish(i, done ? 'todo' : 'done') });
 }
 
 /// A field for text. What is typed is kept in PL.typed until `save(text)` agrees, so

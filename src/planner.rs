@@ -6,6 +6,7 @@
 //! day, "2026-12-25T15:00" with a time. Written this way they sort as text.
 
 pub mod reminders;
+mod repeat;
 mod tool;
 
 pub use tool::{prompt_section, run_tool, tool_spec};
@@ -111,6 +112,18 @@ pub struct Item {
     /// When an event ends; the last day of one that takes whole days.
     #[serde(default)]
     pub end: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<repeat::Repeat>,
+    /// The last day on which it may repeat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+    /// The first day of what repeats: the days are counted from here, or a task of the 31st
+    /// would stay on the 28th after February.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    /// Days on which a repeating event is left out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skip: Vec<String>,
     /// Of a task; events leave it alone.
     #[serde(default)]
     pub status: Status,
@@ -168,6 +181,12 @@ pub struct Fields {
     pub priority: Option<Priority>,
     pub tags: Option<Vec<String>>,
     pub project: Option<String>,
+    /// One of `repeat::NAMES`.
+    pub repeat: Option<String>,
+    pub until: Option<String>,
+    /// Days to leave out of a repeating event, and to put back.
+    pub skip: Vec<String>,
+    pub unskip: Vec<String>,
     /// Titles.
     pub add_subtasks: Vec<String>,
     pub set_subtasks: Vec<SubtaskChange>,
@@ -233,8 +252,8 @@ fn lock_file(wait: Duration) -> Result<std::fs::File> {
         match file.try_lock() {
             Ok(()) => return Ok(file),
             Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < wait => std::thread::sleep(Duration::from_millis(10)),
-            Err(std::fs::TryLockError::WouldBlock) => bail!("another Noesys is changing the planner; try again"),
-            Err(std::fs::TryLockError::Error(e)) => return Err(e).context("could not lock the planner"),
+            Err(std::fs::TryLockError::WouldBlock) => bail!("another Noesys is changing the schedule; try again"),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e).context("could not lock the schedule"),
         }
     }
 }
@@ -385,6 +404,7 @@ impl Item {
             }
             self.notes = n.trim().to_string();
         }
+        let was = self.when.clone();
         if let Some(w) = &f.when {
             let new = clean_when(w)?;
             if f.end.is_none() {
@@ -447,7 +467,7 @@ impl Item {
                 }
             }
         }
-        Ok(())
+        self.apply_repeat(f, was.as_deref(), &chrono::Local::now().format(DAY).to_string())
     }
 
     fn apply_lists(&mut self, f: &Fields, source: &str, last_id: &mut u64) -> Result<()> {
@@ -506,7 +526,7 @@ impl Item {
 impl Store {
     fn at(&self, id: &str) -> Result<usize> {
         let id = id.trim().trim_matches(['[', ']']);
-        self.items.iter().position(|i| i.id == id).ok_or_else(|| anyhow!("nothing in the planner has the id `{id}`"))
+        self.items.iter().position(|i| i.id == id).ok_or_else(|| anyhow!("nothing in the schedule has the id `{id}`"))
     }
 
     fn change(&mut self, id: &str, f: impl FnOnce(&mut Item, &mut u64) -> Result<()>) -> Result<Change> {
@@ -526,7 +546,7 @@ impl Store {
         for t in tags {
             match self.tags.iter().find(|x| same(&x.name, t)) {
                 Some(known) => *t = known.name.clone(),
-                None if self.tags.len() >= MAX_ALL_TAGS => bail!("the planner has {MAX_ALL_TAGS} tags; delete some first"),
+                None if self.tags.len() >= MAX_ALL_TAGS => bail!("the schedule has {MAX_ALL_TAGS} tags; delete some first"),
                 None => {
                     self.tags.push(Tag { name: t.clone(), color: self.next_color().into() });
                     new.push(t.clone());
@@ -615,7 +635,7 @@ impl Store {
 
 fn add_to(s: &mut Store, f: &Fields, source: &str) -> Result<Change> {
     if s.items.len() >= MAX_ITEMS {
-        bail!("the planner is full ({MAX_ITEMS} items, with the trash)");
+        bail!("the schedule is full ({MAX_ITEMS} items, with the trash)");
     }
     let t = now_ms();
     let mut item = Item {
@@ -626,6 +646,10 @@ fn add_to(s: &mut Store, f: &Fields, source: &str) -> Result<Change> {
         start: None,
         when: None,
         end: None,
+        repeat: None,
+        until: None,
+        since: None,
+        skip: Vec::new(),
         status: Status::Todo,
         priority: Priority::None,
         tags: Vec::new(),
@@ -720,7 +744,7 @@ pub fn undo(changes: Vec<Change>) -> Vec<String> {
     if changes.is_empty() {
         return Vec::new();
     }
-    update(|s| Ok(undo_in(s, changes))).unwrap_or_else(|e| vec![format!("the planner's changes can't be undone: {e:#}")])
+    update(|s| Ok(undo_in(s, changes))).unwrap_or_else(|e| vec![format!("the schedule's changes can't be undone: {e:#}")])
 }
 
 fn undo_in(s: &mut Store, changes: Vec<Change>) -> Vec<String> {
@@ -732,7 +756,7 @@ fn undo_in(s: &mut Store, changes: Vec<Change>) -> Vec<String> {
                 Some(before) => s.items[k] = before,
                 None => drop(s.items.remove(k)),
             },
-            _ => problems.push(format!("\"{}\" in the planner was changed meanwhile, so it stays as it is", c.after.title)),
+            _ => problems.push(format!("\"{}\" in the schedule was changed meanwhile, so it stays as it is", c.after.title)),
         }
     }
     s.tags.retain(|t| !new_tags.contains(&t.name) || s.items.iter().any(|i| i.tags.contains(&t.name)));

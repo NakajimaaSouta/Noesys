@@ -78,10 +78,17 @@ fn due(s: &Store, sent: &mut Sent, now: NaiveDateTime) -> Vec<Note> {
     let now_day = now.format(DAY).to_string();
     let yesterday = (now - chrono::Duration::days(1)).format(DAY).to_string();
     sent.items.retain(|k| k.split(' ').nth(1).is_some_and(|w| day(w) >= yesterday.as_str()));
-    let live: Vec<&Item> = s.items.iter().filter(|i| i.deleted.is_none() && (i.kind == Kind::Event || i.open())).collect();
+    // A reminder comes at most a day ahead.
+    let soon = (now + chrono::Duration::days(2)).format(DAY).to_string();
+    let live: Vec<Item> = s
+        .items
+        .iter()
+        .filter(|i| i.deleted.is_none() && (i.kind == Kind::Event || i.open()))
+        .flat_map(|i| if i.kind == Kind::Event && i.repeat.is_some() { i.occurrences(&yesterday, Some(&soon), 10) } else { vec![i.clone()] })
+        .collect();
 
     let mut timed: Vec<(&Item, Note)> = vec![];
-    for &i in &live {
+    for i in &live {
         let Some(when) = i.when.as_deref().filter(|w| has_time(w)) else { continue };
         let Some(at) = moment(when) else { continue };
         let changed = chrono::DateTime::from_timestamp_millis(i.updated).map(|t| t.with_timezone(&chrono::Local).naive_local()).unwrap_or_default();
@@ -125,8 +132,8 @@ fn due(s: &Store, sent: &mut Sent, now: NaiveDateTime) -> Vec<Note> {
     let morning = NaiveTime::parse_from_str(&set.at, "%H:%M").unwrap_or_default();
     if now.time() >= morning && sent.day != now_day {
         sent.day = now_day.clone();
-        let today: Vec<&Item> = live.iter().copied().filter(|i| i.when.as_deref() == Some(now_day.as_str())).collect();
-        let late: Vec<&Item> = live.iter().copied().filter(|i| i.kind == Kind::Task && i.when.as_deref().is_some_and(|w| day(w) < now_day.as_str())).collect();
+        let today: Vec<&Item> = live.iter().filter(|i| i.when.as_deref() == Some(now_day.as_str())).collect();
+        let late: Vec<&Item> = live.iter().filter(|i| i.kind == Kind::Task && i.when.as_deref().is_some_and(|w| day(w) < now_day.as_str())).collect();
         let overdue = if late.is_empty() { String::new() } else { format!(" · {} overdue", late.len()) };
         let note = |title: String, body: String, items: &[&Item]| Note { title, body, id: (items.len() == 1).then(|| items[0].id.clone()) };
         match today.as_slice() {
@@ -307,6 +314,18 @@ mod tests {
     /// The morning notification of that day has been.
     fn after_morning(day: &str) -> Sent {
         Sent { day: day.into(), items: vec![] }
+    }
+
+    #[test]
+    fn what_repeats_is_announced_each_time() {
+        let s = made("2026-12-01", &[json!({"kind": "event", "title": "Standup", "when": "2026-12-21T09:00", "repeat": "weekly", "skip": ["2026-12-28"]})]);
+        let mut sent = after_morning("2027-01-04");
+        assert_eq!(texts(&s, &mut sent, "2027-01-04T08:50"), ["Standup | Starts in 10 minutes, at 09:00"]);
+        assert!(texts(&s, &mut sent, "2027-01-04T08:55").is_empty());
+        assert_eq!(texts(&s, &mut after_morning("2027-01-11"), "2027-01-11T08:50").len(), 1);
+        for now in ["2026-12-28T08:50", "2027-01-05T08:50"] {
+            assert!(texts(&s, &mut after_morning(&now[..10]), now).is_empty(), "{now}");
+        }
     }
 
     #[test]

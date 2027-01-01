@@ -35,6 +35,7 @@ const ICON = {
   more: '<svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/></svg>',
   spin: '<svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 9 9"/></svg>',
   left: '<svg viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg>',
+  theme: '<svg viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z"/></svg>',
   chev: '<svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>',
   pin: '<svg viewBox="0 0 24 24"><path d="M9 4h6l-1 5 4 4H6l4-4zM12 13v7"/></svg>',
   trash: '<svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>',
@@ -116,10 +117,11 @@ const S = {
   view: 'chat', // 'chat' | 'projects' (list) | 'project' (one project's page) | 'planner' (planner/*.js)
   project: null, // the open project page: {project, chats, knowledge_chars, capacity}
   projects: [], // project list, for names and the move-to-project dialog
-  projQuery: '', projSort: 'recent', projArchived: false,
+  projQuery: '', projSort: 'recent', projArchived: false, projTrash: null,
   attachments: [], // {name, text}, with `reading` while the server reads a document
   token: localStorage.getItem('noesys.token') || '',
   search: '',
+  foldersShut: new Set(), foldersFull: new Set(), // Code: folders in the sidebar that are closed, or show all their chats
   panelParts: {}, // which parts of the side panel are unfolded
   workspace: null, // active workspace card: { key, path, name, display, git_branch, exists }
   ui: {}, // Settings dialog preferences; filled from UI_DEFAULTS + /api/ui-settings at boot
@@ -483,6 +485,8 @@ async function loadChats() {
     const chats = await api('/api/chats' + (S.search ? '?q=' + encodeURIComponent(S.search) : ''));
     if (req !== S.chatsReq) return; // a newer request (another search) is on its way
     S.chats = chats;
+    // The first chat in a folder makes a project of it.
+    if (chats.some((c) => c.project && !S.projects.some((p) => p.id === c.project))) { await loadProjects(); renderHeader(); }
   } catch (e) { toast(e.message, true); }
   renderSidebar();
 }
@@ -589,24 +593,112 @@ function renderSidebar() {
     return;
   }
   nav.classList.remove('is-empty');
+  const code = S.side === 'agent', folders = code ? folderGroups(mine.filter((c) => !c.pinned)) : [];
+  const loose = code ? mine.filter((c) => c.pinned) : mine;
   let lastGroup = null;
-  for (const c of [...mine, ...others]) {
+  const label = (c) => {
     const g = sideOf(c) !== S.side ? 'In ' + SIDES[sideOf(c)].name : c.pinned ? 'Pinned' : groupLabel(c.updated);
     if (g !== lastGroup) { nav.append(h('div', { class: 'group-label' }, g)); lastGroup = g; }
-    const session = wkSession(c.id), here = S.view === 'workspace' && session; // a click goes to its window
-    const busy = (S.busy && S.chat && S.chat.id === c.id) || (session && session.status === 'running');
-    const pin = h('button', { type: 'button', class: 'icon-btn pin-btn' + (c.pinned ? ' on' : ''), title: c.pinned ? 'Unpin' : 'Pin to top',
-      'aria-label': c.pinned ? 'Unpin chat' : 'Pin chat', 'aria-pressed': String(!!c.pinned), html: ICON.pin,
-      onclick: (e) => { e.preventDefault(); e.stopPropagation(); patchChat(c.id, { pinned: !c.pinned }); } });
-    const more = h('button', { class: 'icon-btn more', html: ICON.more, title: 'Options', 'aria-label': 'Chat options',
-      onclick: (e) => { e.preventDefault(); e.stopPropagation(); chatMenu(e.currentTarget, c); } });
-    nav.append(h('a', { class: 'chat-item' + ((here ? wkNow.active : S.chat && S.chat.id) === c.id ? ' active' : ''), href: here ? `#/w/${WK.id}/${c.id}` : '#/c/' + c.id, title: c.title, 'data-chat': c.id },
-      h('span', { class: 't' }, c.title),
-      c.project ? h('span', { class: 'proj-tag', title: 'In project ' + projectName(c.project), html: ICON.folder }) : null,
-      busy ? h('span', { class: 'busy-dot' }) : null,
-      pin,
-      more));
+  };
+  for (const c of loose) { label(c); nav.append(chatItem(c)); }
+  for (const g of folders) nav.append(folderGroup(g));
+  for (const c of others) { label(c); nav.append(chatItem(c)); }
+}
+
+/// A chat in the sidebar.
+function chatItem(c) {
+  const session = wkSession(c.id), here = S.view === 'workspace' && session; // a click goes to its window
+  const busy = (S.busy && S.chat && S.chat.id === c.id) || (session && session.status === 'running');
+  const pin = h('button', { type: 'button', class: 'icon-btn pin-btn' + (c.pinned ? ' on' : ''), title: c.pinned ? 'Unpin' : 'Pin to top',
+    'aria-label': c.pinned ? 'Unpin chat' : 'Pin chat', 'aria-pressed': String(!!c.pinned), html: ICON.pin,
+    onclick: (e) => { e.preventDefault(); e.stopPropagation(); patchChat(c.id, { pinned: !c.pinned }); } });
+  const more = h('button', { class: 'icon-btn more', html: ICON.more, title: 'Options', 'aria-label': 'Chat options',
+    onclick: (e) => { e.preventDefault(); e.stopPropagation(); chatMenu(e.currentTarget, c); } });
+  return h('a', { class: 'chat-item' + ((here ? wkNow.active : S.chat && S.chat.id) === c.id ? ' active' : ''), href: here ? `#/w/${WK.id}/${c.id}` : '#/c/' + c.id, title: c.title, 'data-chat': c.id },
+    h('span', { class: 't' }, c.title),
+    c.project && (sideOf(c) === 'chat' || c.pinned || S.side === 'chat') ? h('span', { class: 'proj-tag', title: 'In project ' + projectName(c.project), html: ICON.folder }) : null,
+    busy ? h('span', { class: 'busy-dot' }) : null,
+    pin,
+    more);
+}
+
+// --- Code: every folder is a project, and its chats are listed below it
+
+const sameFolder = (a, b) => { const key = (p) => localDisplay(p).replace(/\/+$/, ''); return key(a) === key(b) || (S.info && S.info.platform === 'windows' && key(a).toLowerCase() === key(b).toLowerCase()); };
+
+/// Does the chat's project only say which folder it is in? Then its name needs no place of its own.
+/// The same while the projects are still loading.
+function isFolderChat(c) {
+  if (sideOf(c) !== 'agent') return false;
+  const p = S.projects.find((x) => x.id === c.project);
+  return !p || (!!p.cwd && sameFolder(p.cwd, c.cwd));
+}
+
+/// [{ key, name, cwd, project, chats }], the one that is worked in first, then by the last message.
+function folderGroups(chats) {
+  const groups = new Map();
+  for (const c of chats) {
+    const p = S.projects.find((x) => x.id === c.project), key = c.project || c.cwd;
+    if (!groups.has(key)) groups.set(key, { key, project: p, name: p ? p.name : baseName(c.cwd), cwd: (p && p.cwd) || c.cwd, chats: [] });
+    groups.get(key).chats.push(c);
   }
+  const here = current(), at = S.view === 'workspace' ? WK.id : S.chat ? S.chat.project : null;
+  for (const g of groups.values()) g.here = at ? g.key === at : here.mode !== 'chat' && sameFolder(g.cwd, here.cwd);
+  return [...groups.values()].sort((a, b) => b.chats[0].updated - a.chats[0].updated);
+}
+
+const SHOWN_CHATS = 5; // of each folder, until the user asks for more
+
+function folderGroup(g) {
+  const shut = S.foldersShut.has(g.key) && !S.search, active = S.chat && g.chats.findIndex((c) => c.id === S.chat.id);
+  const all = S.search || S.foldersFull.has(g.key) || active >= SHOWN_CHATS || g.chats.length <= SHOWN_CHATS + 1;
+  const chats = shut ? [] : all ? g.chats : g.chats.slice(0, SHOWN_CHATS);
+  const flip = (set) => { if (!set.delete(g.key)) set.add(g.key); localStorage.setItem('noesys.folders', JSON.stringify([...S.foldersShut])); renderSidebar(); };
+  const button = (icon, title, run) => h('button', { type: 'button', class: 'icon-btn', html: ICON[icon], title, 'aria-label': title, onclick: run });
+  return h('section', { class: 'folder' + (g.here ? ' here' : '') },
+    h('div', { class: 'folder-head' },
+      h('button', { type: 'button', class: 'folder-name', title: g.cwd, 'aria-expanded': String(!shut), onclick: () => flip(S.foldersShut) },
+        h('span', { class: 'folder-ic', html: ICON.folder }), h('span', { class: 't' }, g.name), shut ? h('span', { class: 'folder-n' }, String(g.chats.length)) : null),
+      g.project ? button('more', `Options of ${g.name}`, (e) => projectMenu(e.currentTarget, { ...g.project, chat_count: S.chats.filter((c) => c.project === g.key).length })) : null,
+      button('plus', `New chat in ${g.name}`, () => workIn(g.cwd, g.project && g.project.model))),
+    ...chats.map(chatItem),
+    shut || all ? null : h('button', { type: 'button', class: 'folder-rest', onclick: () => flip(S.foldersFull) }, `Show ${g.chats.length - SHOWN_CHATS} more`));
+}
+
+/// Start a new code chat in a folder. The chat that is open stays in its own.
+function workIn(cwd, model) {
+  S.draft = { ...S.draft, project: undefined, cwd };
+  rememberFolder(cwd);
+  useSide('agent');
+  S.chat = null; // or its folder would count
+  newChat();
+  if (model) { S.draft.model = model; renderHeader(); }
+}
+
+/// The folder that new code chats start in, also after a restart.
+const rememberFolder = (cwd) => localStorage.setItem('noesys.draft', JSON.stringify({ ...savedDraft(), cwd }));
+
+/// Go on in the folder last worked in, if Noesys wasn't opened in one and it still exists.
+async function lastFolder() {
+  const cwd = savedDraft().cwd;
+  if (!cwd || !S.info.cwd_is_home || sameFolder(cwd, S.info.cwd)) return;
+  try { if ((await api('/api/workspace?path=' + encodeURIComponent(cwd))).exists) S.info.cwd = cwd; } catch { /* then in the usual one */ }
+}
+
+/// Where to work: the folders known from before, or another one.
+function folderMenu(anchor) {
+  const now = workspaceCwd(), last = (p) => Math.max(p.created, ...S.chats.filter((c) => c.project === p.id).map((c) => c.updated));
+  const known = S.projects.filter((p) => p.cwd).sort((a, b) => last(b) - last(a)).slice(0, 8);
+  menu(anchor, [
+    known.length ? { heading: 'Projects' } : null,
+    ...known.map((p) => ({ label: p.name, sub: localDisplay(p.cwd), icon: ICON.folder, checked: sameFolder(p.cwd, now), run: () => workIn(p.cwd, p.model) })),
+    known.length ? { sep: true } : null,
+    { label: 'Open another folder…', icon: ICON.plus, run: async () => {
+      const nav = S.nav;
+      const v = S.info.folder_picker ? await pickFolder(now) : await prompt2('Open a folder', 'Folder path', now, 'A new chat starts in this folder. Every folder is a project of its own.');
+      if (v && v.trim() && nav === S.nav) workIn(v.trim());
+    } },
+  ].filter(Boolean), { cls: 'folder-menu' });
 }
 
 async function deleteChat(c) {
@@ -804,7 +896,7 @@ function userText(item) {
 /// `mcp__github__create_issue` shows as `github · create_issue`.
 function toolLabel(name) {
   const m = /^mcp__(.+?)__(.+)$/.exec(name || '');
-  return m ? `${m[1]} · ${m[2]}` : name;
+  return m ? `${m[1]} · ${m[2]}` : name === 'Planner' ? 'Schedule' : name; // its name on the page
 }
 
 /// Tool input comes from the model: a field can have any type.
@@ -904,8 +996,8 @@ function renderMemoryTool(p) {
 /// the task or event; the input of a change may only hold its id.
 function renderPlannerTool(p) {
   const said = str(p.result).split('\n')[0].replace(/^[^:]*: (task|event) \[\w+\] /, '');
-  const label = p.result == null ? 'Updating planner…' : p.is_error ? 'Planner not updated'
-    : { add: 'Added to planner', update: 'Planner updated', delete: 'Moved to planner trash', restore: 'Restored in planner' }[p.input.action];
+  const label = p.result == null ? 'Updating schedule…' : p.is_error ? 'Schedule not updated'
+    : { add: 'Added to schedule', update: 'Schedule updated', delete: 'Moved to schedule trash', restore: 'Restored in schedule' }[p.input.action];
   return h('div', { class: 'mem-note' + (p.is_error ? ' err' : '') },
     h('span', { class: 'mem-ic', html: p.result == null ? ICON.spin : ICON.calendar }),
     h('span', { class: 'mem-label' }, label),
@@ -1009,7 +1101,7 @@ function renderPage(thread) {
 /// What else shows where the user is: the project's name, the sidebar, the title of the tab.
 function renderPlace(c) {
   document.body.classList.toggle('mode-chat', c.mode === 'chat' && S.view !== 'workspace');
-  const pid = S.view === 'workspace' ? WK.id : S.view === 'chat' && S.chat ? S.chat.project : null;
+  const pid = S.view === 'workspace' ? WK.id : S.view === 'chat' && S.chat && !isFolderChat(S.chat) ? S.chat.project : null;
   $('#crumb').hidden = !pid;
   if (pid) { $('#crumb').href = '#/p/' + pid; $('#crumb-label').textContent = projectName(pid); }
   $('#nav-projects').classList.toggle('active', S.view === 'projects' || S.view === 'project' || S.view === 'workspace');
@@ -1017,7 +1109,7 @@ function renderPlace(c) {
   $('#new-chat').classList.toggle('active', S.view === 'chat' && !S.chat);
   if (S.view === 'workspace') wkDrawName();
   else document.title = S.view === 'projects' ? 'Projects · Noesys'
-    : S.view === 'planner' ? 'Planner · Noesys'
+    : S.view === 'planner' ? 'Schedule · Noesys'
     : S.view === 'project' && S.project ? `${S.project.project.name} · Noesys`
     : S.chat ? `${S.chat.title} · Noesys` : 'Noesys';
 }
@@ -1123,6 +1215,7 @@ const {
 } = main;
 
 function newChat() {
+  const from = S.chat && S.side === 'agent' && sideOf(S.chat) === 'agent' ? S.chat.cwd : null;
   S.nav++;
   stopStream();
   S.chat = null;
@@ -1136,6 +1229,7 @@ function newChat() {
   S.project = null;
   if (S.draft.project) resetDraft();
   S.draft = { ...S.draft, mode: S.side, model: draftModel(S.side), agent: '' }; // not the agent of the last chat
+  if (from) { S.draft.cwd = from; rememberFolder(from); } // the next chat is in the same project
   S.last[S.side] = null;
   if (location.hash !== '#/') location.hash = '#/';
   renderHeader();
@@ -1278,20 +1372,15 @@ function setTheme(t) {
   const actual = t === 'system' ? (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark') : t;
   const resolved = ['dark', 'light', 'oled'].includes(actual) ? actual : 'dark';
   document.documentElement.dataset.theme = resolved;
-  const btn = $('#theme-btn');
-  if (btn) {
-    const next = THEME_ORDER[(THEME_ORDER.indexOf(resolved) + 1) % THEME_ORDER.length];
-    btn.title = `Theme: ${THEME_LABEL[resolved]} (click for ${THEME_LABEL[next]})`;
-    btn.setAttribute('aria-label', `Switch theme, currently ${THEME_LABEL[resolved]}`);
-  }
 }
 
 const THEME_ORDER = ['dark', 'oled', 'light'];
 const THEME_LABEL = { dark: 'Dark', oled: 'OLED', light: 'Light' };
 
+const nextTheme = () => THEME_ORDER[(THEME_ORDER.indexOf(document.documentElement.dataset.theme || 'dark') + 1) % THEME_ORDER.length];
+
 function cycleTheme() {
-  const cur = document.documentElement.dataset.theme || 'dark';
-  const next = THEME_ORDER[(THEME_ORDER.indexOf(cur) + 1) % THEME_ORDER.length];
+  const next = nextTheme();
   setTheme(next);
   saveUi({ theme: next });
 }
@@ -1339,7 +1428,8 @@ function renderUserButton() {
   const b = $('#user-btn');
   if (!b) return;
   b.innerHTML = '';
-  b.append(userAvatar(), h('span', { class: 't' }, S.ui.name || 'User'));
+  b.append(userAvatar('sm'), h('span', { class: 't' }, S.ui.name || 'User'), h('span', { id: 'sb-status' }), h('span', { class: 'user-chev', html: ICON.chev }));
+  for (const v of views) v.renderStatus();
 }
 
 /// First start: a local profile, no account or password. Everything stays on this computer.
@@ -1394,7 +1484,7 @@ const fmtBytes = (n) => (n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(
 
 /// Upload a backup .zip; true when it was restored.
 async function restoreBackup(file) {
-  if (!(await confirm2('Restore this backup?', `Chats, images, projects, settings, memory, skills and MCP servers from “${file.name}” replace the ones with the same name here. If it includes the planner, that replaces your whole planner: tasks and events added since the backup are removed. Your current data is saved first in ~/.noesys/backups, so you can go back.`, 'Restore'))) return false;
+  if (!(await confirm2('Restore this backup?', `Chats, images, projects, settings, memory, skills and MCP servers from “${file.name}” replace the ones with the same name here. If it includes the schedule, that replaces your whole schedule: tasks and events added since the backup are removed. Your current data is saved first in ~/.noesys/backups, so you can go back.`, 'Restore'))) return false;
   toast('Restoring…');
   try {
     const res = await fetch('/api/restore', { method: 'POST', body: file, headers: { 'Content-Type': 'application/zip', ...(S.token ? { Authorization: 'Bearer ' + S.token } : {}) } });
@@ -1408,6 +1498,7 @@ async function restoreBackup(file) {
 function userMenu(anchor) {
   const entries = [
     { label: 'Settings', icon: ICON.gear, run: () => openSettings() },
+    { label: 'Theme: ' + THEME_LABEL[document.documentElement.dataset.theme || 'dark'], sub: 'Click for ' + THEME_LABEL[nextTheme()], icon: ICON.theme, run: cycleTheme },
     { label: 'Archived Chats', icon: ICON.archive, run: () => openArchived() },
     { label: 'Keyboard shortcuts', icon: ICON.info, run: () => openSettings('about') },
   ];
@@ -2091,7 +2182,7 @@ function accountTab(el, m) {
       h('div', { class: 'st-help', style: 'margin-top:8px' }, 'A local profile: no account or password, and nothing leaves this computer. Change your name whenever you like.')),
     hr(),
     section('Backup',
-      h('div', { class: 'st-help', style: 'margin-bottom:10px' }, 'One .zip file with everything of yours: chats with their images, generated images, projects, the planner, profile and settings, memory, skills, MCP servers, connections and spending. Use it to keep a copy or to move Noesys to another computer.'),
+      h('div', { class: 'st-help', style: 'margin-bottom:10px' }, 'One .zip file with everything of yours: chats with their images, generated images, projects, the schedule, profile and settings, memory, skills, MCP servers, connections and spending. Use it to keep a copy or to move Noesys to another computer.'),
       h('label', { class: 'check-row' }, withKeys, h('span', {}, 'Include API keys and tokens')),
       h('div', { class: 'st-help', style: 'margin:2px 0 0 24px' }, 'Only for a file you keep safe. Without them, a restore keeps the keys already on that computer.'),
       h('div', { style: 'display:flex;gap:8px;margin-top:10px;flex-wrap:wrap' }, backupBtn,
@@ -2183,6 +2274,7 @@ async function showProjects() {
   S.nav++;
   stopStream();
   S.view = 'projects';
+  S.projTrash = null;
   S.project = null;
   setPageMode();
   if (S.draft.project) resetDraft();
@@ -2194,6 +2286,11 @@ async function showProjects() {
 
 async function refreshProjectList() {
   const archived = S.projArchived;
+  if (S.projTrash) {
+    try { const list = await api('/api/projects-trash'); if (!S.projTrash) return; S.projTrash = list; } catch (e) { toast(e.message, true); }
+    if (S.view === 'projects') renderThread();
+    return;
+  }
   try {
     const list = await api('/api/projects' + (archived ? '?archived=true' : ''));
     if (!archived) S.projects = list;
@@ -2203,7 +2300,29 @@ async function refreshProjectList() {
   if (S.view === 'projects') renderThread();
 }
 
+function projectsTrashPage() {
+  const list = S.projTrash;
+  const act = async (x, method, done) => {
+    try { await api('/api/projects-trash/' + x.id, { method }); toast(done); } catch (e) { toast(e.message, true); }
+    await Promise.all([refreshProjectList(), loadProjects()]);
+    loadChats();
+  };
+  const forget = async (x) => {
+    if (await confirm2('Delete for good?', `"${x.name}" will be deleted together with its instructions, knowledge files and ${plural(x.chats, 'chat')}. This cannot be undone. Files in its folder stay.`)) act(x, 'DELETE', 'Deleted for good');
+  };
+  return h('div', { class: 'page' },
+    h('div', { class: 'page-head' }, h('h1', {}, 'Deleted projects'),
+      h('button', { class: 'pill-btn', onclick: () => { S.projTrash = null; S.projList = null; renderThread(); refreshProjectList(); } }, 'Back to projects')),
+    list.length ? h('div', { class: 'pn-rows' }, list.map((x) => h('div', { class: 'pn-row' },
+      h('span', { class: 'pn-ev', html: ICON.folder }),
+      h('span', { class: 'pn-title grow', title: x.cwd }, x.name), h('span', { class: 'pn-when' }, `${plural(x.chats, 'chat')} · Deleted ${relTime(x.deleted)}`),
+      h('button', { class: 'pill-btn', onclick: () => act(x, 'POST', 'Project restored') }, 'Restore'),
+      h('button', { class: 'icon-btn sm', html: ICON.trash, title: 'Delete for good', 'aria-label': 'Delete for good: ' + x.name, onclick: () => forget(x) }))))
+      : h('div', { class: 'proj-empty' }, h('div', { class: 'proj-empty-icon', html: ICON.trash }), h('b', {}, 'The trash is empty'), h('span', {}, 'Deleted projects stay here with their chats until you delete them for good.')));
+}
+
 function projectsPage() {
+  if (S.projTrash) return projectsTrashPage();
   const list = S.projList;
   const q = h('input', { type: 'search', placeholder: 'Search projects…', value: S.projQuery, 'aria-label': 'Search projects' });
   const grid = h('div', { class: 'proj-grid' });
@@ -2218,7 +2337,7 @@ function projectsPage() {
       grid.append(h('div', { class: 'proj-empty' },
         h('div', { class: 'proj-empty-icon', html: ICON.folder }),
         h('b', {}, S.projQuery ? 'No projects match' : S.projArchived ? 'No archived projects' : 'No projects yet'),
-        h('span', {}, S.projQuery || S.projArchived ? '' : 'Group chats with shared instructions, knowledge files and a working folder.'),
+        h('span', {}, S.projQuery || S.projArchived ? '' : 'Every folder you work in with Code becomes a project. You can also make one for chats that share instructions and files.'),
         !S.projQuery && !S.projArchived ? h('button', { class: 'btn primary', onclick: newProject }, h('span', { html: ICON.plus }), 'New project') : null));
       return;
     }
@@ -2246,7 +2365,8 @@ function projectsPage() {
       h('label', { class: 'page-search', html: ICON.search }, q),
       h('span', { class: 'muted small' }, 'Sort by'), sort,
       h('button', { class: 'pill-btn', onclick: () => { S.projArchived = !S.projArchived; S.projList = null; renderThread(); refreshProjectList(); } },
-        S.projArchived ? 'Back to projects' : 'Archived')),
+        S.projArchived ? 'Back to projects' : 'Archived'),
+      h('button', { class: 'pill-btn', onclick: () => { S.projTrash = []; refreshProjectList(); } }, 'Trash')),
     grid);
 }
 
@@ -2278,11 +2398,11 @@ async function patchProject(id, body) {
 
 async function deleteProject(p) {
   const n = p.chat_count != null ? p.chat_count : (S.project && S.project.chats ? S.project.chats.length : 0);
-  const ok = await confirm2('Delete project?', `"${p.name}" will be deleted permanently, together with its instructions, knowledge files and ${plural(n, 'chat')}. This cannot be undone. Its tasks stay in the Planner.`);
+  const ok = await confirm2('Delete project?', `"${p.name}" goes to the trash, with its instructions, knowledge files and ${plural(n, 'chat')}. You can restore it on the Projects page. Files in its folder stay where they are.`, 'Move to trash');
   if (!ok) return;
   try {
     const r = await api('/api/projects/' + p.id, { method: 'DELETE' });
-    toast(`Project deleted${r.deleted_chats ? ` (${plural(r.deleted_chats, 'chat')})` : ''}`);
+    toast(`Moved to the trash${r.chats ? ` with ${plural(r.chats, 'chat')}` : ''}`);
     await loadProjects();
     loadChats();
     if (location.hash === '#/projects') refreshProjectList(); else location.hash = '#/projects';
@@ -2513,7 +2633,7 @@ async function moveToProject(c) {
   const list = h('div', { class: 'move-list' },
     S.projects.map((p) => h('button', { class: 'st-action' + (c.project === p.id ? ' on' : ''), html: ICON.folder + `<span>${esc(p.name)}</span>` + (c.project === p.id ? `<span class="tick">${ICON.check}</span>` : ''),
       onclick: () => move(p.id) })),
-    c.project ? h('button', { class: 'st-action', html: ICON.x + '<span>Remove from project</span>', onclick: () => move('') }) : null);
+    c.project && sideOf(c) === 'chat' ? h('button', { class: 'st-action', html: ICON.x + '<span>Remove from project</span>', onclick: () => move('') }) : null);
   const m = modal(c.project ? 'Move to project' : 'Add to project', list, { small: true });
   async function move(pid) {
     m.close();
@@ -2564,8 +2684,8 @@ async function plannerAccess(el) {
     try { ({ access } = await api('/api/planner/settings', { method: 'PUT', body: { access: v } })); } catch (e) { toast(e.message, true); }
     select.value = access;
   });
-  select.setAttribute('aria-label', 'Planner access');
-  el.append(row('Planner', select, 'What Noesys may do with your tasks and events in chats. What it reads goes to the model you chat with.'), hr());
+  select.setAttribute('aria-label', 'Schedule access');
+  el.append(row('Schedule', select, 'What Noesys may do with your tasks and events in chats. What it reads goes to the model you chat with.'), hr());
   if (can_remind) plannerReminders(el, reminders);
 }
 
@@ -3049,8 +3169,6 @@ function bind() {
   PANEL_WIDE.addEventListener('change', () => showPanel(PANEL_WIDE.matches && localStorage.getItem('noesys.panel') !== '0', false));
   $('#scrim').onclick = () => document.body.classList.add('sb-closed');
   $('#user-btn').onclick = (e) => userMenu(e.currentTarget);
-  $('#theme-btn').onclick = cycleTheme;
-  $('#settings-btn').onclick = () => openSettings();
   let searchTimer;
   $('#search').oninput = (e) => { clearTimeout(searchTimer); searchTimer = setTimeout(() => { S.search = e.target.value.trim(); loadChats(); }, 200); };
 
@@ -3236,6 +3354,8 @@ async function boot() {
   if (!S.ui.profile_done && (!S.ui.name || S.ui.name === 'User')) await showWelcome();
   updateHint();
   S.side = sideOf(savedDraft());
+  try { S.foldersShut = new Set(JSON.parse(localStorage.getItem('noesys.folders')) || []); } catch { /* all open */ }
+  await lastFolder();
   useSide(S.side);
   resetDraft();
   renderHeader();
@@ -3245,7 +3365,7 @@ async function boot() {
   const lists = Promise.all([loadChats(), refreshModels(), loadProjects()]);
   route();
   await lists;
-  if (S.view === 'planner') renderThread(); // now with the names of the projects
+  if (S.view === 'planner') drawPlanner(); // now with the names of the projects; not in the middle of a click
   if (S.view === 'workspace') { renderHeader(); return; }
   autoGrow();
   $('#input').focus();

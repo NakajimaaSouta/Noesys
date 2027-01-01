@@ -44,7 +44,13 @@ pub enum AgentEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         scope: Option<String>,
     },
-    /// Web UI only: approval `id` was answered (or timed out, or the turn stopped).
+    /// Web UI only: the model has a question, answered like an approval.
+    Question {
+        id: String,
+        #[serde(flatten)]
+        question: crate::permissions::Question,
+    },
+    /// Web UI only: approval or question `id` was answered (or timed out, or the turn stopped).
     PermissionResolved { id: String, allowed: bool },
     /// The reply streamed since the last step is void; the model starts it over.
     Restart,
@@ -112,7 +118,7 @@ pub fn terminal_sink() -> Sink {
                 st.1 = false;
             }
             AgentEvent::Notice { text } => println!("{}[{text}]{}", ui::YELLOW, ui::RESET),
-            AgentEvent::Permission { .. } | AgentEvent::PermissionResolved { .. } | AgentEvent::Routing { .. } => {}
+            AgentEvent::Permission { .. } | AgentEvent::Question { .. } | AgentEvent::PermissionResolved { .. } | AgentEvent::Routing { .. } => {}
         }
         ui::flush();
     })
@@ -258,6 +264,13 @@ The user wants to see a plan before anything is changed, so for now you can only
 need to know, then end with the plan: what you will change and in which files, in which order, how you will check that it \
 works, and what is uncertain. Keep it as short as the task allows, and ask when something decisive is unclear. The user \
 starts the work when the plan is right, so don't ask whether to begin.
+";
+
+const ASKING: &str = "
+# Questions
+When the user has to decide something before you can go on well, and neither their words nor the project answer it, ask with \
+AskUser and give the likely answers to choose from, the one you recommend first. Don't ask about what you can find out, what \
+has a usual answer, or whether to go on; decide that yourself and say what you chose.
 ";
 
 /// `helpers`: there are agents to hand work to. `plan`: nothing may be changed yet.
@@ -434,6 +447,10 @@ impl Agent {
             let helpers = if self.sub_agent { Vec::new() } else { helpers(&self.ctx, self.role.as_ref()) };
             self.system = system_prompt(&self.ctx.cwd, &model, self.sub_agent, self.role.as_ref(), !helpers.is_empty(), self.ctx.perms.planning());
             self.tools = tools::specs(self.sub_agent, &self.ctx.config.search);
+            if !self.sub_agent && self.ctx.perms.can_ask() {
+                self.tools.push(tools::question_spec());
+                self.system.push_str(ASKING);
+            }
             if !helpers.is_empty() {
                 self.tools.push(team::tool_spec(&helpers));
             }
@@ -1231,6 +1248,9 @@ impl Agent {
                 let begun = std::time::Instant::now();
                 let mut out = if let Some(why) = not_run {
                     ToolOutput::err(why)
+                } else if self.climbing && name == "AskUser" {
+                    // Climb works alone, and each of its attempts would ask again.
+                    ToolOutput::ok("Nobody answers questions during Climb. Choose what is most sensible yourself, and say what you chose.")
                 } else {
                     self.ctx.room.store(room, Ordering::Relaxed); // a sub-agent before may have had less
                     // Race the tool against Stop: a long command or fetch is abandoned
@@ -1486,7 +1506,7 @@ pub fn run_sub_agent(ctx: Arc<ToolCtx>, input: Value, parent: Sink) -> Pin<Box<d
             AgentEvent::ToolCall { summary, .. } => parent(AgentEvent::SubTool { summary }),
             AgentEvent::Notice { text } => notes_in.lock().unwrap().push(text),
             AgentEvent::Routing { text } => parent(AgentEvent::Notice { text: format!("{name}: {text}") }),
-            ev @ (AgentEvent::Permission { .. } | AgentEvent::PermissionResolved { .. }) => parent(ev),
+            ev @ (AgentEvent::Permission { .. } | AgentEvent::Question { .. } | AgentEvent::PermissionResolved { .. }) => parent(ev),
             _ => {}
         });
         let mut sub = Agent::new(ctx.clone(), ctx.config.fast_model().to_string(), true, sink);

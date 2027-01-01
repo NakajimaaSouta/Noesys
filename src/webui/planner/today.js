@@ -5,7 +5,7 @@ const plSection = (title, list, { cls = '', day } = {}) => (list.length ? h('sec
 
 function drawToday(el) {
   const today = plToday();
-  const all = [...PL.items].sort(plOrder);
+  const all = plExpand(PL.items, today, plAfter(today, 7)).sort(plOrder);
   const late = all.filter((i) => plOverdue(i) && dayOf(i.when) < today);
   const due = all.filter((i) => plOnDay(i, today));
   // Events first, then what is open, then what is done.
@@ -50,7 +50,7 @@ function plRow(i, day, brief = false) {
   const chips = (brief ? [plPriority(i.priority)] : [task && i.status === 'doing' ? plStatus('doing') : null, ...plChips(i, 3)]).filter(Boolean);
   return h('div', { class: 'pn-row' + (task && i.status === 'done' ? ' done' : '') + (PL.open === i.id ? ' on' : '') },
     task ? plCheck(i) : h('span', { class: 'pn-ev', html: ICON.calendar, title: 'Event' }),
-    h('button', { class: 'pn-open', 'data-key': `o${i.id}.${day || ''}`, onclick: () => plOpen(i.id) },
+    h('button', { class: 'pn-open', 'data-key': `o${i.id}.${day || ''}`, onclick: () => plOpen(i.id, i.when && dayOf(i.when)) },
       h('span', { class: 'pn-title' }, i.title),
       chips.length || when ? h('span', { class: 'pn-side' }, chips, when ? plWhenEl(i, when) : null) : null));
 }

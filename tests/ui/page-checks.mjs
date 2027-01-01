@@ -119,7 +119,7 @@ export const pageChecks = {
       return r;
     });
     await emptyPlanner(api);
-    deepEqual(r, { today: [true, false], trip: [3, true], composer: 'none', quick: [true, ''], eventProps: 'Starts,Ends,Project,Tags,Type', meet: [true, true, 'from a chat'],
+    deepEqual(r, { today: [true, false], trip: [3, true], composer: 'none', quick: [true, ''], eventProps: 'Starts,Ends,Repeats,Project,Tags,Type', meet: [true, true, 'from a chat'],
       open: 'new', party: ['event', true, true], closed: true, restored: true, back: true });
   },
 
@@ -422,14 +422,14 @@ export const pageChecks = {
       location.hash = '#/p/' + otherId;
       await T.until(() => titles().join() === 'Paint', 'the other project');
       r.other = $('#pn-detail')?.hidden ?? true;
-      T.button('.pn-pfoot', 'Open in Planner').click();
+      T.button('.pn-pfoot', 'Open in Schedule').click();
       await T.until(() => $('.pn-table .pn-title'), 'the planner');
       r.planner = [...document.querySelectorAll('.pn-table .pn-title')].map((e) => e.textContent);
       return r;
     }, other.id);
     await emptyPlanner(api);
     for (const x of [p, other]) await api.call('/api/projects/' + x.id, 'DELETE');
-    deepEqual(r, { start: [['Plant'], '1 done Open in Planner'], added: true, open: ['Plant', 'project', true], closed: true, draft: true, other: true, planner: ['Paint'] });
+    deepEqual(r, { start: [['Plant'], '1 done Open in Schedule'], added: true, open: ['Plant', 'project', true], closed: true, draft: true, other: true, planner: ['Paint'] });
   },
 
   async 'Planner: reminders are set in the settings, and a click on one opens it'({ page, api }) {
@@ -537,12 +537,12 @@ export const pageChecks = {
       const el = document.querySelector('.mem-note');
       return [el.innerText, el.querySelectorAll('b').length];
     });
-    match(line[0], /Added to planner\s+Buy <b>milk<\/b> · due Sat 2030-01-05/);
+    match(line[0], /Added to schedule\s+Buy <b>milk<\/b> · due Sat 2030-01-05/);
     equal(line[1], 0);
     await page.run(async () => {
       openSettings('personalization');
-      await T.until(() => document.querySelector('[aria-label="Planner access"]'), 'the setting');
-      const s = document.querySelector('[aria-label="Planner access"]');
+      await T.until(() => document.querySelector('[aria-label="Schedule access"]'), 'the setting');
+      const s = document.querySelector('[aria-label="Schedule access"]');
       s.value = 'read';
       s.dispatchEvent(new Event('change'));
     });
@@ -1394,6 +1394,7 @@ export const pageChecks = {
       const cancelled = workspaceCwd() === before && !$('#modal-root h2');
       answer = { path: a };
       $('.ws-main').click();
+      [...document.querySelectorAll('.folder-menu button')].at(-1).click();
       await T.until(() => workspaceCwd() === a, 'the folder of the new chat');
       // In a chat the choice is saved with it.
       const id = await T.chat('hi', { cwd: a });
@@ -2109,6 +2110,153 @@ export const pageChecks = {
     equal(await page.run(() => !!$('.hero')), true);
   },
 
+  async 'Code: every folder is a project, and its chats are below it'({ page, ws }) {
+    const [a, b] = ['fold-a', 'fold-b'].map((n) => path.join(ws, n));
+    for (const d of [a, b]) fs.mkdirSync(d);
+    const r = await page.run(async (a, b) => {
+      const r = {}, open = [];
+      const group = (name) => [...document.querySelectorAll('.folder')].find((f) => f.querySelector('.folder-name .t').textContent === name);
+      const listed = (name) => [...(group(name)?.querySelectorAll('.chat-item .t') || [])].map((e) => e.textContent);
+      const named = async (cwd, title) => { const id = await T.chat('', { cwd }); await api('/api/chats/' + id, { method: 'PATCH', body: { title } }); return id; };
+      const one = await named(a, 'a1');
+      await named(b, 'b1');
+      await loadChats();
+      r.start = [listed('fold-a'), listed('fold-b')];
+      // A new chat stays in the folder of the open one, and the + of a folder starts one there.
+      await T.open(one);
+      r.here = [group('fold-a').classList.contains('here'), group('fold-b').classList.contains('here'), $('#crumb').hidden];
+      $('#new-chat').click();
+      r.next = [workspaceCwd() === a, !S.chat];
+      await send('hello');
+      await T.until(() => listed('fold-a').length === 2, 'the second chat');
+      r.same = S.chat.project === S.chats.find((c) => c.id === one).project;
+      group('fold-b').querySelector('[aria-label="New chat in fold-b"]').click();
+      r.plus = [workspaceCwd() === b, !S.chat, savedDraft().cwd === b];
+      // The card switches too, and leaves the open chat where it is.
+      await T.open(one);
+      $('.ws-main').click();
+      [...document.querySelectorAll('.folder-menu button')].find((x) => x.innerText.startsWith('fold-b')).click();
+      r.card = [workspaceCwd() === b, !S.chat, listed('fold-a').length];
+      // Another folder for the chat itself: it goes to that project.
+      await T.open(one);
+      await setField('cwd', b);
+      r.moved = [listed('fold-a').length, listed('fold-b').sort()];
+      // Long lists are short, and a folder can be closed.
+      for (let i = 0; i < 7; i++) await named(b, 'more' + i);
+      newChat();
+      await loadChats();
+      const n = () => listed('fold-b').length;
+      r.long = [n(), group('fold-b').querySelector('.folder-rest').textContent];
+      group('fold-b').querySelector('.folder-rest').click();
+      r.long.push(n());
+      group('fold-b').querySelector('.folder-name').click();
+      r.long.push(n(), group('fold-b').querySelector('.folder-n').textContent);
+      return r;
+    }, a, b);
+    deepEqual(r, { start: [['a1'], ['b1']], here: [true, false, true], next: [true, true], same: true, plus: [true, true, true], card: [true, true, 2],
+      moved: [1, ['a1', 'b1']], long: [5, 'Show 4 more', 9, 0, '9'] });
+  },
+
+  async 'A deleted project is in the trash, and can be restored from there'({ page, ws }) {
+    const cwd = path.join(ws, 'binned');
+    fs.mkdirSync(cwd);
+    const r = await page.run(async (cwd) => {
+      const r = {}, id = await T.chat('', { cwd });
+      await loadChats();
+      const p = S.projects.find((x) => x.name === 'binned');
+      const press = async (text) => { const wait = deleteProject(p); await T.until(() => $('#modal-root h2'), 'the question'); T.button('#modal-root', text).click(); await wait; };
+      await press('Move to trash');
+      await T.until(() => S.view === 'projects' && !S.chats.some((c) => c.id === id), 'it to go');
+      T.button('.page-tools', 'Trash').click();
+      const row = () => [...document.querySelectorAll('.pn-row')].find((x) => x.textContent.includes('binned'));
+      await T.until(row, 'the trash');
+      r.row = /1 chat · Deleted/.test(row().textContent);
+      T.button('.pn-row', 'Restore').click();
+      await T.until(() => !row() && S.chats.some((c) => c.id === id), 'it to come back');
+      T.button('.page-head', 'Back to projects').click();
+      await T.until(() => [...document.querySelectorAll('.pc-name')].some((x) => x.textContent === 'binned'), 'the projects');
+      return r;
+    }, cwd);
+    deepEqual(r, { row: true });
+  },
+
+  async 'A question shows as buttons, and the answer stays in the chat'({ page }) {
+    const r = await page.run(async () => {
+      const r = {}, ask = (q) => send('#tool AskUser ' + JSON.stringify(q));
+      const opts = () => [...document.querySelectorAll('.ask-opt')];
+      await T.open(await T.chat(''));
+      ask({ question: 'Which <b>one</b>?', options: [{ label: 'First', description: 'the usual' }, { label: 'Second' }] });
+      await T.until(() => opts().length === 2, 'the question');
+      r.card = [$('.ask .q').textContent, opts()[0].innerText.split('\n')];
+      opts()[1].click();
+      await T.until(() => $('.asked b') && !$('.ask'), 'the answer');
+      r.said = [$('.asked').innerText.split('\n')];
+      await T.until(() => !S.busy, 'the end');
+      ask({ question: 'Several?', options: ['A', 'B', 'C'], multiple: true });
+      await T.until(() => opts().length === 3, 'the second question');
+      opts()[0].click(); await T.sleep(80); opts()[2].click(); await T.sleep(80);
+      r.on = opts().map((o) => o.getAttribute('aria-pressed')).join();
+      const own = $('.ask input'); own.value = 'and D'; own.dispatchEvent(new Event('input'));
+      T.button('.ask', 'Answer').click();
+      await T.until(() => !S.busy, 'the end');
+      // The same after the chat is loaded again.
+      const id = S.chat.id;
+      newChat(); await T.open(id);
+      r.after = [...document.querySelectorAll('.asked b')].map((b) => b.textContent);
+      return r;
+    });
+    deepEqual(r, { card: ['Which <b>one</b>?', ['First', 'the usual']], said: [['Which <b>one</b>?', 'Second']], on: 'true,false,true', after: ['Second', 'A, C, and D'] });
+  },
+
+  async 'Planner: what repeats is on each of its days, and a task goes to its next date'({ page, api }) {
+    await emptyPlanner(api);
+    const add = async (v) => (await api.call('/api/planner/items', 'POST', v)).value;
+    await add({ kind: 'event', title: 'Yoga', when: '2030-04-29T18:00', end: '2030-04-29T19:00', repeat: 'weekly' });
+    await add({ kind: 'event', title: 'Pay', when: '2030-01-31', repeat: 'monthly' });
+    await page.load('#/planner/calendar', { clear: true });
+    const r = await page.run(async () => {
+      const r = {}, days = (title) => [...document.querySelectorAll('.pn-bar2')].filter((b) => b.textContent.includes(title)).map((b) => b.dataset.key.slice(-10));
+      await T.until(() => PL.items, 'the items');
+      PL.month = '2030-05'; drawPlanner();
+      r.yoga = days('Yoga'); r.pay = days('Pay');
+      r.still = $('.pn-bar2').draggable;
+      // Leave one day out, and put it back.
+      [...document.querySelectorAll('.pn-bar2')].find((b) => b.dataset.key.endsWith('2030-05-13')).click();
+      $('#pn-detail [data-key=skip]').click();
+      await T.until(() => days('Yoga').length === r.yoga.length - 1, 'the day to go');
+      r.skipped = days('Yoga').includes('2030-05-13');
+      $('.pn-skips [data-key^=unskip]').click();
+      await T.until(() => days('Yoga').length === r.yoga.length, 'the day to come back');
+      // Until a day, in the panel.
+      await plSet(PL.items.find((i) => i.title === 'Yoga'), { until: '2030-05-20' });
+      r.until = days('Yoga').at(-1);
+      // A new task that repeats, from the panel.
+      plClose(); location.hash = '#/planner/list';
+      await T.until(() => PL.tab === 'list', 'the list');
+      plNew({ title: 'Rent', when: plToday() });
+      $('#pn-detail [data-key="d.repeat.new"]').click();
+      T.button('.pn-pop', 'Every day').click();
+      T.button('.pn-dadd', 'Add').click();
+      await T.until(() => $('.pn-table .pn-check'), 'the task');
+      $('.pn-table .pn-check').click();
+      const rent = () => PL.items.find((i) => i.title === 'Rent');
+      await T.until(() => rent().when === plAfter(plToday(), 1), 'the next date');
+      r.rent = [rent().status, rent().repeat];
+      // The page and the server count the same days.
+      const list = { daily: '2030-01-01', weekdays: '2030-01-04', biweekly: '2030-01-07', monthly: '2030-01-31', yearly: '2028-02-29' };
+      r.same = [];
+      for (const [repeat, when] of Object.entries(list)) {
+        const i = await api('/api/planner/items', { method: 'POST', body: { title: repeat, when, repeat } }); // a task: done, it goes to the next
+        const next = [];
+        for (let n = 1; n < 5; n++) next.push((await api('/api/planner/items/' + i.id, { method: 'PATCH', body: { status: 'done' } })).when);
+        r.same.push(JSON.stringify(next) === JSON.stringify([1, 2, 3, 4].map((n) => plNth(repeat, when, n))) || [repeat, next]);
+      }
+      return r;
+    });
+    await emptyPlanner(api);
+    deepEqual(r, { yoga: ['2030-04-29', '2030-05-06', '2030-05-13', '2030-05-20', '2030-05-27'], pay: ['2030-04-30', '2030-05-31'], still: false, skipped: false, until: '2030-05-20', rent: ['todo', 'daily'], same: [true, true, true, true, true] });
+  },
+
   async 'Chat and Code have their own chats, start pages and models'({ page }) {
     const r = await page.run(async () => {
       const r = {};
@@ -2229,10 +2377,10 @@ export const pageChecks = {
       const modal = () => { const t = $('#modal-root h2')?.innerText; $('#modal-root').innerHTML = ''; return t; };
       const menu = () => { const t = $('#menu-root').innerText.split('\n')[0]; closeMenu(); return t; };
       S.info.folder_picker = false; // as from another computer: the path is typed
-      await click('.ws-main'); r.workspace = modal();
-      await click('.ws-switch'); r.switchWorkspace = modal();
+      await click('.ws-main'); r.workspace = $('.folder-menu').innerText.trim().split('\n').at(-1); await click('.folder-menu button:last-child'); r.openFolder = modal();
+      await click('.ws-switch'); r.switchWorkspace = !!$('.folder-menu'); closeMenu();
       await click('#cwd-btn'); r.folder = modal();
-      await click('#settings-btn'); r.settings = modal();
+      await click('#user-btn'); await click('.user-menu button'); r.settings = modal();
       await click('#perm-btn'); r.permission = menu();
       await click('#plus'); r.plus = menu();
       await click('#user-btn'); r.user = menu();
@@ -2249,16 +2397,16 @@ export const pageChecks = {
       return r;
     });
     deepEqual(r, {
-      workspace: 'Working folder', switchWorkspace: 'Working folder', folder: 'Working folder', settings: 'Settings',
+      workspace: 'Open another folder…', openFolder: 'Open a folder', switchWorkspace: true, folder: 'Working folder', settings: 'Settings',
       permission: 'When should the agent ask?', plus: 'Upload files', user: 'Settings', model: true,
       collapsed: true, expanded: true, chatMenu: 'Rename', newChat: true,
     });
   },
 
-  async 'The theme button goes through all three themes'({ page }) {
+  async 'The theme in the account menu goes through all three'({ page }) {
     const themes = await page.run(async () => {
       const seen = [];
-      for (let i = 0; i < 3; i++) { $('#theme-btn').click(); await T.sleep(120); seen.push(document.documentElement.dataset.theme); }
+      for (let i = 0; i < 3; i++) { $('#user-btn').click(); [...document.querySelectorAll('.user-menu button')].find((b) => b.innerText.startsWith('Theme')).click(); await T.sleep(120); seen.push(document.documentElement.dataset.theme); }
       return seen;
     });
     deepEqual(themes, ['oled', 'light', 'dark']);

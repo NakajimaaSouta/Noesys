@@ -164,16 +164,16 @@ function ChatView(S, $, host) {
       : h('span', { class: 'ws-path', title: path }, (w && w.display) || localDisplay(path) || 'No folder selected');
     el.innerHTML = '';
     el.classList.toggle('ws-missing', !!(w && w.exists === false));
-    el.title = path ? 'Active workspace: ' + path : 'Active workspace';
+    el.title = path ? 'Project folder: ' + path : 'Project folder';
     el.append(
-      h('button', { type: 'button', class: 'ws-main', title: 'Change working folder', onclick: () => chooseWorkspace() },
+      h('button', { type: 'button', class: 'ws-main', title: 'Switch to another project', onclick: (e) => folderMenu(e.currentTarget) },
         h('span', { class: 'ws-ic', html: ICON.folder }),
         h('span', { class: 'ws-info' },
-          h('span', { class: 'ws-cap' }, 'Workspace'),
+          h('span', { class: 'ws-cap' }, 'Project'),
           h('span', { class: 'ws-name' }, name),
           h('span', { class: 'ws-sub' }, sub))),
-      h('button', { type: 'button', class: 'ws-switch', title: 'Switch workspace folder', 'aria-label': 'Switch workspace folder', html: ICON.swap,
-        onclick: (e) => { e.stopPropagation(); chooseWorkspace(); } }));
+      h('button', { type: 'button', class: 'ws-switch', title: 'Switch to another project', 'aria-label': 'Switch to another project', html: ICON.swap,
+        onclick: (e) => { e.stopPropagation(); folderMenu(e.currentTarget); } }));
   }
 
   async function chooseWorkspace() {
@@ -184,7 +184,7 @@ function ChatView(S, $, host) {
     if (!v || !v.trim() || id !== (S.chat && S.chat.id) || nav !== S.nav) return; // meant for the chat it was opened from
     const next = v.trim();
     if (S.chat) await setField('cwd', next);
-    else { S.draft.cwd = next; renderHeader(); renderThread(); }
+    else { S.draft.cwd = next; rememberFolder(next); renderHeader(); renderSidebar(); renderThread(); }
   }
 
   // --- side panel
@@ -301,7 +301,7 @@ function ChatView(S, $, host) {
     const own = w.instructions || [];
     const env = part('Environment',
       row('local', 'laptop', 'Local', { title: 'Noesys works on this computer' }),
-      project ? row('project', 'book', projectName(project), { title: 'Open the project', run: () => { location.hash = '#/p/' + project; } }) : null,
+      project && !isFolderChat(c) ? row('project', 'book', projectName(project), { title: 'Open the project', run: () => { location.hash = '#/p/' + project; } }) : null,
       agent ? row('folder', 'folder', name || 'Working folder', { sub: parent, title: `${path}\nClick to change the working folder`, run: chooseWorkspace }) : null,
       agent && w.git_branch ? row('branch', 'branch', w.git_branch, { title: 'Git branch' }) : null,
       agent ? row('instructions', 'note', 'Instructions', { right: own.length ? (own.length === 1 ? baseName(own[0]) : plural(own.length, 'file')) : 'Add',
@@ -376,7 +376,7 @@ function ChatView(S, $, host) {
     setTimeout(() => ta.focus(), 30);
   }
 
-  // --- status strip
+  // --- beside the user's name: whose model answers
 
   function activeProvider() {
     const id = current().model || '';
@@ -389,14 +389,10 @@ function ChatView(S, $, host) {
 
   function renderStatus() {
     const el = $('#sb-status');
-    const label = $('#status-text');
-    if (!el || !label) return;
+    if (!el) return;
     const provider = activeProvider();
-    const busy = !!S.busy;
-    el.classList.toggle('busy', busy);
-    label.innerHTML = '';
-    label.append(h('b', {}, busy ? 'Streaming' : 'Ready'), ' · ' + provider);
-    el.title = busy ? `Generating a reply with ${provider}` : `Ready · ${provider}`;
+    el.textContent = '· ' + provider;
+    el.title = S.busy ? `Generating a reply with ${provider}` : `Ready · ${provider}`;
   }
 
   function renderHeader() {
@@ -627,6 +623,7 @@ function ChatView(S, $, host) {
 
   function renderTool(p) {
     if (p.name === 'Memory') return renderMemoryTool(p);
+    if (p.name === 'AskUser' && !p.is_error) return renderAsked(p);
     if (p.name === 'Planner' && ['add', 'update', 'delete', 'restore'].includes((p.input || {}).action)) return renderPlannerTool(p);
     const running = p.result == null && S.busy;
     const size = editSize(p);
@@ -697,6 +694,52 @@ function ChatView(S, $, host) {
         p.scope ? button('btn', `Always allow ${toolLabel(p.scope)}`, 'a', 'allowed', 'Don\'t ask for this again in this chat, until Noesys restarts') : null,
         button('btn', 'Deny', 'n', 'denied'),
         fb));
+  }
+
+  /// A question of the model that waits for an answer.
+  function renderQuestion(p) {
+    const own = h('input', {
+      placeholder: p.options.length ? 'Or write your own answer…' : 'Your answer…',
+      value: p.feedback || '',
+      'aria-label': 'Your own answer',
+      'data-perm': p.id,
+      oninput: (e) => { p.feedback = e.target.value; },
+      onkeydown: (e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); said(); } },
+    });
+    const answer = async (text) => {
+      if (p.sending) return;
+      p.sending = true;
+      scheduleRender(true);
+      try {
+        await api('/api/approvals/' + p.id, { method: 'POST', body: text ? { answer: 'said', feedback: text } : { answer: 'n' } });
+        p.state = 'allowed';
+      } catch (e) { toast(e.message, true); }
+      p.sending = false;
+      scheduleRender(true);
+    };
+    const said = () => { const all = [...p.picked, own.value.trim()].filter(Boolean); if (all.length) answer(all.join(', ')); };
+    const pick = (label) => {
+      if (!p.multiple) { answer(label); return; }
+      p.picked = p.picked.includes(label) ? p.picked.filter((x) => x !== label) : [...p.picked, label];
+      scheduleRender(true);
+    };
+    return h('div', { class: 'perm ask', role: 'group', 'aria-label': p.question },
+      h('div', { class: 'q' }, p.question),
+      h('div', { class: 'ask-list' }, p.options.map((o) => {
+        const on = p.picked.includes(o.label);
+        return h('button', { type: 'button', class: 'ask-opt' + (on ? ' on' : ''), disabled: !!p.sending, 'aria-pressed': p.multiple ? String(on) : null, onclick: () => pick(o.label) },
+          h('b', {}, o.label), o.description ? h('span', {}, o.description) : null);
+      })),
+      h('div', { class: 'row' }, own,
+        h('button', { class: 'btn primary', disabled: !!p.sending, onclick: said }, 'Answer'),
+        h('button', { class: 'btn', disabled: !!p.sending, title: 'Let Noesys decide', onclick: () => answer('') }, 'Skip')));
+  }
+
+  /// What was asked, and what the user said.
+  function renderAsked(p) {
+    if (p.result == null) return h('div', { class: 'asked', hidden: true }); // the card above shows it
+    const said = /^The user answered: ([\s\S]*)/.exec(str(p.result));
+    return h('div', { class: 'asked' }, h('span', {}, str((p.input || {}).question)), h('b', {}, said ? said[1] : 'Skipped'));
   }
 
   /// The files a reply changed, with Revert and Undo.
@@ -862,7 +905,7 @@ function ChatView(S, $, host) {
       const was = made.get(part);
       const el = !was ? make() : was.look === look ? was.el : update(was.el);
       made.set(part, { look, el });
-      const step = part.type === 'thinking' || part.type === 'tool' && !['Agent', 'Memory', 'Planner'].includes(part.name);
+      const step = part.type === 'thinking' || part.type === 'tool' && !['Agent', 'Memory', 'Planner', 'AskUser'].includes(part.name);
       if (step) { steps.push({ part, el }); return; }
       fold();
       out.push(el);
@@ -892,6 +935,7 @@ function ChatView(S, $, host) {
           return d;
         }, (d) => { d.lastChild.textContent = p.text; return d; });
       } else if (p.type === 'tool') add(p, [S.busy, p.result == null, p.is_error, (p.sub || []).length].join(), () => renderTool(p));
+      else if (p.type === 'question') { if (p.state === 'pending') add(p, p.picked.join() + !!p.sending, () => renderQuestion(p)); } // then the step shows it
       else if (p.type === 'permission' && p.state === 'allowed') continue; // the step itself shows it
       else if (p.type === 'permission') add(p, p.state + !!p.sending, () => renderPermission(p));
       else if (p.type === 'notice') add(p, '', () => h('div', { class: 'notice', style: 'text-align:left;margin:6px 0' }, p.text));
@@ -902,7 +946,8 @@ function ChatView(S, $, host) {
     fold(streaming);
     if (climbing && item.climb.checking) climb();
     const lastPart = item.parts[item.parts.length - 1];
-    if (streaming && !folded && (!lastPart || (lastPart.type !== 'text' && lastPart.type !== 'image_pending'))) add('typing', '', () => h('div', { class: 'typing' }, h('i'), h('i'), h('i')));
+    const waits = item.parts.some((p) => p.type === 'question' && p.state === 'pending');
+    if (streaming && !folded && !waits && (!lastPart || (lastPart.type !== 'text' && lastPart.type !== 'image_pending'))) add('typing', '', () => h('div', { class: 'typing' }, h('i'), h('i'), h('i')));
     if (!streaming) {
       if (item.climb && !item.climb.model) climb();
       for (const c of item.changes || []) out.push(...[renderChanges(c, item), c.proof && !quietProof(c) && renderProof(c)].filter(Boolean));
@@ -1229,7 +1274,7 @@ function ChatView(S, $, host) {
       case 'restart': {
         // The model starts this step over: drop what it had written of it.
         let k = parts.length;
-        while (k && !['tool', 'permission'].includes(parts[k - 1].type)) k--;
+        while (k && !['tool', 'permission', 'question'].includes(parts[k - 1].type)) k--;
         parts.splice(k, parts.length, ...parts.slice(k).filter((p) => p.type !== 'text' && p.type !== 'thinking'));
         break;
       }
@@ -1251,9 +1296,12 @@ function ChatView(S, $, host) {
       case 'permission':
         parts.push({ type: 'permission', id: ev.id, tool: ev.tool, summary: ev.summary, detail: ev.detail, note: ev.note, scope: ev.scope, state: 'pending' });
         break;
+      case 'question':
+        parts.push({ type: 'question', id: ev.id, question: ev.question, options: ev.options, multiple: ev.multiple, picked: [], state: 'pending' });
+        break;
       case 'permission_resolved': {
         // Answered here, in another tab, or it timed out / the turn was stopped.
-        const pm = parts.find((x) => x.type === 'permission' && x.id === ev.id);
+        const pm = parts.find((x) => ['permission', 'question'].includes(x.type) && x.id === ev.id);
         if (pm) pm.state = ev.allowed ? 'allowed' : 'denied';
         break;
       }

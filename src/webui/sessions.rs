@@ -412,6 +412,10 @@ impl Now {
                 self.asks.push((of("id").into(), wants(of("tool"), of("summary"), &cwd)));
                 return true;
             }
+            "question" => {
+                self.asks.push((of("id").into(), "Has a question".into()));
+                return true;
+            }
             "permission_resolved" => {
                 self.asks.retain(|(id, _)| id != of("id"));
                 return true;
@@ -859,6 +863,14 @@ pub fn changed(chat: &ChatHandle, was_in: Option<&str>) {
         room.seats[i].meta = meta;
         room.tell();
     }
+}
+
+/// Is the chat a session of its project?
+pub fn seated(chat: &str, project: &str) -> bool {
+    let store = store();
+    load_if_any(&store, project);
+    let seated = seat_of(&mut rooms(), chat).is_some();
+    seated
 }
 
 /// The chat was deleted, which belonged to this project. What the board says of it goes too.

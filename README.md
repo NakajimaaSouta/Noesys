@@ -44,7 +44,7 @@ Noesys shows its window with Microsoft's WebView2 Runtime. Windows 11 already ha
 
 On Linux, Noesys opens in your browser and keeps running when you close the tab. To end it, click your name at the bottom left and choose **Quit Noesys**.
 
-Three things exist only on Windows so far: a window of its own, the folder picker (on Linux you type the path) and the planner's reminders.
+Three things exist only on Windows so far: a window of its own, the folder picker (on Linux you type the path) and the schedule's reminders.
 
 ### Updates
 
@@ -81,12 +81,15 @@ The switch at the top of the sidebar divides Noesys in two. Each side has its ow
 - **Chat** is for conversations. It can't touch your files or run commands.
 - **Code** is the agent that works in your folder.
 
-The switch brings you back to the chat you had open on the other side. The search finds chats on both, and **Move to Code** or **Move to Chat** in a chat's ⋯ menu gives it to the other side. In the Windows app, Ctrl+1 and Ctrl+2 switch too. Projects and the planner are shared.
+The switch brings you back to the chat you had open on the other side. The search finds chats on both, and **Move to Code** or **Move to Chat** in a chat's ⋯ menu gives it to the other side. In the Windows app, Ctrl+1 and Ctrl+2 switch too. Projects and the schedule are shared.
 
 In **Code**, each step is a line you can open, and edits are shown as a diff. Longer jobs get a task list, and pieces of the work can go to [agents](#agents).
 
 - Write while a reply is running: the agent reads it before its next step. Esc stops the reply.
 - If Noesys is closed or the computer stops in the middle of a reply, the chat still has everything up to the last step, and you can tell the agent to go on.
+- Every folder is a project. The sidebar lists its chats below it: **+** starts another one there, and its ⋯ menu leads to the project's page and to [several sessions at once](#several-sessions-at-once). The card above switches to another project or opens a new folder. New chats stay in the folder you are in.
+- When a decision is yours, the agent asks with answers to click. You can also write your own, or **Skip** and let it decide.
+- Deleted projects go to the trash with their chats. **Projects → Trash** restores them or deletes them for good. Your files in the folder are never touched.
 - Type `@` in the message box to name a file or folder of your project. The agent looks at it first.
 - After every edit, Noesys checks JSON, TOML, JavaScript and Python files for syntax errors and tells the model at once when it broke one. JavaScript needs Node, Python needs Python.
 - Servers, watchers and long builds can run in the background while the agent works on. A command that takes longer than expected goes on there, too, instead of being stopped. The side panel lists them, with their output and a **Stop**. They run on after the reply, and end when you delete the chat or close Noesys.
@@ -98,7 +101,7 @@ In **Code**, each step is a line you can open, and edits are shown as a diff. Lo
 
 ### Several sessions at once
 
-One project, up to six chats that work on it at the same time: one on the user interface, one on the server, one that only tests. Open a project and choose **Multi-session workspace**.
+One project, up to six chats that work on it at the same time: one on the user interface, one on the server, one that only tests. In **Code**, open the ⋯ menu of a folder in the sidebar and choose **Multi-session workspace**. It is on the project's page, too.
 
 <p align="center"><img src="assets/sessions.png" width="900" alt="Three sessions of one project side by side: Main has a plan, Frontend is writing, Backend is done. The dock below also shows Testing, which waits for permission, and Research. The side panel lists what each session did."></p>
 
@@ -213,15 +216,17 @@ Without tests, and for questions, the first model's answer stands. If a project'
 
 Noesys knows the list prices of Claude models, and models on your own computer are free. For other models, enter the price yourself: calls without a known price are not in the total and don't count towards the limit.
 
-### Planner
+### Schedule
 
 Tasks and events that you and the model can both edit, as a day, a list, a board or a calendar. Ask in any chat: *what's on tomorrow?* or *add a task to pay the rent by Friday*.
 
-On Windows, a notification comes 15 minutes before something with a time, and one at 9:00 about the day, as long as Noesys is open. The model only sees what it looks up. You can make the planner read-only for it, or turn it off, in **Settings → Personalization**. Events can't repeat yet.
+On Windows, a notification comes 15 minutes before something with a time, and one at 9:00 about the day, as long as Noesys is open. The model only sees what it looks up. You can make the schedule read-only for it, or turn it off, in **Settings → Personalization**.
+
+Tasks and events can repeat: every day, Monday to Friday, every week, every 2 weeks, every month or every year, with an end if you like. A task that is done goes to its next date. Click a day of a repeating event to skip only that day; every other change counts for all its days.
 
 ### And also
 
-- **Projects:** chats that share instructions, files and a folder, and can [work at the same time](#several-sessions-at-once).
+- **Projects:** chats that share instructions, files and a folder. In Code each folder is one by itself. Its chats can [work at the same time](#several-sessions-at-once).
 - **Memory:** say *remember that…* and Noesys knows it in every chat. You can see, change and delete all of it in **Settings → Personalization**.
 - **Skills:** instructions for one kind of task, in a `SKILL.md`. Type `/` to run one. Noesys also loads the skills in `~/.claude/skills`, and those in a project's `.noesys/skills` or `.claude/skills`.
 - **MCP servers:** local ones (stdio) and remote ones (Streamable HTTP). **Settings → MCP** also takes the `mcpServers` JSON you would paste into Claude Desktop or Cursor.
@@ -356,7 +361,8 @@ Requests are marked for prompt caching, so long chats pay the lower cache price 
 | PortScan, WebAudit | look for open ports and simple security problems; only for systems you may test | yes |
 | MCP tools | whatever the server offers | yes, unless marked read-only |
 | Agent | hands a piece of the work to an agent | no, but its tools do |
-| TodoWrite, Memory, Planner, Skill | the task list, memories, planner and skills | no |
+| AskUser | a question to you, with answers to choose from | no |
+| TodoWrite, Memory, Planner, Skill | the task list, memories, schedule and skills | no |
 | Sessions | what the other [sessions](#several-sessions-at-once) of a project do, and notes to them; it can't give them tasks | no |
 
 Rules in the settings file change that. `allow` skips the question; `deny` always blocks, also with *Never ask*.
@@ -377,7 +383,7 @@ Everything is in `~/.noesys`. The environment variable `NOESYS_HOME` moves it so
 | `webui.toml` | connections and models from the app, with API keys as plain text |
 | `webui/` | chats, images, projects and the app's settings |
 | `sessions/` | conversations in the terminal |
-| `planner/`, `memory.json`, `skills/`, `mcp.json` | planner, memories, skills and MCP servers |
+| `planner/`, `memory.json`, `skills/`, `mcp.json` | schedule, memories, skills and MCP servers |
 | `usage/` | what each model call cost, without any text from your chats |
 | `changes/`, `checkpoints/` | copies of files for Review and Revert |
 | `backups/` | your data as it was before you restored a backup |

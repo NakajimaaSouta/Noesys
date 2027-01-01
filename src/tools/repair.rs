@@ -10,7 +10,7 @@ use crate::types::ToolSpec;
 use serde_json::{json, Map, Number, Value};
 
 /// What other agents call these tools; models learn from their transcripts.
-const NAMES: [(&str, &[&str]); 10] = [
+const NAMES: [(&str, &[&str]); 11] = [
     ("Read", &["readfile", "openfile", "viewfile", "view", "cat"]),
     ("Write", &["writefile", "writetofile", "createfile"]),
     ("Edit", &["editfile", "strreplace", "replaceinfile", "replace", "searchreplace"]),
@@ -21,10 +21,11 @@ const NAMES: [(&str, &[&str]); 10] = [
     ("BashOutput", &["shelloutput", "commandoutput", "taskoutput", "getterminaloutput", "commandstatus", "killshell", "killbash", "killterminal", "killcommand", "taskstop"]),
     ("TodoWrite", &["writetodos", "updatetodos", "todo"]),
     ("WebFetch", &["fetch", "fetchurl"]),
+    ("AskUser", &["askuserquestion", "askquestion", "askfollowupquestion", "question", "ask"]),
 ];
 
 /// What they call the arguments: the tools, the argument, the other names.
-const ARGUMENTS: [(&[&str], &str, &[&str]); 14] = [
+const ARGUMENTS: [(&[&str], &str, &[&str]); 16] = [
     (&["Read", "Write", "Edit", "GenerateImage"], "file_path", &["path", "file", "filename", "absolutepath", "targetfile"]),
     (&["Write"], "content", &["contents", "text", "filetext", "code"]),
     (&["Edit"], "old_string", &["oldstr", "old", "oldtext", "search", "find"]),
@@ -39,6 +40,8 @@ const ARGUMENTS: [(&[&str], &str, &[&str]); 14] = [
     (&["BashOutput"], "wait_ms", &["timeout", "timeoutms", "wait"]),
     (&["WebFetch", "WebAudit"], "url", &["uri", "link"]),
     (&["WebSearch"], "query", &["q", "searchquery", "search"]),
+    (&["AskUser"], "options", &["choices", "answers", "suggestions"]),
+    (&["AskUser"], "multiple", &["multiselect", "allowmultiple"]),
 ];
 
 /// "old_str", "oldStr" and "old-str" are the same name.

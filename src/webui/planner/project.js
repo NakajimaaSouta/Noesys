@@ -17,8 +17,10 @@ function plProjectCard(p) {
 }
 
 function drawProject(el) {
-  const all = PL.items.filter((i) => i.project === PL.project);
-  const today = plToday(), done = all.filter((i) => i.kind === 'task' && i.status === 'done').length;
+  const today = plToday();
+  // Of what repeats, the next one.
+  const all = PL.items.filter((i) => i.project === PL.project).flatMap((i) => (plRepeats(i) ? plOccurrences(i, today, '9999-12-31', 1) : [i]));
+  const done = all.filter((i) => i.kind === 'task' && i.status === 'done').length;
   const open = all.filter((i) => (i.kind === 'task' ? i.status !== 'done' : plLastDay(i) >= today)).sort(plOrder);
   const shown = PL.allRows ? open : open.slice(0, PL_PROJECT_ROWS);
   const planner = () => {
@@ -34,5 +36,5 @@ function drawProject(el) {
   h('div', { class: 'pn-pfoot' },
     open.length > shown.length ? h('button', { type: 'button', class: 'pill-btn', 'data-key': 'all', onclick: () => { PL.allRows = true; drawPlanner(); } }, `Show all ${open.length}`) : null,
     h('span', { class: 'pn-dim' }, done ? `${done} done` : open.length ? '' : 'No tasks yet'), h('span', { class: 'spacer' }),
-    known && all.length ? h('button', { type: 'button', class: 'pill-btn', 'data-key': 'planner', onclick: planner }, 'Open in Planner') : null));
+    known && all.length ? h('button', { type: 'button', class: 'pill-btn', 'data-key': 'planner', onclick: planner }, 'Open in Schedule') : null));
 }

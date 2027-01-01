@@ -48,7 +48,7 @@ function drawCalendar(el) {
   PL.month ||= today.slice(0, 7);
   const month = PL.month;
   const go = (m) => { PL.month = m; PL.day = null; drawPlanner(); };
-  const weeks = plWeeks(month), items = plMatching().filter((i) => i.when);
+  const weeks = plWeeks(month), items = plMatching(plExpand(PL.items, weeks[0][0], weeks.at(-1)[6])).filter((i) => i.when);
   // Tab reaches one day; the arrow keys go on from there.
   const tabbed = PL.day && PL.day.startsWith(month) ? PL.day : today.startsWith(month) ? today : month + '-01';
   el.append(h('div', { class: 'pn-calhead' },
@@ -117,9 +117,9 @@ function plBar({ i, from, to, lane }, days) {
   const task = i.kind === 'task', time = timeOf(i.when), before = dayOf(i.when) < days[0], after = plLastDay(i) > days[6];
   const what = task ? `Task${i.status === 'done' ? ', done' : plOverdue(i) ? ', overdue' : ''}` : 'Event';
   const when = plWhen(i.when) + (i.end && i.end !== i.when ? '–' + (dayOf(i.end) === dayOf(i.when) ? timeOf(i.end) : plWhen(i.end)) : '');
-  return h('button', { type: 'button', draggable: 'true', style: `grid-column:${from + 1}/${to + 2};grid-row:${lane + 2}`, 'data-id': i.id, 'data-key': `o${i.id}.${days[0]}`,
+  return h('button', { type: 'button', draggable: String(!plRepeats(i)), style: `grid-column:${from + 1}/${to + 2};grid-row:${lane + 2}`, 'data-id': i.id, 'data-key': `o${i.id}.${days[0]}` + (plRepeats(i) ? dayOf(i.when) : ''),
     class: `pn-bar2 k-${i.kind}` + (i.status === 'done' ? ' done' : '') + (plOverdue(i) ? ' late' : '') + (before ? ' before' : '') + (after ? ' after' : '') + (PL.open === i.id ? ' on' : ''),
-    title: `${i.title}\n${when}`, 'aria-label': `${what}: ${i.title}, ${when}`, onclick: () => plOpen(i.id) },
+    title: `${i.title}\n${when}${i.repeat ? '\n' + plRepeatText(i) : ''}`, 'aria-label': `${what}: ${i.title}, ${when}${i.repeat ? ', ' + plRepeatText(i) : ''}`, onclick: () => plOpen(i.id, dayOf(i.when)) },
   task ? h('span', { class: 'pn-dot p-' + i.priority }) : null, time && !before ? h('span', { class: 'pn-bartime' }, time) : null, h('span', { class: 'pn-title pn-cut' }, i.title));
 }
 
@@ -151,7 +151,7 @@ const plSmall = () => PL.body.clientWidth <= 620;
 /// Everything of a day that has more than there is room for.
 function plDayList(anchor, day, items) {
   const box = h('div', { class: 'menu pn-pop', role: 'menu', 'aria-label': plDayName(day) }, h('div', { class: 'menu-label' }, plDayName(day)),
-    h('div', { class: 'pn-list' }, items.map((i) => h('button', { type: 'button', class: 'mi' + (i.status === 'done' ? ' done' : ''), role: 'menuitem', onclick: () => { closeMenu(); plOpen(i.id); } },
+    h('div', { class: 'pn-list' }, items.map((i) => h('button', { type: 'button', class: 'mi' + (i.status === 'done' ? ' done' : ''), role: 'menuitem', onclick: () => { closeMenu(); plOpen(i.id, dayOf(i.when)); } },
       h('span', { class: i.kind === 'task' ? 'pn-dot p-' + i.priority : 'pn-dot event' }), h('span', { class: 'pn-title pn-cut' }, i.title),
       h('span', { class: 'pn-dim' }, i.kind === 'event' ? plHours(i, day) : timeOf(i.when))))),
     h('div', { class: 'sep' }), h('button', { type: 'button', class: 'mi', role: 'menuitem', onclick: () => { closeMenu(); plNewOn(day); } }, h('span', { class: 'pn-plus', html: ICON.plus }), h('span', { class: 'pn-title' }, 'Add a task')));

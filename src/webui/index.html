@@ -32,34 +32,20 @@
     <div id="ws-card" class="ws-card"></div>
     <nav id="chat-list" aria-label="Chats"></nav>
     <div class="sb-nav sb-low">
-      <label class="search">
-        <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="m20 20-4.3-4.3"/></svg>
-        <input id="search" type="search" placeholder="Search" autocomplete="off" aria-label="Search chats">
-        <kbd class="search-kbd">Ctrl+K</kbd>
-      </label>
       <a id="nav-projects" class="sb-item" href="#/projects">
-        <svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+        <svg viewBox="0 0 24 24"><path d="M7 3.5h10M5 7h14M4.6 10.5h14.8a1 1 0 0 1 1 1.1l-.8 7a2 2 0 0 1-2 1.9H6.4a2 2 0 0 1-2-1.9l-.8-7a1 1 0 0 1 1-1.1z"/></svg>
         <span class="lbl">Projects</span><kbd>Ctrl+Shift+P</kbd>
       </a>
       <a id="nav-planner" class="sb-item" href="#/planner">
         <svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="15" rx="2"/><path d="M4 10h16M8 3v4M16 3v4"/></svg>
-        <span class="lbl">Planner</span>
+        <span class="lbl">Schedule</span>
       </a>
-    </div>
-    <div id="sb-status" class="sb-status" role="status" aria-live="polite">
-      <span class="status-dot" id="status-dot"></span>
-      <span class="status-text" id="status-text"></span>
-    </div>
-    <div class="sb-bottom">
-      <button id="user-btn" class="sb-item user-btn" aria-label="Account menu"></button>
-      <button id="theme-btn" class="icon-btn" title="Theme" aria-label="Switch theme">
-        <svg class="ico-dark" viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z"/></svg>
-        <svg class="ico-oled" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor" stroke="none"/></svg>
-        <svg class="ico-light" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.4" fill="currentColor" stroke="none"/><path d="M12 2.5V5M12 19v2.5M2.5 12H5M19 12h2.5M5.3 5.3l1.8 1.8M16.9 16.9l1.8 1.8M5.3 18.7l1.8-1.8M16.9 7.1l1.8-1.8"/></svg>
-      </button>
-      <button id="settings-btn" class="icon-btn" title="Settings" aria-label="Settings">
-        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1 7 17M17 7l2.1-2.1"/></svg>
-      </button>
+      <label class="search">
+        <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m20.5 20.5-4.9-4.9"/></svg>
+        <input id="search" type="search" placeholder="Search" autocomplete="off" aria-label="Search chats">
+        <kbd class="search-kbd">Ctrl+K</kbd>
+      </label>
+      <button type="button" id="user-btn" class="sb-item user-btn" aria-haspopup="menu"></button>
     </div>
   </aside>
   <div id="scrim"></div>

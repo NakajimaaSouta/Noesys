@@ -1,7 +1,9 @@
 // The panel with everything about one task or event. It saves each change by itself;
 // only something new waits for its Add button.
 
-function plOpen(id) {
+/// `day`: the one that was clicked, of an event that repeats.
+function plOpen(id, day = '') {
+  PL.at = day;
   if (PL.open !== id) { PL.notesOpen = false; plPanel().scrollTop = 0; }
   PL.open = id;
   drawPlanner();
@@ -12,7 +14,7 @@ function plOpen(id) {
 function plNew(v = {}) {
   const shown = PL.month === plToday().slice(0, 7) ? plToday() : PL.month + '-01'; // so that it shows in the calendar
   const preset = PL.tab === 'today' ? { when: plToday() } : PL.tab === 'calendar' ? { ...plPreset(), when: shown } : PL.tab === 'project' ? { project: PL.project } : PL.tab === 'trash' ? {} : plPreset();
-  PL.draft = { id: 'new', kind: 'task', title: '', notes: '', when: null, start: null, end: null, status: 'todo', priority: 'none', tags: [], project: '', subtasks: [], comments: [], ...preset, ...v };
+  PL.draft = { id: 'new', kind: 'task', title: '', notes: '', when: null, start: null, end: null, repeat: null, until: null, skip: [], status: 'todo', priority: 'none', tags: [], project: '', subtasks: [], comments: [], ...preset, ...v };
   for (const k of ['title.new', 'notes.new']) delete PL.typed[k];
   plOpen('new');
   plPanel().querySelector('.pn-dtitle').focus();
@@ -64,15 +66,15 @@ function drawDetail() {
 
   const prop = (key, label) => [h('div', { class: 'pn-plabel' }, label || PL_PROPS[key].label), h('div', { class: 'pn-pval' }, plValue(i, key, 'd', label))];
   const props = h('div', { class: 'pn-props' }, (task
-    ? [prop('status'), prop('priority'), prop('when'), prop('start'), prop('project'), prop('tags'), prop('kind')]
-    : [prop('when', 'Starts'), prop('end'), prop('project'), prop('tags'), prop('kind')]).flat());
+    ? [prop('status'), prop('priority'), prop('when'), prop('start'), prop('repeat'), i.repeat ? prop('until') : [], prop('project'), prop('tags'), prop('kind')]
+    : [prop('when', 'Starts'), prop('end'), prop('repeat'), i.repeat ? prop('until') : [], prop('project'), prop('tags'), prop('kind')]).flat());
 
   el.replaceChildren(
     h('div', { class: 'pn-dhead' },
       h('span', { class: 'pn-dim' }, isNew ? (task ? 'New task' : 'New event') : task ? 'Task' : 'Event'), h('span', { class: 'spacer' }),
       isNew ? null : h('button', { type: 'button', class: 'icon-btn sm', html: ICON.trash, title: 'Delete', 'aria-label': 'Delete', onclick: () => plDelete(i) }),
       h('button', { type: 'button', class: 'icon-btn sm', html: ICON.x, title: 'Close (Esc)', 'aria-label': 'Close', onclick: plClose })),
-    title, props, plNotes(i),
+    title, props, isNew || !plRepeats(i) ? '' : plSkips(i), plNotes(i),
     ...(isNew ? [h('div', { class: 'pn-dadd' }, h('button', { type: 'button', class: 'btn', onclick: plClose }, 'Cancel'), h('button', { type: 'button', class: 'btn primary', 'data-key': 'add', onclick: plAdd }, 'Add'))]
       : [task || i.subtasks.length ? plSubtasks(i) : '', plComments(i),
         h('p', { class: 'pn-made' }, `Added ${relTime(i.created)}${i.source === 'noesys' ? ' by Noesys' : ''} · Edited ${relTime(i.updated)}`)]));
@@ -83,7 +85,7 @@ async function plAdd() {
   const d = PL.draft;
   if (!d || plAddingNew) return;
   const typed = (key, old) => (PL.typed[key] ?? old).trim();
-  const v = { kind: d.kind, title: typed('title.new', d.title), notes: typed('notes.new', d.notes), when: d.when || '', project: d.project, tags: d.tags };
+  const v = { repeat: d.repeat || 'none', until: d.until || '', kind: d.kind, title: typed('title.new', d.title), notes: typed('notes.new', d.notes), when: d.when || '', project: d.project, tags: d.tags };
   Object.assign(v, d.kind === 'event' ? { end: d.end || '' } : { start: d.start || '', status: d.status, priority: d.priority });
   if (!v.title) { toast('Give it a title', true); plPanel().querySelector('.pn-dtitle').focus(); return; }
   plAddingNew = true;
@@ -93,6 +95,16 @@ async function plAdd() {
   for (const k of ['title.new', 'notes.new']) { clearTimeout(PL.timers[k]); delete PL.typed[k]; }
   PL.draft = null;
   plOpen(item.id); // to go on with subtasks and comments
+}
+
+/// Leave the clicked day out of a repeating event, and put days back.
+function plSkips(i) {
+  const on = PL.at && plOccurrences(i, PL.at, PL.at).some((x) => dayOf(x.when) === PL.at);
+  if (!on && !i.skip?.length) return '';
+  return h('div', { class: 'pn-skips' },
+    on ? h('button', { type: 'button', class: 'pill-btn', 'data-key': 'skip', title: 'Leave out only this day. Other changes here count for all days.', onclick: () => plSet(i, { skip: [PL.at] }) }, `Skip ${plDayName(PL.at)}`) : null,
+    (i.skip || []).map((d) => h('button', { type: 'button', class: 'pill-btn', 'data-key': 'unskip.' + d, title: 'Put this day back', 'aria-label': 'Put back ' + plDayName(d), onclick: () => plSet(i, { unskip: [d] }) },
+      h('s', {}, plDayName(d)), h('span', { html: ICON.undo }))));
 }
 
 const plPart = (title, ...kids) => h('section', { class: 'pn-part' }, h('h3', {}, title), ...kids);

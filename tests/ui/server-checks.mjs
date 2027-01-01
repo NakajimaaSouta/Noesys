@@ -1331,11 +1331,12 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   async 'Climb: good work stays with the cheap model'({ api, ws }) {
     const cwd = climbProject(ws, 'climb-cheap');
     const id = await api.chat({ model: 'climb', cwd, permission_mode: 'bypass' });
-    const events = await api.turn(id, by(steps([...FIX, RUN], 'Fixed.'), 'not me'));
+    const events = await api.turn(id, by(steps([['AskUser', { question: 'Really?', options: ['Yes', 'No'] }], ...FIX, RUN], 'Fixed.'), 'not me'));
+    match(events.find((e) => e.type === 'tool_result' && e.name === 'AskUser').content, /Nobody answers questions during Climb/);
     ok(!events.some((e) => e.type === 'climb_check'), 'it had run the tests itself');
     const [{ attempts, saved }] = await climbs(api, id);
     deepEqual(attempts.map((a) => [a.model, a.ended]), [['mock/m1', 'passed']]);
-    deepEqual([attempts[0].cost, saved].map((n) => Math.round(n * 1e6)), [80, 720]);
+    deepEqual([attempts[0].cost, saved].map((n) => Math.round(n * 1e6)), [100, 900]);
   },
 
   async 'Climb: no model passes, an error, and a chat'({ api, ws }) {
@@ -1936,6 +1937,8 @@ export const damageChecks = {
     equal((await api.call('/api/planner/tags/Herbs', 'DELETE')).value.tags.some((t) => t.name === 'Herbs'), false);
 
     await api.call('/api/projects/' + p.id, 'DELETE');
+    const binned = (await api.call('/api/projects-trash')).value.find((t) => t.project === p.id || t.id.startsWith(p.id));
+    await api.call('/api/projects-trash/' + binned.id, 'DELETE');
     deepEqual([(await found(pid)).project, (await found(pid)).tags], ['', []], 'the task stays, without its project');
   },
 
@@ -1969,6 +1972,102 @@ export const damageChecks = {
     } finally {
       await Promise.all(both.map((b) => b.stop()));
     }
+  },
+
+  async 'Code chats belong to the project of their folder, also those from before'({ exe, env, home, ws, root }) {
+    const own = path.join(root, 'folders-home'), [a, b, c] = ['proj-a', 'proj-b', 'x/proj-a'].map((n) => path.join(root, 'folders', n));
+    for (const d of [own, a, b, c]) fs.mkdirSync(d, { recursive: true });
+    fs.copyFileSync(path.join(home, 'config.toml'), path.join(own, 'config.toml'));
+    const start = await anotherNoesys({ exe, env, home: own, ws });
+    let { other, stop } = await start();
+    const call = async (...x) => { const r = await other.call(...x); equal(r.status, 200, JSON.stringify(r.value)); return r.value; };
+    const make = (body) => call('/api/chats', 'POST', { model: 'mock/m1', mode: 'agent', ...body });
+    const edit = (x, body) => call('/api/chats/' + x.id, 'PATCH', body);
+    try {
+      const mine = await call('/api/projects', 'POST', { name: 'Mine', cwd: b }), loose = await call('/api/projects', 'POST', { name: 'Loose' });
+      const [one, two, set, far, talk, kept] = [await make({ cwd: a }), await make({ cwd: a + path.sep }), await make({ cwd: b }), await make({ cwd: c }), await make({ cwd: a, mode: 'chat' }), await make({ cwd: a, project: loose.id })];
+      ok(one.project && one.project === two.project, 'one folder, one project');
+      deepEqual([set.project, kept.project, talk.project], [mine.id, loose.id, undefined], 'what the user set up counts');
+      deepEqual((await call('/api/projects')).map((p) => p.name).sort(), ['Loose', 'Mine', 'proj-a', 'proj-a (x)']);
+      deepEqual([(await edit(two, { cwd: b })).project, (await edit(kept, { cwd: b })).project, (await edit(talk, { mode: 'agent' })).project], [mine.id, loose.id, one.project]);
+      // A session stays with the others when it works elsewhere.
+      await call(`/api/projects/${one.project}/sessions`, 'POST', { chat: one.id });
+      equal((await edit(one, { cwd: b })).project, one.project);
+      // A project from the archive comes back with its folder.
+      await call('/api/projects/' + far.project, 'PATCH', { archived: true });
+      equal((await make({ cwd: c })).project, far.project);
+      ok((await call('/api/projects')).some((p) => p.id === far.project));
+      // From before: no project in the file.
+      await stop();
+      const file = path.join(own, 'webui/chats', set.id + '.json'), was = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const talked = path.join(own, 'webui/chats', far.id + '.json');
+      fs.writeFileSync(file, JSON.stringify({ ...was, project: undefined, cwd: a }));
+      fs.writeFileSync(talked, JSON.stringify({ ...JSON.parse(fs.readFileSync(talked, 'utf8')), project: undefined, mode: 'chat' }));
+      ({ other, stop } = await start());
+      const now = await call('/api/chats');
+      deepEqual([set.id, far.id].map((id) => now.find((x) => x.id === id).project), [one.project, undefined]);
+      deepEqual({ ...JSON.parse(fs.readFileSync(file, 'utf8')), project: 0 }, { ...was, cwd: a, project: 0 }, 'nothing else changed');
+    } finally {
+      await stop();
+    }
+  },
+
+  async 'A deleted project goes to the trash with its chats, and comes back whole'({ api, home, ws }) {
+    const call = async (...x) => { const r = await api.call(...x); equal(r.status, 200, JSON.stringify(r.value)); return r.value; };
+    const cwd = path.join(ws, 'to-trash');
+    fs.mkdirSync(cwd);
+    fs.writeFileSync(path.join(cwd, 'mine.txt'), 'x');
+    const id = await api.chat({ cwd, permission_mode: 'bypass' }), { project } = (await call('/api/chats/' + id)).meta;
+    await api.turn(id, 'remember the trash');
+    await call(`/api/projects/${project}/files`, 'POST', { name: 'note.md', text: 'known' });
+    await call(`/api/projects/${project}/sessions`, 'POST', { chat: id });
+    const task = await call('/api/planner/items', 'POST', { title: 'In the trash project', project });
+    const file = path.join(home, 'webui/chats', id + '.json');
+    // A reply that runs is stopped, and what it did so far stays in the chat.
+    const running = api.turn(id, tool('Bash', { command: shell('Set-Content began 1; Start-Sleep 60', 'echo 1 > began; sleep 60') }));
+    await there(path.join(cwd, 'began'));
+    deepEqual(await call('/api/projects/' + project, 'DELETE'), { ok: true, chats: 1 });
+    await running;
+    await sleep(300);
+    deepEqual([fs.existsSync(file), (await api.call('/api/chats/' + id)).status, (await api.call('/api/projects/' + project)).status], [false, 404, 404]);
+    ok(!(await call('/api/chats?q=remember')).some((c) => c.id === id) && !(await call('/api/projects')).some((p) => p.id === project));
+    const mine = async () => (await call('/api/projects-trash')).filter((t) => t.cwd === cwd);
+    const [gone] = await mine();
+    deepEqual([gone.name, gone.chats, gone.files], ['to-trash', 1, 1]);
+    // Work in the folder goes on in a new project; the old one comes back beside it.
+    const next = await api.chat({ cwd });
+    ok((await call('/api/chats/' + next)).meta.project !== project);
+    await call('/api/projects-trash/' + gone.id, 'POST');
+    const back = await call('/api/projects/' + project);
+    deepEqual([back.chats.map((c) => c.id), back.project.files.map((f) => f.name), await mine()], [[id], ['note.md'], []]);
+    match(JSON.stringify(await call('/api/chats/' + id)), /remember the trash[\s\S]*Start-Sleep 60|remember the trash[\s\S]*sleep 60/);
+    ok(JSON.stringify(await call(`/api/projects/${project}/sessions`)).includes(id), 'the sessions are as they were');
+    equal((await call('/api/planner')).items.find((i) => i.id === task.id).project, project);
+    await api.turn(id, 'and it goes on');
+    // For good.
+    await call('/api/projects/' + project, 'DELETE');
+    const [last] = await mine();
+    await call('/api/projects-trash/' + last.id, 'DELETE');
+    equal((await api.call('/api/projects-trash/' + last.id, 'POST')).status, 404);
+    for (const bad of ['..', '%2e%2e%2fchats', 'x']) equal((await api.call('/api/projects-trash/' + encodeURIComponent(bad), 'DELETE')).status >= 400, true);
+    deepEqual([await mine(), fs.existsSync(path.join(cwd, 'mine.txt'))], [[], true]);
+    equal((await call('/api/planner')).items.find((i) => i.id === task.id).project, '', 'its tasks stay');
+    await call('/api/planner/items/' + task.id, 'DELETE');
+  },
+
+  async 'A question of the model waits for the answer, also in full access'({ api }) {
+    const q = { question: 'Which colour?', options: [{ label: 'Red', description: 'warm' }, 'Blue'] };
+    const ask = async (answer, settings) => {
+      const id = await api.chat({ permission_mode: 'bypass', ...settings });
+      return api.turn(id, tool('AskUser', q), async (e) => {
+        if (e.type !== 'question') return;
+        deepEqual([e.question, e.options, e.multiple], ['Which colour?', [{ label: 'Red', description: 'warm' }, { label: 'Blue', description: '' }], false]);
+        if (answer) await api.call('/api/approvals/' + e.id, 'POST', answer); else await api.call(`/api/chats/${id}/stop`, 'POST');
+      });
+    };
+    equal(result(await ask({ answer: 'said', feedback: 'Blue' })), 'The user answered: Blue');
+    match(result(await ask({ answer: 'n' }, { permission_mode: 'plan' })), /skipped the question/);
+    ok((await ask(null)).some((e) => e.type === 'permission_resolved'), 'Stop ends it');
   },
 
   async 'Planner: everything is there after a restart'({ exe, env, home, ws, root }) {

@@ -22,6 +22,7 @@ const PL = {
   month: '', // of the calendar: "2026-12"; '' until it is shown
   day: null, // the day of it that the keyboard is on
   open: null, // the id of what the panel shows, 'new' for PL.draft
+  at: '', // the day of a repeating event that was clicked
   draft: null, // something new that isn't added yet
   back: '', // the data-key of what the keyboard returns to when a new one is closed
   rename: null, // the id of the task whose name is edited in the table
@@ -76,6 +77,42 @@ function plLastDay(i) {
   return last > first && timeOf(i.end) === '00:00' ? plAfter(last, -1) : last;
 }
 
+// ---- repeating, by the same rules as src/planner/repeat.rs
+
+const PL_REPEAT = [['none', 'Does not repeat'], ['daily', 'Every day'], ['weekdays', 'Monday to Friday'], ['weekly', 'Every week'], ['biweekly', 'Every 2 weeks'], ['monthly', 'Every month'], ['yearly', 'Every year']];
+const plDaysApart = (a, b) => Math.round((plDate(b) - plDate(a)) / 864e5);
+
+/// Day `n` of what repeats, counted from `first`. The 31st of a month without one is its last day.
+function plNth(repeat, first, n) {
+  const step = { daily: 1, weekly: 7, biweekly: 14 }[repeat];
+  if (step) return plAfter(first, step * n);
+  const d = plDate(first);
+  if (repeat === 'weekdays') {
+    const monday = (d.getDay() + 6) % 7, at = monday + n;
+    return plAfter(first, Math.floor(at / 5) * 7 + at % 5 - monday);
+  }
+  const month = d.getMonth() + n * (repeat === 'yearly' ? 12 : 1);
+  return plDay(new Date(d.getFullYear(), month, Math.min(d.getDate(), new Date(d.getFullYear(), month + 1, 0).getDate())));
+}
+
+/// A repeating event as it is on each of its days that touch `from` to `to`.
+function plOccurrences(i, from, to, max = Infinity) {
+  const first = dayOf(i.when), long = i.end ? plDaysApart(first, dayOf(i.end)) : 0, out = [];
+  const apart = Math.max(0, plDaysApart(first, from) - long);
+  // At or a little before the first one that is looked for.
+  let n = Math.floor({ daily: apart, weekdays: Math.floor(apart / 7) * 5, weekly: apart / 7, biweekly: apart / 14, monthly: apart / 31, yearly: apart / 366 }[i.repeat]);
+  for (let day; out.length < max && (day = plNth(i.repeat, first, n)) <= to && !(i.until && day > i.until); n++) {
+    if (plAfter(day, long) < from || (i.skip || []).includes(day)) continue;
+    const when = day + i.when.slice(10);
+    out.push({ ...i, when, end: i.end ? plMoved(i.when, when, i.end) : null });
+  }
+  return out;
+}
+
+const plRepeats = (i) => i.kind === 'event' && !!i.repeat && !!i.when;
+/// The items, with each repeating event as what it is from `from` to `to`.
+const plExpand = (items, from, to) => items.flatMap((i) => (plRepeats(i) ? plOccurrences(i, from, to) : [i]));
+
 const plOverdue = (i) => i.kind === 'task' && i.status !== 'done' && !!i.when && (timeOf(i.when) ? i.when < plNow() : i.when < plToday());
 const plOnDay = (i, day) => !!i.when && (i.kind === 'task' ? dayOf(i.when) === day : dayOf(i.when) <= day && plLastDay(i) >= day);
 /// Dates, none last. (localeCompare would put any sign before the digits.)
@@ -127,7 +164,8 @@ const plSend = (path, { body, ...opts }) => plTurn(async () => {
 function plSet(i, body) {
   if (i.id !== 'new') return plSend('/' + i.id, { method: 'PATCH', body });
   const v = typeof body === 'function' ? body() : body;
-  for (const k of ['when', 'start', 'end']) if (v[k] === '') v[k] = null;
+  for (const k of ['when', 'start', 'end', 'until']) if (v[k] === '') v[k] = null;
+  if (v.repeat === 'none' || v.when === null) Object.assign(v, { repeat: null, until: null });
   Object.assign(PL.draft, v);
   drawPlanner();
   return Promise.resolve(true);
@@ -208,13 +246,13 @@ function plSorter({ key, down }) {
 
 /// The tasks and events that the search and the filters leave. Events have no status and
 /// no priority: a filter for one leaves none of them.
-function plMatching() {
+function plMatching(items = PL.items) {
   const f = plActive();
   const words = PL.query.toLowerCase().split(/\s+/).filter(Boolean).map((w) => w.replace(/^#/, ''));
   const text = (i) => [i.title, i.notes, ...i.tags, ...i.subtasks.map((s) => s.title), ...i.comments.map((c) => c.text)].join('\n').toLowerCase();
   const among = (list, v) => !list.length || list.includes(v);
   const ofTask = (list, i, v) => !list.length || (i.kind === 'task' && list.includes(v));
-  return PL.items.filter((i) => ofTask(f.status, i, i.status) && ofTask(f.priority, i, i.priority)
+  return items.filter((i) => ofTask(f.status, i, i.status) && ofTask(f.priority, i, i.priority)
     && among(f.project, plProjectOf(i) ? i.project : '') && (!f.tags.length || i.tags.some((t) => f.tags.includes(t)))
     && plDueIn(i, f) && (!words.length || words.every((w) => text(i).includes(w))));
 }

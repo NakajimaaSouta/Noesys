@@ -23,7 +23,7 @@ function drawBoard(el) {
       e.preventDefault();
       col.classList.remove('over');
       const i = plFind(e.dataTransfer.getData('application/x-noesys-task'));
-      if (i && i.status !== status) plSet(i, { status });
+      if (i && i.status !== status) plFinish(i, status);
     });
     return col;
   })));
@@ -36,7 +36,7 @@ function plCard(i) {
   h('button', { class: 'pn-open', 'data-key': `o${i.id}.`, onclick: () => plOpen(i.id) }, h('span', { class: 'pn-title' }, i.title)),
   h('button', { class: 'icon-btn sm', html: ICON.more, 'aria-label': 'Move ' + i.title, title: 'Move or delete', 'data-key': 'm' + i.id,
     onclick: (e) => menu(e.currentTarget, [{ heading: 'Move to' },
-      ...PL_STATUS.map(([status, label]) => ({ label, checked: i.status === status, run: () => { if (i.status !== status) plSet(i, { status }); } })),
+      ...PL_STATUS.map(([status, label]) => ({ label, checked: i.status === status, run: () => { if (i.status !== status) plFinish(i, status); } })),
       { sep: true }, { label: 'Delete', icon: ICON.trash, danger: true, run: () => plDelete(i) }]) }),
   meta.length ? h('div', { class: 'pn-meta' }, meta) : null);
   card.addEventListener('dragstart', (e) => { e.dataTransfer.setData('application/x-noesys-task', i.id); e.dataTransfer.effectAllowed = 'move'; card.classList.add('drag'); });

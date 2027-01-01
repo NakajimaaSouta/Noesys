@@ -47,6 +47,23 @@ pub struct Project {
 }
 
 impl Project {
+    fn new(now: i64) -> Self {
+        Project {
+            id: crate::providers::new_id("p"),
+            name: String::new(),
+            description: String::new(),
+            instructions: String::new(),
+            cwd: String::new(),
+            model: String::new(),
+            mode: String::new(),
+            created: now,
+            updated: now,
+            pinned: false,
+            archived: false,
+            files: Vec::new(),
+        }
+    }
+
     fn knowledge_chars(&self) -> usize {
         self.files.iter().map(|f| f.chars).sum()
     }
@@ -56,6 +73,8 @@ pub fn routes() -> axum::Router<Shared> {
     axum::Router::new()
         .route("/api/projects", get(list).post(create))
         .route("/api/projects/:id", get(view).patch(patch).delete(remove))
+        .route("/api/projects-trash", get(trash::list))
+        .route("/api/projects-trash/:id", post(trash::restore).delete(trash::forget))
         .route("/api/projects/:id/files", post(add_file).layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)))
         .route("/api/projects/:id/files/:name", get(read_file).delete(delete_file))
 }
@@ -102,14 +121,74 @@ fn all() -> Vec<Project> {
     rd.flatten().filter_map(|e| e.file_name().to_str().and_then(load)).collect()
 }
 
-/// (id, name) of every project.
+/// (id, name) of every project, the last changed first.
 pub fn names() -> Vec<(String, String)> {
-    all().into_iter().map(|p| (p.id, p.name)).collect()
+    let mut all = all();
+    all.sort_by_key(|p| std::cmp::Reverse(p.updated)); // a long list is cut
+    all.into_iter().map(|p| (p.id, p.name)).collect()
+}
+
+/// The project of a folder: in Code every folder is one, made when it is first worked in.
+/// One that the user set up for this folder counts, and comes back out of the archive.
+/// None only when it can't be saved.
+pub fn of_folder(cwd: &str) -> Option<String> {
+    if cwd.trim().is_empty() {
+        return None;
+    }
+    let _g = LOCK.lock().unwrap();
+    let all = all();
+    let real = |p: &str| {
+        let p = permissions::real_path(std::path::Path::new(p)).display().to_string();
+        if cfg!(windows) { p.to_lowercase() } else { p }
+    };
+    let here = real(cwd);
+    let same = all.iter().filter(|p| !p.cwd.is_empty() && real(&p.cwd) == here).min_by_key(|p| (p.archived, p.created, p.id.clone()));
+    if let Some(p) = same {
+        if p.archived {
+            save(&Project { archived: false, ..p.clone() }).ok()?;
+        }
+        return Some(p.id.clone());
+    }
+    let now = now_ms();
+    let p = Project { name: folder_name(cwd, &all), cwd: cwd.to_string(), ..Project::new(now) };
+    save(&p).ok().map(|()| p.id)
+}
+
+/// A folder's name; with the folder it is in when a project is called that already.
+fn folder_name(cwd: &str, all: &[Project]) -> String {
+    let path = std::path::Path::new(cwd);
+    let part = |p: Option<&std::path::Path>| p.and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
+    let name = part(Some(path)).unwrap_or_else(|| cwd.to_string());
+    let name = match part(path.parent()).filter(|_| all.iter().any(|p| p.name.eq_ignore_ascii_case(&name))) {
+        Some(parent) => format!("{name} ({parent})"),
+        None => name,
+    };
+    clip_chars(&name, 100)
+}
+
+/// Give the code chats from before every folder was a project theirs.
+pub fn adopt() {
+    for c in chat_metas() {
+        if c.mode == "chat" || c.archived || c.project.as_deref().is_some_and(|p| load(p).is_some()) {
+            continue;
+        }
+        let path = chat_path(&c.id);
+        let Some(mut file) = std::fs::read(&path).ok().and_then(|d| serde_json::from_slice::<Value>(&d).ok()) else { continue };
+        if let Some(project) = of_folder(&c.cwd) {
+            file["project"] = json!(project);
+            let _ = config::write_file(&path, file.to_string());
+            METAS.lock().unwrap_or_else(|e| e.into_inner()).remove(&path);
+        }
+    }
 }
 
 /// Text added to the system prompt of every chat in the project.
 pub fn context(id: &str) -> Option<String> {
     let p = load(id)?;
+    // A folder that the user said nothing about: the model knows where it works.
+    if !p.cwd.is_empty() && p.description.trim().is_empty() && p.instructions.trim().is_empty() && p.files.is_empty() {
+        return None;
+    }
     let mut s = format!("# Project: {}\nThis conversation belongs to the user's project \"{}\".\n", p.name, p.name);
     if !p.description.trim().is_empty() {
         s.push_str(&format!("Project description: {}\n", p.description.trim()));
@@ -231,21 +310,7 @@ async fn create(State(st): State<Shared>, Json(b): Json<ProjectBody>) -> Respons
     if b.name.as_deref().map(str::trim).unwrap_or("").is_empty() {
         return err(StatusCode::BAD_REQUEST, "the project needs a name");
     }
-    let now = now_ms();
-    let mut p = Project {
-        id: crate::providers::new_id("p"),
-        name: String::new(),
-        description: String::new(),
-        instructions: String::new(),
-        cwd: String::new(),
-        model: String::new(),
-        mode: String::new(),
-        created: now,
-        updated: now,
-        pinned: false,
-        archived: false,
-        files: Vec::new(),
-    };
+    let mut p = Project::new(now_ms());
     tri!(apply(&st, &mut p, b));
     let _g = LOCK.lock().unwrap();
     if let Err(e) = save(&p) {
@@ -279,41 +344,150 @@ async fn patch(State(st): State<Shared>, UrlPath(id): UrlPath<String>, Json(b): 
     Json(p).into_response()
 }
 
-/// Delete the project, its knowledge and every chat in it (as Claude does).
+/// Put the project in the trash, with its knowledge and every chat in it.
 async fn remove(State(st): State<Shared>, UrlPath(id): UrlPath<String>) -> Response {
     tri!(load_or_404(&id));
-    let mut ids = Vec::new();
-    each_chat_file(|_, data| {
-        if let Ok(c) = serde_json::from_slice::<ChatMeta>(data) {
-            if c.project.as_deref() == Some(id.as_str()) {
-                ids.push(c.id);
-            }
+    let start = std::time::Instant::now();
+    // Replies that run end first, so that what they did so far is in the chat.
+    let (mut loaded, ids) = loop {
+        let loaded = st.chats.lock().await;
+        let ids: Vec<String> = chat_metas().into_iter().filter(|c| c.project.as_deref() == Some(id.as_str())).map(|c| c.id).collect();
+        let busy: Vec<_> = ids.iter().filter_map(|c| loaded.get(c)).filter(|h| h.busy.load(Ordering::SeqCst)).collect();
+        if busy.is_empty() {
+            break (loaded, ids);
         }
-    });
-    let mut images = Vec::new();
-    {
-        let mut loaded = st.chats.lock().await;
-        for cid in &ids {
-            if let Ok(d) = std::fs::read(chat_path(cid)) {
-                images.extend(crate::images::referenced(&String::from_utf8_lossy(&d)));
-            }
-            match loaded.remove(cid) {
-                Some(h) => h.erase(cid),
-                None => {
-                    let _ = std::fs::remove_file(chat_path(cid));
-                    changes::forget(cid);
-                }
-            }
+        if start.elapsed() > std::time::Duration::from_secs(15) {
+            return err(StatusCode::CONFLICT, "a reply in this project is still running; stop it and try again");
+        }
+        busy.iter().for_each(|h| h.cancel.store(true, Ordering::Relaxed));
+        drop(loaded);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    for cid in &ids {
+        if let Some(h) = loaded.remove(cid) {
+            h.let_go(cid);
         }
     }
-    delete_unused_images(images);
     let _g = LOCK.lock().unwrap();
-    if let Err(e) = sessions::delete_project(&id, || std::fs::remove_dir_all(project_dir(&id))) {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("could not delete the project: {e}"));
+    match trash::put(&id, &ids) {
+        Ok(()) => Json(json!({"ok": true, "chats": ids.len()})).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("could not move the project to the trash: {e:#}")),
     }
-    // Its tasks stay. If the planner can't be changed now, they show no project all the same.
-    let _ = crate::planner::leave_project(&id);
-    Json(json!({"ok": true, "deleted_chats": ids.len()})).into_response()
+}
+
+/// Deleted projects: each is a folder in ~/.noesys/webui/trash, "<project id>_<when>", with
+/// the project's own folder and its chats. So nothing else finds them until they are back.
+pub mod trash {
+    use super::*;
+    use std::path::Path;
+
+    fn dir() -> PathBuf {
+        config::home_dir().join("webui").join("trash")
+    }
+
+    fn chat_files(entry: &Path) -> Vec<PathBuf> {
+        let files = std::fs::read_dir(entry.join("chats")).into_iter().flatten().flatten().map(|e| e.path());
+        files.filter(|p| p.extension().is_some_and(|e| e == "json")).collect()
+    }
+
+    fn entries() -> Vec<PathBuf> {
+        std::fs::read_dir(dir()).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.join("project").join("project.json").exists()).collect()
+    }
+
+    /// Call `f` with each chat in the trash.
+    pub fn each_chat(mut f: impl FnMut(&str)) {
+        for p in entries().iter().flat_map(|e| chat_files(e)) {
+            if let Ok(d) = std::fs::read(&p) {
+                f(&String::from_utf8_lossy(&d));
+            }
+        }
+    }
+
+    /// Move files, all or none.
+    fn move_all(files: &[(PathBuf, PathBuf)]) -> std::io::Result<()> {
+        for (k, (from, to)) in files.iter().enumerate() {
+            if let Err(e) = std::fs::rename(from, to) {
+                files[..k].iter().for_each(|(from, to)| drop(std::fs::rename(to, from)));
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// With the project's LOCK held, and none of its chats in use.
+    pub fn put(id: &str, chats: &[String]) -> anyhow::Result<()> {
+        let entry = dir().join(format!("{id}_{}", now_ms()));
+        let to = entry.join("chats");
+        std::fs::create_dir_all(&to)?;
+        let mut files: Vec<_> = chats.iter().map(|c| (chat_path(c), to.join(format!("{c}.json")))).collect();
+        files.push((project_dir(id), entry.join("project")));
+        sessions::delete_project(id, || move_all(&files)).inspect_err(|_| {
+            // Only when they are empty.
+            let _ = std::fs::remove_dir(&to);
+            let _ = std::fs::remove_dir(&entry);
+        })?;
+        Ok(())
+    }
+
+    fn find(name: &str) -> Result<(PathBuf, Project), Response> {
+        let entry = dir().join(name);
+        let p = valid_id(name).then(|| std::fs::read(entry.join("project").join("project.json")).ok()).flatten();
+        let p = p.and_then(|d| serde_json::from_slice(&d).ok());
+        p.map(|p| (entry, p)).ok_or_else(|| err(StatusCode::NOT_FOUND, "this is not in the trash any more"))
+    }
+
+    pub async fn list() -> Response {
+        let mut out: Vec<Value> = entries()
+            .into_iter()
+            .filter_map(|e| {
+                let name = e.file_name()?.to_str()?.to_string();
+                let (_, p) = find(&name).ok()?;
+                let deleted: i64 = name.rsplit_once('_')?.1.parse().ok()?;
+                Some(json!({"id": name, "name": p.name, "cwd": p.cwd, "files": p.files.len(), "chats": chat_files(&e).len(), "deleted": deleted}))
+            })
+            .collect();
+        out.sort_by_key(|v| std::cmp::Reverse(v["deleted"].as_i64()));
+        Json(out).into_response()
+    }
+
+    pub async fn restore(UrlPath(name): UrlPath<String>) -> Response {
+        {
+            let _g = LOCK.lock().unwrap();
+            let (entry, p) = tri!(find(&name));
+            let mut files = vec![(entry.join("project"), project_dir(&p.id))];
+            files.extend(chat_files(&entry).into_iter().filter_map(|c| Some((c.clone(), chats_dir().join(c.file_name()?)))));
+            // A backup may have brought them back.
+            if files.iter().any(|(_, to)| to.exists()) {
+                return err(StatusCode::CONFLICT, format!("\"{}\" or one of its chats is there already, so this copy can't be restored over it", p.name));
+            }
+            let _ = std::fs::create_dir_all(projects_dir());
+            let _ = std::fs::create_dir_all(chats_dir());
+            if let Err(e) = move_all(&files) {
+                return err(StatusCode::INTERNAL_SERVER_ERROR, format!("could not restore the project: {e}"));
+            }
+            let _ = std::fs::remove_dir_all(entry);
+        }
+        sessions::recheck();
+        Json(json!({"ok": true})).into_response()
+    }
+
+    /// Delete it for good. Files in the user's folder are never touched.
+    pub async fn forget(UrlPath(name): UrlPath<String>) -> Response {
+        let _g = LOCK.lock().unwrap();
+        let (entry, p) = tri!(find(&name));
+        let chats = chat_files(&entry);
+        let images = chats.iter().filter_map(|c| std::fs::read(c).ok()).flat_map(|d| crate::images::referenced(&String::from_utf8_lossy(&d))).collect();
+        if let Err(e) = std::fs::remove_dir_all(&entry) {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, format!("could not delete the project: {e}"));
+        }
+        delete_unused_images(images);
+        if load(&p.id).is_none() {
+            chats.iter().filter_map(|c| c.file_stem()?.to_str()).for_each(changes::forget);
+            // Its tasks stay. If the planner can't be changed now, they show no project all the same.
+            let _ = crate::planner::leave_project(&p.id);
+        }
+        Json(json!({"ok": true})).into_response()
+    }
 }
 
 #[derive(Deserialize)]
@@ -384,7 +558,15 @@ async fn delete_file(UrlPath((id, name)): UrlPath<(String, String)>) -> Response
 
 #[cfg(test)]
 mod tests {
-    use super::valid_file_name;
+    use super::{folder_name, valid_file_name, Project};
+
+    #[test]
+    fn folders_with_the_same_name_are_told_apart() {
+        let named = |name: &str| Project { name: name.into(), ..Project::new(0) };
+        assert_eq!(folder_name("/work/shop/web", &[]), "web");
+        assert_eq!(folder_name("/work/shop/web", &[named("Web")]), "web (shop)");
+        assert_eq!(folder_name("/", &[]), "/");
+    }
 
     #[test]
     fn file_names() {

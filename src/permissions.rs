@@ -58,6 +58,8 @@ pub enum Answer {
     Always,
     /// Deny, optionally telling the model what to do instead.
     Deny(Option<String>),
+    /// What the user said to a question of the model (see `ask`).
+    Said(String),
 }
 
 impl Answer {
@@ -68,6 +70,7 @@ impl Answer {
             "y" | "yes" => Answer::Allow,
             "a" | "always" => Answer::Always,
             "n" | "no" | "" => Answer::Deny(feedback.and_then(said)),
+            "said" => feedback.and_then(said).map_or(Answer::Deny(None), Answer::Said),
             _ => Answer::Deny(said(answer)),
         }
     }
@@ -75,6 +78,58 @@ impl Answer {
 
 /// Pending web approvals: id -> channel the HTTP handler answers on.
 pub type PendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<Answer>>>>;
+
+/// A question of the model, with answers to choose from.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct Question {
+    pub question: String,
+    pub options: Vec<Choice>,
+    /// More than one may be chosen.
+    pub multiple: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct Choice {
+    pub label: String,
+    pub description: String,
+}
+
+impl Question {
+    /// As the model wrote it; some write the choices as plain text.
+    pub fn read(input: &serde_json::Value) -> Result<Question, String> {
+        let text = |v: &serde_json::Value| v.as_str().unwrap_or("").trim().to_string();
+        let question = text(&input["question"]);
+        if question.is_empty() {
+            return Err("`question` is empty".into());
+        }
+        let mut options: Vec<Choice> = Vec::new();
+        for o in input["options"].as_array().into_iter().flatten() {
+            let label = if o.is_string() { text(o) } else { text(&o["label"]) };
+            if !label.is_empty() && !options.iter().any(|x| x.label == label) {
+                options.push(Choice { label, description: text(&o["description"]) });
+            }
+        }
+        if options.len() > 6 {
+            return Err("give at most 6 options; the user can also write an answer of their own".into());
+        }
+        Ok(Question { question, options, multiple: input["multiple"].as_bool() == Some(true) })
+    }
+
+    /// What was typed in the terminal: numbers stand for the choices.
+    fn chosen(&self, said: &str) -> Option<String> {
+        let said = said.trim();
+        let numbers: Option<Vec<&str>> = said
+            .split([',', ' '])
+            .filter(|s| !s.is_empty())
+            .map(|n| n.parse::<usize>().ok().and_then(|n| self.options.get(n.checked_sub(1)?)).map(|o| o.label.as_str()))
+            .collect();
+        match numbers {
+            _ if said.is_empty() => None,
+            Some(n) if n.len() == 1 || self.multiple => Some(n.join(", ")),
+            _ => Some(said.to_string()),
+        }
+    }
+}
 
 pub enum Approver {
     /// Prompt on stdin.
@@ -508,7 +563,50 @@ impl Permissions {
                 Decision::Allow
             }
             Answer::Deny(None) => Decision::Deny("The user denied this action.".into()),
-            Answer::Deny(Some(why)) => Decision::Deny(format!("The user denied this action and said: {why}")),
+            Answer::Deny(Some(why)) | Answer::Said(why) => Decision::Deny(format!("The user denied this action and said: {why}")),
+        }
+    }
+
+    /// Is there somebody who can answer a question?
+    pub fn can_ask(&self) -> bool {
+        !matches!(self.approver, Approver::Deny)
+    }
+
+    /// Put a question of the model to the user. None: they skipped it, or stopped the reply.
+    /// It waits as long as it takes.
+    pub async fn ask(&self, q: &Question, sink: &Sink, cancel: &AtomicBool) -> Option<String> {
+        match &self.approver {
+            Approver::Deny => None,
+            Approver::Terminal => {
+                println!("\n{}{}{}", ui::BOLD, q.question, ui::RESET);
+                for (k, o) in q.options.iter().enumerate() {
+                    let more = if o.description.is_empty() { String::new() } else { format!("  {}{}{}", ui::DIM, o.description, ui::RESET) };
+                    println!("  {}. {}{more}", k + 1, o.label);
+                }
+                let how = if q.options.is_empty() { "your answer" } else if q.multiple { "numbers, or your own answer" } else { "a number, or your own answer" };
+                let said = ui::read_line(format!("  {}{how}; Enter skips{} > ", ui::DIM, ui::RESET)).await?;
+                q.chosen(&said)
+            }
+            Approver::Web(pending) => {
+                let id = crate::providers::new_id("ask");
+                let (tx, mut rx) = oneshot::channel::<Answer>();
+                pending.lock().unwrap().insert(id.clone(), tx);
+                let mut request = PendingRequest { id: id.clone(), pending, sink, allowed: false };
+                sink(AgentEvent::Question { id, question: q.clone() });
+                loop {
+                    tokio::select! {
+                        r = &mut rx => return match r {
+                            Ok(Answer::Said(s)) => { request.allowed = true; Some(s) }
+                            _ => None,
+                        },
+                        _ = tokio::time::sleep(Duration::from_millis(300)) => {
+                            if cancel.load(Ordering::Relaxed) {
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -870,6 +968,20 @@ mod tests {
         assert!(decide(&p, "Write", "../other/y.txt", &ws));
         assert!(!decide(&p, "Write", "../other/deep/y.txt", &ws));
         let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+    }
+
+    #[test]
+    fn questions_are_read_and_answered() {
+        use serde_json::json;
+        let q = Question::read(&json!({"question": " Which? ", "options": ["Red", {"label": "Blue", "description": "calm"}, "Red", ""]})).unwrap();
+        assert_eq!(q.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), ["Red", "Blue"]);
+        for (typed, said) in [("2", Some("Blue")), ("", None), ("9", Some("9")), ("1 2", Some("1 2")), ("green", Some("green"))] {
+            assert_eq!(q.chosen(typed).as_deref(), said, "{typed}");
+        }
+        assert_eq!(Question { multiple: true, ..q }.chosen("1, 2").as_deref(), Some("Red, Blue"));
+        assert!(Question::read(&json!({"options": ["a"]})).is_err());
+        assert_eq!(Answer::parse("said", Some(" Blue ")), Answer::Said("Blue".into()));
+        assert_eq!(Answer::parse("said", None), Answer::Deny(None));
     }
 
     #[tokio::test]

@@ -23,7 +23,7 @@ use crate::changes::{self, Recorder};
 use crate::checkpoint::Look;
 use crate::config::Config;
 use crate::journal::{self, Held, Kind, Run};
-use crate::permissions::{Action, Decision, Permissions};
+use crate::permissions::{Action, Decision, Permissions, Question};
 use crate::router::Router;
 use crate::types::{Image, ToolSpec};
 use anyhow::Context;
@@ -279,6 +279,31 @@ fn shell_notes() -> String {
     format!("The shell is {} on this machine; write commands in its syntax.{notes}", shell_name())
 }
 
+/// Only where somebody can answer.
+pub fn question_spec() -> ToolSpec {
+    spec("AskUser",
+        "Ask the user one question and wait for the answer. They choose one of your options or write their own answer. Only for decisions that are theirs and that change what you do next.",
+        json!({"type":"object","properties":{
+            "question":{"type":"string","description":"One short, complete question in the user's language"},
+            "options":{"type":"array","description":"2 to 4 different answers; the one you recommend first","items":{"type":"object","properties":{
+                "label":{"type":"string","description":"The answer, 1 to 5 words"},
+                "description":{"type":"string","description":"What it means, in a few words"}},
+                "required":["label"],"additionalProperties":false}},
+            "multiple":{"type":"boolean","description":"More than one can be chosen"}},
+            "required":["question","options"],"additionalProperties":false}))
+}
+
+async fn ask_user(ctx: &ToolCtx, input: &Value, sink: &Sink) -> anyhow::Result<ToolOutput> {
+    let q = Question::read(input).map_err(anyhow::Error::msg)?;
+    if !ctx.perms.can_ask() {
+        anyhow::bail!("nobody can answer now; choose what is most sensible yourself, and say what you chose");
+    }
+    Ok(ToolOutput::ok(match ctx.perms.ask(&q, sink, &ctx.cancel).await {
+        Some(said) => format!("The user answered: {said}"),
+        None => "The user skipped the question. Choose what is most sensible yourself, and say what you chose.".into(),
+    }))
+}
+
 /// Tool specs. `sub_agent` excludes TodoWrite and GenerateImage.
 pub fn specs(sub_agent: bool, search: &search::SearchConfig) -> Vec<ToolSpec> {
     let mut v = vec![
@@ -436,6 +461,7 @@ pub fn summarize(name: &str, input: &Value) -> String {
         "Planner" => format!("{}: {}", s("action"), ["title", "id", "query", "from"].iter().map(|k| s(k)).find(|v| !v.is_empty()).unwrap_or_default()),
         "Sessions" => format!("{}: {}", s("action"), if input["text"].is_string() { s("text") } else { s("session") }).trim_end_matches([':', ' ']).to_string(),
         n if n.starts_with("mcp__") => crate::mcp::summary_arg(input),
+        "AskUser" => s("question"),
         "TodoWrite" => format!("{} items", input["todos"].as_array().map(|a| a.len()).unwrap_or(0)),
         _ => String::new(),
     };
@@ -533,6 +559,7 @@ pub async fn execute(ctx: &Arc<ToolCtx>, name: &str, input: &Value, sink: &Sink)
         "Memory" => crate::memory::run_tool(input),
         "Planner" => crate::planner::run_tool(input, &ctx.planned),
         "Sessions" => sessions::run(ctx, input),
+        "AskUser" => ask_user(ctx, input, sink).await,
         n if n.starts_with("mcp__") => {
             let run = if crate::mcp::is_read_only(n) { None } else { ctx.before_command().await };
             let out = crate::mcp::call(n, input, &ctx.cancel).await;
