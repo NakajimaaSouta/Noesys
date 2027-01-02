@@ -823,7 +823,9 @@ export const serverChecks = {
     deepEqual([has('made'), has('x.log')], [false, true]);
 
     const turn = api.turn(id, tool('Bash', { command: shell('Set-Content calc.mjs broken; Start-Sleep 30', 'echo broken > calc.mjs; sleep 30') }));
-    for (let i = 0; i < 200 && calc(cwd).includes('a - b'); i++) await sleep(50);
+    // PowerShell lets nobody read a file while it writes it.
+    const written = () => { try { return !calc(cwd).includes('a - b'); } catch (e) { equal(e.code, 'EBUSY'); return false; } };
+    for (let i = 0; i < 200 && !written(); i++) await sleep(50);
     await sleep(300);
     await api.call(`/api/chats/${id}/stop`, 'POST');
     await turn;

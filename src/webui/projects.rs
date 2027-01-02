@@ -138,7 +138,7 @@ pub fn of_folder(cwd: &str) -> Option<String> {
     let _g = LOCK.lock().unwrap();
     let all = all();
     let real = |p: &str| {
-        let p = permissions::real_path(std::path::Path::new(p)).display().to_string();
+        let p = permissions::folder_path(std::path::Path::new(p)).display().to_string();
         if cfg!(windows) { p.to_lowercase() } else { p }
     };
     let here = real(cwd);
@@ -558,7 +558,7 @@ async fn delete_file(UrlPath((id, name)): UrlPath<(String, String)>) -> Response
 
 #[cfg(test)]
 mod tests {
-    use super::{folder_name, valid_file_name, Project};
+    use super::*;
 
     #[test]
     fn folders_with_the_same_name_are_told_apart() {
@@ -566,6 +566,24 @@ mod tests {
         assert_eq!(folder_name("/work/shop/web", &[]), "web");
         assert_eq!(folder_name("/work/shop/web", &[named("Web")]), "web (shop)");
         assert_eq!(folder_name("/", &[]), "/");
+    }
+
+    /// "noesys.invalid" is a name that no computer can have. To find that out takes seconds.
+    #[cfg(windows)]
+    #[test]
+    fn a_project_on_another_computer_does_not_hold_up_the_others() {
+        let far = Project { name: "Far".into(), cwd: r"\\?\UNC\noesys.invalid\docs\App".into(), ..Project::new(0) };
+        save(&far).unwrap();
+        let dir = std::env::temp_dir().join(crate::providers::new_id("noesys_test_near"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let began = std::time::Instant::now();
+        let near = of_folder(&dir.display().to_string()).unwrap();
+        assert_eq!(of_folder(&dir.join(".").display().to_string()).unwrap(), near);
+        assert_eq!(of_folder(r"\\NOESYS.invalid\docs\app").unwrap(), far.id);
+        assert!(near != far.id && began.elapsed() < std::time::Duration::from_secs(2), "{:?}", began.elapsed());
+        for d in [project_dir(&near), project_dir(&far.id), dir] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 
     #[test]

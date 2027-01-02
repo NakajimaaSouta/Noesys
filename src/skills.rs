@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// Start of the text block that carries a skill the user ran with /name.
 pub const MARKER: &str = "<skill-invoked name=\"";
@@ -65,15 +65,24 @@ impl SkillSettings {
         crate::config::home_dir().join("skills.json")
     }
     pub fn load() -> Self {
-        std::fs::read_to_string(Self::path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        Self::load_from(&Self::path())
     }
-    pub fn save(&self) -> Result<()> {
-        let p = Self::path();
-        if let Some(d) = p.parent() {
-            std::fs::create_dir_all(d)?;
-        }
-        std::fs::write(p, serde_json::to_string_pretty(self)?)?;
-        Ok(())
+    fn load_from(path: &Path) -> Self {
+        std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    }
+    /// Change the settings and save them.
+    pub fn update(f: impl FnOnce(&mut Self)) -> Result<Self> {
+        Self::update_in(&Self::path(), f)
+    }
+    /// One at a time: of two switches at the same moment, the file would only keep one. And in
+    /// one step: who reads half a file finds every skill turned on.
+    fn update_in(path: &Path, f: impl FnOnce(&mut Self)) -> Result<Self> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = Self::load_from(path);
+        f(&mut s);
+        crate::config::write_file(path, serde_json::to_vec_pretty(&s)?)?;
+        Ok(s)
     }
 }
 
@@ -430,11 +439,10 @@ pub fn save_user_skill(name: &str, description: &str, body: &str, overwrite: boo
     if (taken || dir.exists()) && !overwrite {
         bail!("a skill named `{name}` already exists");
     }
-    std::fs::create_dir_all(&dir)?;
     let desc = description.split_whitespace().collect::<Vec<_>>().join(" ");
     let other = std::fs::read_to_string(dir.join("SKILL.md")).map(|t| other_fields(&t)).unwrap_or_default();
     let text = format!("---\nname: {name}\ndescription: {}\n{other}---\n\n{}\n", yaml_str(&desc), body.trim());
-    std::fs::write(dir.join("SKILL.md"), text)?;
+    crate::config::write_file(&dir.join("SKILL.md"), text)?;
     Ok(dir)
 }
 
@@ -501,6 +509,34 @@ mod tests {
         assert!(parsed.include_claude);
         let off: SkillSettings = serde_json::from_str(r#"{"include_claude":false}"#).unwrap();
         assert!(!off.include_claude);
+    }
+
+    #[test]
+    fn every_switch_counts_when_several_change_at_once() {
+        let dir = std::env::temp_dir().join(format!("noesys-test-skill-switches-{}", std::process::id()));
+        let (file, names) = (&dir.join("skills.json"), ["a", "b", "c", "d", "e", "f"]);
+        SkillSettings::update_in(file, |s| s.include_claude = false).unwrap();
+        std::thread::scope(|all| {
+            for name in names {
+                all.spawn(move || {
+                    // Off and on again, and off at last.
+                    for off in [true, false].repeat(12).into_iter().chain([true]) {
+                        SkillSettings::update_in(file, |s| {
+                            s.disabled.retain(|n| n != name);
+                            if off {
+                                s.disabled.push(name.into());
+                            }
+                        })
+                        .unwrap();
+                        assert!(!SkillSettings::load_from(file).include_claude, "half a file was read");
+                    }
+                });
+            }
+        });
+        let mut off = SkillSettings::load_from(file).disabled;
+        off.sort();
+        assert_eq!(off, names);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -79,10 +79,9 @@ async fn probe(host: &str, ips: &[IpAddr], port: u16, timeout: Duration) -> Opti
     }
     // HTTP check on web ports: status and title, a quick read of the service.
     if HTTP_PORTS.contains(&port) {
-        let scheme = if port == 443 || port == 8443 { "https" } else { "http" };
-        let url = format!("{scheme}://{host}:{port}/");
         let client = reqwest::Client::builder()
             .timeout(timeout)
+            .no_proxy() // it would answer in the place of the port
             .user_agent(concat!("noesys/", env!("CARGO_PKG_VERSION")))
             // What this port says, not another host or port.
             .redirect(reqwest::redirect::Policy::custom(|a| {
@@ -92,7 +91,7 @@ async fn probe(host: &str, ips: &[IpAddr], port: u16, timeout: Duration) -> Opti
             .danger_accept_invalid_certs(true) // scanning self-signed servers is the point
             .build();
         if let Ok(client) = client {
-            if let Ok(resp) = client.get(&url).send().await {
+            if let Ok(resp) = client.get(web_address(host, port)).send().await {
                 out["http_status"] = json!(resp.status().as_u16());
                 if let Some(title) = html_title(&start_of(resp).await) {
                     out["http_title"] = json!(title);
@@ -101,6 +100,14 @@ async fn probe(host: &str, ips: &[IpAddr], port: u16, timeout: Duration) -> Opti
         }
     }
     Some(out)
+}
+
+fn web_address(host: &str, port: u16) -> String {
+    let scheme = if port == 443 || port == 8443 { "https" } else { "http" };
+    match host.parse() {
+        Ok(IpAddr::V6(ip)) => format!("{scheme}://[{ip}]:{port}/"),
+        _ => format!("{scheme}://{host}:{port}/"),
+    }
 }
 
 /// The part of a page with its title: what a port sends may have no end.
@@ -140,6 +147,14 @@ fn parses_port_lists() {
     // 256 is the cap: 1-256 fits, 1-257 does not.
     assert!(parse_ports("1-256").is_ok());
     assert!(parse_ports("1-257").is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn asks_every_kind_of_host_for_its_page() {
+    for (host, port, url) in [("example.com", 443, "https://example.com/"), ("127.0.0.1", 8080, "http://127.0.0.1:8080/"), ("::1", 8080, "http://[::1]:8080/")] {
+        assert_eq!(reqwest::Url::parse(&web_address(host, port)).unwrap().as_str(), url);
+    }
 }
 
 #[cfg(test)]

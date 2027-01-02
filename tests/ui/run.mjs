@@ -11,6 +11,7 @@ import { startMock } from './mock.mjs';
 import { pageChecks } from './page-checks.mjs';
 import { client, damageChecks, serverChecks } from './server-checks.mjs';
 import { sessionChecks } from './session-checks.mjs';
+import { terminalChecks } from './terminal-checks.mjs';
 import { workspaceChecks } from './workspace-checks.mjs';
 
 const WINDOWS = 3; // page checks run in this many browsers at once
@@ -129,7 +130,7 @@ let broken;
 try {
   const mock = await startMock();
   cleanups.push(() => mock.close());
-  const queue = pick({ ...pageChecks, ...workspaceChecks });
+  const queue = pick({ ...pageChecks, ...workspaceChecks, ...terminalChecks });
   const browser = queue.length ? findBrowser() : null;
   const windows = Array.from({ length: Math.min(WINDOWS, queue.length) }, (_, i) => checkPage(i + 1, queue, browser, mock));
   const results = await Promise.allSettled([checkServer(mock), ...windows]);

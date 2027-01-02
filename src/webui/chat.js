@@ -925,7 +925,8 @@ function ChatView(S, $, host) {
     const climbing = !!(item.climb && item.climb.model && S.busy);
     if (climbing && !item.climb.checking) climb();
     for (const p of item.parts) {
-      if (p.type === 'text' && !p.text.trim()) continue; // some models write empty lines between steps
+      // Some models write empty lines between steps, and Claude can think without a word.
+      if ((p.type === 'text' || p.type === 'thinking') && !p.text.trim()) continue;
       if (p.type === 'text') add(p, p.text.length, () => h('div', { class: 'md', html: md(p.text) }), (el) => growText(el, p.text));
       else if (p.type === 'thinking') {
         add(p, p.text.length, () => {

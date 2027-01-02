@@ -17,7 +17,7 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -124,6 +124,12 @@ pub fn terminal_sink() -> Sink {
     })
 }
 
+/// What every request of a turn begins with.
+struct Prompt {
+    system: String,
+    tools: Vec<ToolSpec>,
+}
+
 pub struct Agent {
     pub ctx: Arc<ToolCtx>,
     pub messages: Vec<Message>,
@@ -168,8 +174,8 @@ pub struct Agent {
     pub params: Params,
     /// System prompt the user set in the web UI (added to the built-in one).
     user_system: String,
-    system: String,
-    tools: Vec<ToolSpec>,
+    /// Made when it is needed, see `prompt`.
+    prompt: OnceLock<Prompt>,
     /// The instructions and tools that the thinking in `messages` was made with.
     thinking_for: Option<u64>,
     sub_agent: bool,
@@ -304,6 +310,9 @@ pub fn system_prompt(cwd: &Path, model: &str, sub_agent: bool, job: Option<&Memb
         ],
         Access::Run | Access::Read => vec!["Use Glob/Grep/Read to find the relevant code, and read it before you judge it."],
     };
+    if access != Access::Read && crate::browser::for_agents() {
+        how.push("After a change to a web page or app, open it with BrowserOpen and use it with BrowserAct as a visitor would, before you say that it works.");
+    }
     if access == Access::Run {
         how.push(
             "Run tests as a command of their own without pipes or redirects (they hide the exit code, and long output is \
@@ -377,7 +386,7 @@ pub fn system_prompt(cwd: &Path, model: &str, sub_agent: bool, job: Option<&Memb
 
 impl Agent {
     pub fn new(ctx: Arc<ToolCtx>, model: String, sub_agent: bool, sink: Sink) -> Self {
-        let mut a = Agent {
+        Agent {
             ctx,
             messages: Vec::new(),
             turns: Vec::new(),
@@ -400,17 +409,14 @@ impl Agent {
             chat_mode: false,
             params: Params::default(),
             user_system: String::new(),
-            system: String::new(),
-            tools: Vec::new(),
+            prompt: OnceLock::new(),
             thinking_for: None,
             sub_agent,
             no_tools: None,
             toolless: false,
             compact_from: 0,
             request: Vec::new(),
-        };
-        a.rebuild_prompt();
-        a
+        }
     }
 
     /// Who may give the next reply, the first choice in front.
@@ -438,80 +444,93 @@ impl Agent {
         }
     }
 
-    fn rebuild_prompt(&mut self) {
+    /// What its requests begin with. It is made the first time it is asked for, and not before: for
+    /// that the folder is read, which takes long when it is on a computer that doesn't answer.
+    fn prompt(&self) -> &Prompt {
+        self.prompt.get_or_init(|| tools::aside(|| self.make_prompt()))
+    }
+
+    /// Something that the prompt is made of is another one now.
+    fn outdate_prompt(&mut self) {
+        self.prompt.take();
+    }
+
+    fn make_prompt(&self) -> Prompt {
         let model = self.first_model();
+        let (mut system, mut tools);
         if self.chat_mode {
-            self.system = chat_system_prompt(&model);
-            self.tools = Vec::new();
+            system = chat_system_prompt(&model);
+            tools = Vec::new();
         } else {
             let helpers = if self.sub_agent { Vec::new() } else { helpers(&self.ctx, self.role.as_ref()) };
-            self.system = system_prompt(&self.ctx.cwd, &model, self.sub_agent, self.role.as_ref(), !helpers.is_empty(), self.ctx.perms.planning());
-            self.tools = tools::specs(self.sub_agent, &self.ctx.config.search);
+            system = system_prompt(&self.ctx.cwd, &model, self.sub_agent, self.role.as_ref(), !helpers.is_empty(), self.ctx.perms.planning());
+            tools = tools::specs(self.sub_agent, &self.ctx.config.search);
             if !self.sub_agent && self.ctx.perms.can_ask() {
-                self.tools.push(tools::question_spec());
-                self.system.push_str(ASKING);
+                tools.push(tools::question_spec());
+                system.push_str(ASKING);
             }
             if !helpers.is_empty() {
-                self.tools.push(team::tool_spec(&helpers));
+                tools.push(team::tool_spec(&helpers));
             }
             if !self.sub_agent {
                 // Skills the model may load by itself (the user runs any with /name).
                 let section = crate::skills::prompt_section(&self.ctx.cwd);
                 if !section.is_empty() {
-                    self.system.push_str(&section);
-                    self.tools.push(crate::skills::tool_spec());
+                    system.push_str(&section);
+                    tools.push(crate::skills::tool_spec());
                 }
                 // Tools of the connected MCP servers (~/.noesys/mcp.json).
-                self.tools.extend(crate::mcp::tool_specs());
+                tools.extend(crate::mcp::tool_specs());
             }
         }
         if !self.sub_agent {
             let takes_tools = !(self.chat_mode && (self.toolless || self.no_tools.as_ref() == Some(&model)));
             // What Noesys remembers about the user, in every chat.
             let tool = crate::memory::tool_enabled() && takes_tools;
-            self.system.push_str(&crate::memory::prompt_section(tool));
+            system.push_str(&crate::memory::prompt_section(tool));
             if tool {
-                self.tools.push(crate::memory::tool_spec());
+                tools.push(crate::memory::tool_spec());
             }
             // The user's tasks and events, looked up when they are needed.
             let access = crate::planner::access();
             if takes_tools && access != crate::planner::Access::Off {
-                self.system.push_str(&crate::planner::prompt_section(access, crate::planner::reminds()));
-                self.tools.push(crate::planner::tool_spec(access));
+                system.push_str(&crate::planner::prompt_section(access, crate::planner::reminds()));
+                tools.push(crate::planner::tool_spec(access));
             }
             if self.session {
-                self.system.push_str(&crate::activity::prompt_section(!self.chat_mode, takes_tools));
+                system.push_str(&crate::activity::prompt_section(!self.chat_mode, takes_tools));
                 if takes_tools {
-                    self.tools.push(tools::sessions::tool_spec());
+                    tools.push(tools::sessions::tool_spec());
                 }
             }
         }
         if let Some(role) = &self.role {
-            self.tools.retain(|t| role.tools.allows(&t.name));
+            tools.retain(|t| role.tools.allows(&t.name));
         }
         if self.ctx.perms.planning() {
             // The plan is in its reply; a task list would stay open until the work is done.
-            self.tools.retain(|t| Access::Read.allows(&t.name) && t.name != "TodoWrite");
+            tools.retain(|t| Access::Read.allows(&t.name) && t.name != "TodoWrite");
         }
         let custom = self.user_system.trim();
         if !custom.is_empty() {
-            self.system.push_str("\n# Instructions from the user\nFollow these; they come from the user's settings and, when the chat is in a project, from that project.\n\n");
-            self.system.push_str(custom);
-            self.system.push('\n');
+            system.push_str("\n# Instructions from the user\nFollow these; they come from the user's settings and, when the chat is in a project, from that project.\n\n");
+            system.push_str(custom);
+            system.push('\n');
         }
+        Prompt { system, tools }
     }
 
     /// Set the user's own system prompt (web UI settings); empty clears it.
     pub fn set_user_system(&mut self, s: &str) {
         if self.user_system != s {
             self.user_system = s.to_string();
-            self.rebuild_prompt();
+            self.outdate_prompt();
         }
     }
 
     pub fn set_model(&mut self, model: String) {
         self.model = model;
-        self.rebuild_prompt();
+        self.outdate_prompt();
     }
 
     /// Do the job of `role` from now on, with its models and tools; None: any, with the
@@ -519,13 +538,13 @@ impl Agent {
     pub fn set_role(&mut self, role: Option<Member>) {
         if self.role != role {
             self.role = role;
-            self.rebuild_prompt();
+            self.outdate_prompt();
         }
     }
 
     pub fn set_chat_mode(&mut self, chat: bool) {
         self.chat_mode = chat;
-        self.rebuild_prompt();
+        self.outdate_prompt();
     }
 
     fn emit(&self, ev: AgentEvent) {
@@ -568,15 +587,14 @@ impl Agent {
     fn drop_outdated_thinking(&mut self) {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut h = DefaultHasher::new();
-        self.system.hash(&mut h);
-        for t in &self.tools {
+        let Prompt { system, tools } = self.prompt();
+        system.hash(&mut h);
+        for t in tools {
             (&t.name, &t.description, t.input_schema.to_string()).hash(&mut h);
         }
         let now = Some(h.finish());
         if self.thinking_for != now {
-            for m in &mut self.messages {
-                m.content.retain(|b| !matches!(b, Block::Opaque { .. }));
-            }
+            drop_thinking(&mut self.messages);
             self.thinking_for = now;
         }
     }
@@ -590,8 +608,9 @@ impl Agent {
 
     /// Roughly how much of the model's context the conversation takes, in tokens.
     pub fn context_used(&self) -> u64 {
-        let tools: usize = self.tools.iter().map(|t| t.description.len() + t.input_schema.to_string().len()).sum();
-        let estimate = message_tokens(&self.messages) + ((self.system.len() + tools) / 4) as u64;
+        let Prompt { system, tools } = self.prompt();
+        let tools: usize = tools.iter().map(|t| t.description.len() + t.input_schema.to_string().len()).sum();
+        let estimate = message_tokens(&self.messages) + ((system.len() + tools) / 4) as u64;
         // The last call's own count, plus what was added since (tool results).
         let since = self.messages.iter().rposition(|m| m.role == Role::Assistant).map_or(0, |i| i + 1);
         let counted = match self.last_prompt_tokens {
@@ -646,9 +665,7 @@ impl Agent {
         // The replies say what mattered in them, and the task model may not see images.
         drop_tool_images(&mut history, 0, "left out of the summary");
         // This request has no tools, and Claude refuses thinking that had some.
-        for m in &mut history {
-            m.content.retain(|b| !matches!(b, Block::Opaque { .. }));
-        }
+        drop_thinking(&mut history);
         match history.last_mut() {
             Some(m) if m.role == Role::User => m.content.push(Block::Text { text: ask }),
             _ => history.push(Message::user_text(ask)),
@@ -799,9 +816,7 @@ impl Agent {
             }
         }
         // Claude refuses thinking when a message before it has changed.
-        for m in &mut self.messages {
-            m.content.retain(|b| !matches!(b, Block::Opaque { .. }));
-        }
+        drop_thinking(&mut self.messages);
         self.last_prompt_tokens = 0; // was counted with all of it
         true
     }
@@ -810,13 +825,14 @@ impl Agent {
     /// `last`: nobody else is left to ask, so a limit that ends soon is waited for.
     async fn summarize(&mut self, model: &str, history: &[Message], room: u64, last: bool) -> Result<String> {
         let mut history = history.to_vec();
-        let mut room = room.saturating_sub((self.system.len() / 4) as u64);
+        let system = &self.prompt().system;
+        let mut room = room.saturating_sub((system.len() / 4) as u64);
         let router = self.ctx.router();
         let mut line = Lineup::new(&router, &self.ctx.config, [model])?;
         line.patient = last;
         shorten_results(&mut history, room);
         let c = loop {
-            let req = Request { system: &self.system, messages: &history, tools: &[], max_tokens: 8000, params: None, cache: false };
+            let req = Request { system, messages: &history, tools: &[], max_tokens: 8000, params: None, cache: false };
             let result = router.ask(&mut line, &req, &mut |_| {}, &self.ctx.cancel).await;
             let size = message_tokens(&history);
             match result {
@@ -925,7 +941,7 @@ impl Agent {
                 _ = wait_cancel(&self.ctx.cancel) => {}
             }
             self.session = crate::activity::is_session(&self.ctx.chat);
-            self.rebuild_prompt(); // picks up skills and memory files added since the last turn
+            self.outdate_prompt(); // skills and memory files may have been added since the last turn
         }
         self.drop_outdated_thinking();
         // `/name args` runs a skill: its instructions travel with the user's text.
@@ -1052,17 +1068,21 @@ impl Agent {
                 // No room, although summarising was tried or can't help: it has to do as it is.
                 line.regardless = made_room || line.size > self.limit(&line);
                 let messages = without.as_ref().unwrap_or(&self.messages);
-                let optional_tools = self.chat_mode && !self.tools.is_empty();
+                let Prompt { system, tools } = self.prompt();
+                let optional_tools = self.chat_mode && !tools.is_empty();
                 let optional_images = without.is_none() && has_tool_images(messages);
+                let thinking = has_thinking(messages);
                 // The first choice goes on without them rather than leave the work to another
                 // model, which may cost more.
                 line.fixable = Box::new(move |first, target, error| {
-                    optional_tools && refuses_tools(error) || first && optional_images && refuses_images(error, &[target.to_string()])
+                    thinking && refuses_thinking(error)
+                        || optional_tools && refuses_tools(error)
+                        || first && optional_images && refuses_images(error, &[target.to_string()])
                 });
                 let req = Request {
-                    system: &self.system,
+                    system,
                     messages,
-                    tools: &self.tools,
+                    tools,
                     max_tokens: self.ctx.config.max_tokens,
                     params: if self.params.is_empty() { None } else { Some(&self.params) },
                     cache: true,
@@ -1073,13 +1093,19 @@ impl Agent {
                 };
                 let Some(said) = e.downcast_ref::<NoAnswer>().filter(|_| !self.ctx.cancel.load(Ordering::Relaxed)) else { break Err(e) };
                 let words = said.words();
+                // Without this it would be refused in every later turn too. It can name the tools.
+                if thinking && refuses_thinking(&words) {
+                    drop_thinking(&mut self.messages);
+                    line.changed();
+                    continue;
+                }
                 // Chat mode only offers Memory and Planner; a model without tool support gets none.
                 if optional_tools && refuses_tools(&words) {
                     if said.0.iter().any(|(target, _)| router.canonical(&self.first_model()).is_ok_and(|m| m == *target)) {
                         self.no_tools = Some(self.first_model());
                     }
                     self.toolless = true;
-                    self.rebuild_prompt(); // drops the tool and its instructions
+                    self.outdate_prompt(); // without the tool and its instructions
                     line.changed();
                     continue;
                 }
@@ -1168,11 +1194,19 @@ impl Agent {
                 return Ok(final_text);
             }
             let mut msg = Message { role: Role::Assistant, content: completion.blocks };
-            for b in &mut msg.content {
-                if let Block::ToolUse { name, input, .. } = b {
-                    tools::repair(&self.tools, name, input);
+            let mut corrected = false;
+            msg.content.retain_mut(|b| match b {
+                Block::ToolUse { name, input, .. } => {
+                    let was = (name.clone(), input.clone());
+                    tools::repair(&self.prompt().tools, name, input);
+                    corrected |= was.0 != *name || was.1 != *input;
+                    true
                 }
-            }
+                // Claude also thinks between two calls, and doesn't take that back after
+                // a call that is another one now.
+                Block::Opaque { value, .. } => !corrected || !value["type"].as_str().is_some_and(|t| t.ends_with("thinking")),
+                _ => true,
+            });
             let text = msg.text();
             if !text.trim().is_empty() && !matches!(completion.stop, StopReason::Refusal(_)) {
                 final_text = text;
@@ -1237,9 +1271,9 @@ impl Agent {
                     Some("not run: your reply reached its length limit (max_tokens) in the middle of this call. The same call would be cut off again, so do it in smaller parts, for example a long file with several calls.".to_string())
                 } else if !self.chat_mode && self.ctx.perms.planning() && !Access::Read.allows(&name) {
                     Some(crate::permissions::ONLY_A_PLAN.into())
-                } else if !self.tools.iter().any(|t| t.name == name) {
+                } else if !self.prompt().tools.iter().any(|t| t.name == name) {
                     // A model can name tools it wasn't given (Bash in a plain chat, Agent in a sub-agent).
-                    let names: Vec<&str> = self.tools.iter().take(100).map(|t| t.name.as_str()).collect();
+                    let names: Vec<&str> = self.prompt().tools.iter().take(100).map(|t| t.name.as_str()).collect();
                     let there = if names.is_empty() { "It has no tools.".into() } else { format!("Its tools are: {}.", names.join(", ")) };
                     Some(format!("the tool `{name}` is not available in this conversation. {there}"))
                 } else {
@@ -1430,11 +1464,20 @@ fn drop_tool_images(messages: &mut [Message], mut keep: usize, why: &str) -> boo
     }
     if dropped {
         // Claude refuses thinking when a message before it has changed.
-        for m in messages {
-            m.content.retain(|b| !matches!(b, Block::Opaque { .. }));
-        }
+        drop_thinking(messages);
     }
     dropped
+}
+
+/// Leave out what the models thought. What they said makes sense without it.
+fn drop_thinking(messages: &mut [Message]) {
+    for m in messages {
+        m.content.retain(|b| !matches!(b, Block::Opaque { .. }));
+    }
+}
+
+fn has_thinking(messages: &[Message]) -> bool {
+    messages.iter().flat_map(|m| &m.content).any(|b| matches!(b, Block::Opaque { .. }))
 }
 
 fn has_tool_images(messages: &[Message]) -> bool {
@@ -1443,6 +1486,11 @@ fn has_tool_images(messages: &[Message]) -> bool {
 
 fn refuses_tools(error: &str) -> bool {
     error.to_lowercase().contains("tool")
+}
+
+/// Does Claude not take its thinking back? It doesn't when anything before it has changed.
+fn refuses_thinking(error: &str) -> bool {
+    error.contains("thinking") && ["signature", "different conversation", "cannot be modified"].iter().any(|w| error.contains(w))
 }
 
 /// Does this error of a provider say that it doesn't take images? `asked`: the
@@ -1551,10 +1599,11 @@ mod tests {
         let ctx = Arc::new(ctx);
         let sink: Sink = Arc::new(|_| {});
         let mut a = Agent::new(ctx.clone(), "a/m".into(), false, sink.clone());
-        let has = |a: &Agent, name: &str| a.tools.iter().any(|t| t.name == name);
+        let has = |a: &Agent, name: &str| a.prompt().tools.iter().any(|t| t.name == name);
         assert!(["Read", "Grep", "WebFetch", "Agent"].iter().all(|t| has(&a, t)));
         assert!(!["Write", "Edit", "Bash", "BashOutput", "PortScan", "TodoWrite"].iter().any(|t| has(&a, t)));
-        assert!(a.system.contains("# Plan first") && !a.system.contains("TodoWrite") && !a.system.contains("Make focused changes"));
+        let system = &a.prompt().system;
+        assert!(system.contains("# Plan first") && !system.contains("TodoWrite") && !system.contains("Make focused changes"));
         // Nor can those it hands work to.
         assert_eq!(helpers(&ctx, None).iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["explorer", "researcher"]);
         // The gate holds for calls that come all the same, whatever rules allow.
@@ -1569,9 +1618,28 @@ mod tests {
         assert!(goes_on("Let me look at the tests first."));
         assert!(!goes_on("1. `a.txt`: fix the sum\n2. `b.txt`: the same\n\nThen I will run the tests."));
         ctx.perms.set_mode(crate::config::PermissionMode::Bypass);
-        a.rebuild_prompt();
-        assert!(has(&a, "Write") && has(&a, "TodoWrite") && !a.system.contains("# Plan first"));
+        a.outdate_prompt();
+        assert!(has(&a, "Write") && has(&a, "TodoWrite") && !a.prompt().system.contains("# Plan first"));
         assert!(!tools::execute(&ctx, "Write", &write, &sink).await.is_error);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_chat_reads_its_folder_when_something_is_asked_of_it() {
+        let (ctx, dir) = tools::test_ctx("lazy-prompt");
+        let mut a = Agent::new(Arc::new(ctx), "a/m".into(), false, Arc::new(|_| {}));
+        a.set_user_system("Be brief.");
+        a.set_model("a/n".into());
+        assert!(a.prompt.get().is_none(), "to open a chat must not wait for its folder");
+        std::fs::write(dir.join("NOESYS.md"), "Say moo.").unwrap();
+        let system = &a.prompt().system;
+        assert!(["Say moo.", "Be brief.", "- Model: a/n\n"].iter().all(|t| system.contains(t)), "{system}");
+        // It stays until something else counts.
+        std::fs::write(dir.join("NOESYS.md"), "Say mew.").unwrap();
+        a.set_user_system("Be brief.");
+        assert!(a.prompt().system.contains("Say moo."));
+        a.set_user_system("Be precise.");
+        assert!(a.prompt().system.contains("Say mew.") && a.prompt().system.contains("Be precise."));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1583,7 +1651,7 @@ mod tests {
         let think = Block::Opaque { provider: "x".into(), value: serde_json::json!({"type": "thinking"}) };
         a.messages = vec![Message::user_text("hi"), Message { role: Role::Assistant, content: vec![think, Block::Text { text: "ok".into() }] }];
         let blocks = |a: &Agent| a.messages[1].content.len();
-        a.rebuild_prompt();
+        a.outdate_prompt();
         a.drop_outdated_thinking();
         assert_eq!(blocks(&a), 2, "nothing changed");
         let before = a.snapshot();
@@ -1635,23 +1703,24 @@ mod tests {
     }
 
     fn claude_says(text: &str, stop: &str) -> String {
-        claude_sends(serde_json::json!({"type": "text", "text": ""}), serde_json::json!({"type": "text_delta", "text": text}), stop)
+        claude_sends(&[(serde_json::json!({"type": "text", "text": ""}), serde_json::json!({"type": "text_delta", "text": text}))], stop)
     }
 
     fn claude_calls(tool: &str, input: &str, stop: &str) -> String {
         let block = serde_json::json!({"type": "tool_use", "id": "t1", "name": tool, "input": {}});
-        claude_sends(block, serde_json::json!({"type": "input_json_delta", "partial_json": input}), stop)
+        claude_sends(&[(block, serde_json::json!({"type": "input_json_delta", "partial_json": input}))], stop)
     }
 
-    fn claude_sends(block: Value, delta: Value, stop: &str) -> String {
-        let events = [
-            serde_json::json!({"type": "message_start", "message": {"usage": {"input_tokens": 1}}}),
-            serde_json::json!({"type": "content_block_start", "index": 0, "content_block": block}),
-            serde_json::json!({"type": "content_block_delta", "index": 0, "delta": delta}),
-            serde_json::json!({"type": "content_block_stop", "index": 0}),
-            serde_json::json!({"type": "message_delta", "delta": {"stop_reason": stop}, "usage": {"output_tokens": 1}}),
-            serde_json::json!({"type": "message_stop"}),
-        ];
+    /// `blocks`: each with the piece that fills it.
+    fn claude_sends(blocks: &[(Value, Value)], stop: &str) -> String {
+        let mut events = vec![serde_json::json!({"type": "message_start", "message": {"usage": {"input_tokens": 1}}})];
+        for (i, (block, delta)) in blocks.iter().enumerate() {
+            events.push(serde_json::json!({"type": "content_block_start", "index": i, "content_block": block}));
+            events.push(serde_json::json!({"type": "content_block_delta", "index": i, "delta": delta}));
+            events.push(serde_json::json!({"type": "content_block_stop", "index": i}));
+        }
+        events.push(serde_json::json!({"type": "message_delta", "delta": {"stop_reason": stop}, "usage": {"output_tokens": 1}}));
+        events.push(serde_json::json!({"type": "message_stop"}));
         events.iter().map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap())).collect()
     }
 
@@ -1678,6 +1747,81 @@ mod tests {
         ];
         a.compact(None).await.unwrap();
         assert!(a.messages[0].text().contains("We read a.txt."));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// What Claude notes in its thinking: all that was there before it. `before`: of the same reply.
+    fn signed(body: &Value, messages: &[Value], before: &[Value]) -> Value {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut all = serde_json::json!([body["system"], body["tools"], messages, before]);
+        // It says where to cache, and is no part of what was said.
+        for b in all[2].as_array_mut().into_iter().flatten().filter_map(|m| m["content"].as_array_mut()).flatten() {
+            b.as_object_mut().unwrap().remove("cache_control");
+        }
+        let mut h = DefaultHasher::new();
+        all.to_string().hash(&mut h);
+        h.finish().to_string().into()
+    }
+
+    /// Claude's answer to a request with thinking that had something else before it.
+    fn refused_thinking(body: &Value) -> Option<(u16, String)> {
+        let messages = body["messages"].as_array()?;
+        let wrong = |(i, m): (usize, &Value)| {
+            let blocks = m["content"].as_array().unwrap();
+            blocks.iter().enumerate().any(|(j, b)| b["type"] == "thinking" && b["signature"] != signed(body, &messages[..i], &blocks[..j]))
+        };
+        let said = "messages.1.content.2: Invalid `signature` in `thinking` block. The block is bound to a different conversation: `tools` changed.";
+        let error = serde_json::json!({"type": "error", "error": {"type": "invalid_request_error", "message": said}});
+        messages.iter().enumerate().any(wrong).then(|| (400, error.to_string()))
+    }
+
+    #[tokio::test]
+    async fn claude_gets_its_thinking_back_only_after_what_it_wrote_before_it() {
+        // It thinks before each of two calls. The first one has another program's name for
+        // the path, which is put right before it is run.
+        let (mut a, dir) = with_claude("thinking-between", "max_steps = 4", |body| {
+            let messages = body["messages"].as_array().unwrap();
+            if let Some(no) = refused_thinking(body) {
+                return no;
+            }
+            if messages.len() > 1 {
+                let kept = body.to_string().matches("\"type\":\"thinking\"").count();
+                return (200, claude_says(&format!("done, with {kept}"), "end_turn"));
+            }
+            let think = |before: &[Value]| serde_json::json!({"type": "thinking", "thinking": "", "signature": signed(body, messages, before)});
+            let call = |id: &str, input: Value| serde_json::json!({"type": "tool_use", "id": id, "name": "Read", "input": input});
+            let first = [think(&[]), call("t1", serde_json::json!({"path": "a.txt"}))];
+            let all = [&first[..], &[think(&first), call("t2", serde_json::json!({"file_path": "b.txt"}))]].concat();
+            let sent = all.into_iter().map(|mut b| {
+                let piece = match b["type"] == "thinking" {
+                    true => serde_json::json!({"type": "signature_delta", "signature": b["signature"].take()}),
+                    false => serde_json::json!({"type": "input_json_delta", "partial_json": b["input"].take().to_string()}),
+                };
+                (b, piece)
+            });
+            (200, claude_sends(&sent.collect::<Vec<_>>(), "tool_use"))
+        })
+        .await;
+        assert_eq!(a.run_turn("read them".into()).await.unwrap(), "done, with 1");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_chat_goes_on_when_claude_does_not_take_its_thinking_back() {
+        let (mut a, dir) = with_claude("thinking-refused", "", |body| {
+            let tools = body["tools"].as_array().map_or(0, Vec::len);
+            refused_thinking(body).unwrap_or_else(|| (200, claude_says(&format!("ok, {tools}"), "end_turn")))
+        })
+        .await;
+        for chat in [false, true] {
+            a.set_chat_mode(chat);
+            a.drop_outdated_thinking();
+            let think = Block::Opaque { provider: "a".into(), value: serde_json::json!({"type": "thinking", "thinking": "", "signature": "of an older version"}) };
+            a.messages = vec![Message::user_text("hi"), Message { role: Role::Assistant, content: vec![think, Block::Text { text: "hello".into() }] }];
+            let said = a.run_turn("go on".into()).await.unwrap();
+            assert_eq!(said, format!("ok, {}", a.prompt().tools.len()), "it can still use its tools");
+            assert_eq!(a.messages[1].content.len(), 1, "it would be refused again each time");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2052,13 +2196,14 @@ mod tests {
     async fn the_agent_that_answers_a_chat_has_its_own_models_and_tools() {
         let settings = "backup_models = [\"a/spare\"]\n[agents.advisor]\nmodels = [\"a/deep\", \"a/deeper\"]\n[agents.builder]\nenabled = true";
         let (mut a, dir) = with_claude("role", settings, |body| (200, claude_says(body["model"].as_str().unwrap(), "end_turn"))).await;
-        let has = |a: &Agent, tool: &str| a.tools.iter().any(|t| t.name == tool);
-        assert!(has(&a, "Edit") && has(&a, "Bash") && a.system.contains("Hand work to your agents"));
+        let has = |a: &Agent, tool: &str| a.prompt().tools.iter().any(|t| t.name == tool);
+        assert!(has(&a, "Edit") && has(&a, "Bash") && a.prompt().system.contains("Hand work to your agents"));
         a.set_role(team::find(&a.ctx.config, "advisor"));
         assert_eq!(a.models(), ["a/deep", "a/deeper", "a/m", "a/spare"]);
         assert!(!has(&a, "Edit") && !has(&a, "Bash") && has(&a, "Read") && has(&a, "TodoWrite"));
-        assert!(a.system.contains("the agent `advisor`") && a.system.contains("Think the problem through") && a.system.contains("- Model: a/deep\n"));
-        let agents = a.tools.iter().find(|t| t.name == "Agent").unwrap().input_schema["properties"]["agent"]["enum"].to_string();
+        let Prompt { system, tools } = a.prompt();
+        assert!(system.contains("the agent `advisor`") && system.contains("Think the problem through") && system.contains("- Model: a/deep\n"));
+        let agents = tools.iter().find(|t| t.name == "Agent").unwrap().input_schema["properties"]["agent"]["enum"].to_string();
         assert_eq!(agents, r#"["explorer","researcher"]"#, "not one that may do more");
         assert_eq!((a.run_turn("hi".into()).await.unwrap().as_str(), a.model.as_str()), ("deep", "a/m"));
         // Agents that it calls stay as limited as it is, and its models stand in for theirs.
@@ -2170,7 +2315,7 @@ mod tests {
         })
         .await;
         a.set_chat_mode(true);
-        assert!(!a.tools.is_empty(), "Memory and Planner");
+        assert!(!a.prompt().tools.is_empty(), "Memory and Planner");
         assert_eq!(a.run_turn("hi".into()).await.unwrap(), "ok");
         let _ = std::fs::remove_dir_all(dir);
     }

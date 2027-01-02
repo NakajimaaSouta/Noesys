@@ -15,13 +15,14 @@ use crate::activity;
 use crate::checkpoint::{self, Changed, Checkpoint, Found, Look};
 use crate::config;
 use crate::journal::{self, Held, Kind, Run, Whose};
-use crate::permissions::real_path;
+use crate::permissions::{folder_path, real_path};
 use crate::proof::{self, Change, Comparison, Proof};
 pub mod review;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -47,6 +48,9 @@ struct FileChange {
     /// Did the file exist before and after the reply?
     before: bool,
     after: bool,
+    /// Who may read, write and run it (not on Windows), for when it has to be made anew.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode: Option<u32>,
     /// Folders the reply had to create for it.
     #[serde(default)]
     dirs: Vec<PathBuf>,
@@ -115,6 +119,12 @@ impl FileChange {
             Side::Before | Side::Found => format!("{}.before", self.n),
             Side::After => format!("{}.after", self.n),
         })
+    }
+
+    /// Look who may read, write and run the file now. When it is gone, what was known stays.
+    fn note_mode(&mut self) {
+        let now = if cfg!(unix) { std::fs::metadata(&self.path).ok() } else { None };
+        self.mode = now.and_then(|m| checkpoint::mode(&m)).or(self.mode);
     }
 
     /// The file's content on that side of the reply; None when it didn't exist.
@@ -231,13 +241,20 @@ fn chat_of(chat_dir: &Path) -> String {
     chat_dir.file_name().unwrap_or_default().to_string_lossy().into_owned()
 }
 
-/// Write the file, or delete it when there is no content.
-fn put(path: &Path, content: &Option<Vec<u8>>) -> std::io::Result<()> {
+/// Write the file, or delete it when there is no content. `mode`: see `FileChange`; one that is
+/// there keeps its own. From the first moment: what was private stays so.
+fn put(path: &Path, content: &Option<Vec<u8>>, mode: Option<u32>) -> std::io::Result<()> {
     let Some(bytes) = content else { return std::fs::remove_file(path) };
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, bytes)
+    let mut file = std::fs::OpenOptions::new();
+    file.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut file, mode.unwrap_or(0o666));
+    #[cfg(not(unix))]
+    let _ = mode;
+    file.open(path)?.write_all(bytes)
 }
 
 impl Recorder {
@@ -349,7 +366,8 @@ impl Recorder {
         let path = real_path(path);
         let (now, look) = (read(&path)?, journal::look(&path));
         let dirs = path.ancestors().skip(1).take_while(|d| !d.exists()).map(Path::to_path_buf).collect();
-        self.record(path, &now, dirs, (u64::MAX, look))?;
+        let i = self.record(path, &now, dirs, (u64::MAX, look))?;
+        self.files[i].note_mode();
         Ok(now)
     }
 
@@ -364,6 +382,7 @@ impl Recorder {
     fn left_at(&mut self, i: usize, content: &Option<impl AsRef<[u8]>>, tick: u64) {
         let kept = self.keep(&self.files[i], Side::After, content).is_ok();
         let f = &mut self.files[i];
+        f.note_mode();
         f.after = content.is_some();
         f.left = Some(Left { print: fingerprint(content), tick, kept });
         f.from = None;
@@ -464,6 +483,7 @@ impl Recorder {
             // It is in use. The end of the reply shows whether it can be read then.
             let kind = if was.is_some() { Kind::Edited } else { Kind::Created };
             let i = self.record(c.path, &c.before, c.dirs, then)?;
+            self.files[i].mode = c.mode.or(self.files[i].mode);
             journal::found(&self.chat, &file, kind, folder.since, was, None, false);
             return Ok(Some((i, kind)));
         };
@@ -475,6 +495,7 @@ impl Recorder {
         }
         let i = self.record(c.path, &c.before, c.dirs, then)?;
         let f = &mut self.files[i];
+        f.mode = c.mode.or(f.mode);
         f.shared |= whose == Whose::Shared;
         // What a tool of this reply wrote before is its own in any case.
         f.likely |= whose == Whose::Likely && f.left.is_none();
@@ -531,6 +552,7 @@ impl Recorder {
             n: i,
             before: was.is_some(),
             after: false,
+            mode: None,
             dirs,
             reverted: false,
             shared: false,
@@ -634,7 +656,7 @@ impl Recorder {
                 (f.touched, f.likely) = (false, false);
                 return Ok(Some(why));
             }
-            put(&f.path, &found)?;
+            put(&f.path, &found, f.mode)?;
             let (_, kind) = journal::wrote(&self.chat, &file, fingerprint(&now), fingerprint(&found));
             self.booked.extend(kind.map(|k| (f.path.clone(), k)));
         }
@@ -727,6 +749,7 @@ impl Recorder {
             self.keep(f, Side::After, &now)?;
             f.after = now.is_some();
         }
+        f.note_mode(); // a command can have changed nothing else
         Ok(true)
     }
 }
@@ -778,7 +801,7 @@ pub struct Step {
 
 /// Relative to the chat's folder when inside it.
 fn shown(path: &Path, cwd: &Path) -> String {
-    let p = path.strip_prefix(real_path(cwd)).map(Path::to_path_buf).unwrap_or_else(|_| config::plain_path(path));
+    let p = path.strip_prefix(folder_path(cwd)).map(Path::to_path_buf).unwrap_or_else(|_| config::plain_path(path));
     p.display().to_string().replace('\\', "/")
 }
 
@@ -821,7 +844,7 @@ pub fn revert(chat_dir: &Path, turn: &str, cwd: &Path, undo: bool, dry: bool) ->
             }
             let Some(file) = file else { return Ok((action, None)) };
             if now != target {
-                put(&f.path, &target)?;
+                put(&f.path, &target, f.mode)?;
                 let (_, kind) = journal::wrote(&chat, &file, fingerprint(&now), fingerprint(&target));
                 changed.extend(kind.map(|k| (f.path.clone(), k)));
             }
@@ -1335,6 +1358,48 @@ mod tests {
         let c = start(&mut r);
         r.command_ended(&c, c.changes());
         assert!(r.finish("").0.is_none());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_comes_back_is_as_private_as_before_and_can_be_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let (base, chat, ws) = setup("modes");
+        let (script, key, new) = (ws.join("run.sh"), ws.join("key"), ws.join("x/new.sh"));
+        let give = |p: &Path, mode| std::fs::set_permissions(p, PermissionsExt::from_mode(mode)).unwrap();
+        let modes = || [&script, &key, &new].map(|p| std::fs::metadata(p).map_or(0, |m| m.permissions().mode() & 0o777));
+        let go = std::sync::atomic::AtomicBool::new(false);
+        let command = |r: &mut Recorder, run: &dyn Fn()| {
+            let c = crate::checkpoint::take(&ws, &go).unwrap().unwrap();
+            r.command_starts(c.clone());
+            run();
+            r.command_ended(&c, c.changes());
+        };
+        for (p, mode) in [(&script, 0o644), (&key, 0o600)] {
+            std::fs::write(p, "x").unwrap();
+            give(p, mode);
+        }
+        let mut r = Recorder::new(&chat);
+        // The folder was looked at before this, and what the file holds stays the same.
+        command(&mut r, &|| give(&script, 0o755));
+        let changes: &dyn Fn() = &|| {
+            [&script, &key].iter().for_each(|p| std::fs::remove_file(p).unwrap());
+            std::fs::create_dir(ws.join("x")).unwrap();
+            std::fs::write(&new, "n").unwrap();
+        };
+        command(&mut r, changes);
+        assert_eq!(r.rollback(), Vec::<String>::new());
+        assert_eq!(modes(), [0o755, 0o600, 0]);
+        command(&mut r, changes);
+        command(&mut r, &|| give(&new, 0o700));
+        let id = r.finish("").0.unwrap();
+        for _ in 0..2 {
+            revert(&chat, &id, &ws, false, false).unwrap();
+            assert_eq!(modes(), [0o755, 0o600, 0]);
+            revert(&chat, &id, &ws, true, false).unwrap();
+            assert_eq!(modes(), [0, 0, 0o700]);
+        }
         let _ = std::fs::remove_dir_all(base);
     }
 

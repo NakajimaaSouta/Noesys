@@ -338,7 +338,12 @@ function inline(s) {
   const hold = (html) => `\u0000${held.push(html) - 1}\u0000`;
   const link = (url, html) => hold(`<a href="${url}" target="_blank" rel="noopener noreferrer">${html}</a>`);
   s = s.replace(/\u0000/g, '\uFFFD');
-  s = s.replace(/(`+)(?!`)(?:([^\n]*?[^`\n])\1(?!`))?/g, (all, ticks, c) => {
+  s = s.replace(/\\([*_~`$<>#]|(?<=\d\\)\.|(?<=^\s*\\)[-+])|(`+)(?!`)(?:([^\n]*?[^`\n])\2(?!`))?/gm, (all, sign, ticks, c, at) => {
+    if (sign) {
+      // After a backslash it is only a character. In an address it stays there, for the link.
+      const before = s.slice(Math.max(0, at - 200), at).split(/\s/).pop(), after = s.slice(at, at + 200).split(/\s/, 1)[0];
+      return before.includes('://') ? sign : hold(esc(isPath(before, after) ? all : sign));
+    }
     if (c == null) return all;
     if (ticks.length > 1) c = c.replace(/^ (.*\S.*) $/, '$1');
     return hold(`<code>${esc(c)}</code>`);
@@ -359,10 +364,22 @@ function inline(s) {
     return pre + link(url, url) + found.slice(url.length);
   });
   const fill = (t) => t.replace(/\u0000(\d+)\u0000/g, (_, i) => fill(held[+i]));
-  return fill(emphasis(s));
+  // The one tag that models write, as a cell of a table has no other way to begin a new line.
+  return fill(emphasis(s).replace(/&lt;br\s*\/?&gt;[ \t]*\n?/gi, '<br>'));
 }
 
+/// Whether the backslash between these two halves of a word is one of a path or a pattern, as
+/// in C:\temp\*.txt, ..\*.js, %TEMP%\_x, src\*.rs or \d+\.\d
+const isPath = (before, after) => /^["'(]?([a-z]:|%\w|\$[a-z]|~$|\.[.\\]*$)/i.test(before) || /\\[a-z\d]/i.test(before + after)
+  || (/\w$/.test(before) && /^\\\*\.\w/.test(after));
+
 const indentOf = (l) => l.match(/^\s*/)[0].replace(/\t/g, '    ').length;
+/// A line without the first `n` columns of its indentation, counted as above.
+function outdent(l, n) {
+  let i = 0;
+  for (; n > 0 && /\s/.test(l[i] || ''); i++) n -= l[i] === '\t' ? 4 : 1;
+  return ' '.repeat(Math.max(0, -n)) + l.slice(i);
+}
 const LIST_RE = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
 const FENCE_RE = /^\s*(?:(`{3,})([^`]*)|(~{3,})(.*))$/;
 const isBlockStart = (l) => FENCE_RE.test(l) || /^#{1,6}\s/.test(l) || /^\s*>/.test(l) || LIST_RE.test(l) || /^\s*([-*_])(\s*\1){2,}\s*$/.test(l);
@@ -377,15 +394,18 @@ function parseList(lines, i, depth) {
   while (i < lines.length) {
     const l = lines[i];
     if (!l.trim()) {
-      const next = lines[i + 1];
-      if (next !== undefined && cur && (indentOf(next) > base || (sameKind(next) && indentOf(next) === base))) { cur.lines.push(''); i++; continue; }
+      // The list goes on after them, or it ends here. Code often has two in a row.
+      let k = i + 1;
+      while (k < lines.length && !lines[k].trim()) k++;
+      const next = lines[k];
+      if (next !== undefined && cur && (indentOf(next) > base || (sameKind(next) && indentOf(next) === base))) { for (; i < k; i++) cur.lines.push(''); continue; }
       break;
     }
     const m = l.match(LIST_RE);
     const ind = indentOf(l);
     if (m && ind === base && !sameKind(l)) break;
     if (m && ind === base) { cur = { lines: [m[3]], off: base + m[2].length + 1 }; items.push(cur); i++; continue; }
-    if (cur && ind > base) { cur.lines.push(l.slice(Math.min(ind, cur.off))); i++; continue; }
+    if (cur && ind > base) { cur.lines.push(outdent(l, cur.off)); i++; continue; }
     if (cur && !isBlockStart(l)) { cur.lines.push(l.trim()); i++; continue; } // lazy continuation
     break;
   }
@@ -395,7 +415,8 @@ function parseList(lines, i, depth) {
     const t = first.match(/^\[([ xX])\]\s+(.*)$/);
     if (t) { box = `<span class="task">${t[1] === ' ' ? '☐' : '☑'}</span>`; first = t[2]; }
     const rest = it.lines.slice(1);
-    const body = rest.some((x) => x.trim()) ? inline(first) + md(rest.join('\n'), depth + 1) : inline(first);
+    const body = FENCE_RE.test(first) ? md([first, ...rest].join('\n'), depth + 1)
+      : rest.some((x) => x.trim()) ? inline(first) + md(rest.join('\n'), depth + 1) : inline(first);
     return `<li>${box}${body}</li>`;
   }).join('');
   return [ordered ? `<ol${start !== 1 ? ` start="${start}"` : ''}>${lis}</ol>` : `<ul>${lis}</ul>`, i];
@@ -427,13 +448,13 @@ function md(src, depth = 0) {
     const l = lines[i];
     let m = l.match(FENCE_RE);
     if (m) {
-      const fence = m[1] || m[3];
+      const fence = m[1] || m[3], indent = indentOf(l);
       const lang = (m[2] || m[4] || '').trim().match(/^[\w+#.-]*/)[0];
       // It ends at a line with only the same fence, at least as long.
       const ends = (x) => { const t = x.trim(); return t.length >= fence.length && t === fence[0].repeat(t.length); };
       const buf = [];
       i++;
-      while (i < lines.length && !ends(lines[i])) buf.push(lines[i++]);
+      while (i < lines.length && !ends(lines[i])) buf.push(outdent(lines[i++], indent));
       i++;
       out.push(codeBlock(buf.join('\n'), lang));
       continue;
@@ -766,13 +787,19 @@ function folderField(input) {
 /// its context is, its connectors, and the files it made and changed.
 const PANEL_WIDE = matchMedia('(min-width: 1100px)'); // narrower, it lies over the chat
 
+/// Is there room for it beside the chat? The built-in browser may have taken it.
+const panelFits = () => PANEL_WIDE.matches && !$('#main').classList.contains('narrow');
+
+/// The room has changed: show the panel where it fits, unless the user closed it.
+const fitPanel = () => showPanel(panelFits() && localStorage.getItem('noesys.panel') !== '0', false);
+
 const panelOpen = () => document.body.classList.contains('panel-open');
 
 function showPanel(on, remember = true) {
   const sc = $('#messages');
   const atBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 120;
   document.body.classList.toggle('panel-open', on);
-  if (remember && PANEL_WIDE.matches) localStorage.setItem('noesys.panel', on ? '1' : '0');
+  if (remember && panelFits()) localStorage.setItem('noesys.panel', on ? '1' : '0');
   fillPanel();
   if (atBottom && !isPage(S.view)) scrollBottom();
 }
@@ -921,7 +948,7 @@ function editSize(p) {
   return [b.length && '+' + b.length, a.length && '−' + a.length].filter(Boolean).join(' ');
 }
 
-const STEP_KINDS = { Edit: 'edit', Write: 'edit', Bash: 'run', Read: 'read', Grep: 'search', Glob: 'search', LS: 'search', WebSearch: 'web', WebFetch: 'web', TodoWrite: 'list' };
+const STEP_KINDS = { Edit: 'edit', Write: 'edit', Bash: 'run', Read: 'read', Grep: 'search', Glob: 'search', LS: 'search', WebSearch: 'web', WebFetch: 'web', TerminalRead: 'terminal', BrowserOpen: 'browse', BrowserTab: 'browse', BrowserRead: 'browse', BrowserAct: 'browse', TodoWrite: 'list' };
 
 /// Several steps in a few words: "Edited index.html, ran 2 commands, read 3 files".
 function stepsText(tools) {
@@ -936,6 +963,8 @@ function stepsText(tools) {
     some('read', of('read').map(fileOf).filter((f) => !worked.some((p) => fileOf(p) === f)), 'files'),
     times('search', 'searched the files', 'searched the files # times'),
     times('web', 'looked on the web', 'looked on the web # times'),
+    of('browse').length ? 'used the browser' : null,
+    of('terminal').length ? 'read your terminal' : null,
     times('other', 'used a tool', 'used # tools'),
   ].filter(Boolean).join(', ') || (of('list').length ? 'updated the task list' : 'thought');
   return text[0].toUpperCase() + text.slice(1);
@@ -947,7 +976,7 @@ function stepNow(p) {
   if (kind === 'edit') return 'Editing ' + name;
   if (kind === 'read') return 'Reading ' + name;
   if (kind === 'run') return 'Running ' + str((p.input || {}).command).trim().split('\n')[0];
-  return { search: 'Searching the files', web: 'Looking on the web', list: 'Updating the task list' }[kind] || 'Using ' + toolLabel(p.name);
+  return { search: 'Searching the files', web: 'Looking on the web', browse: 'Using the browser', terminal: 'Reading your terminal', list: 'Updating the task list' }[kind] || 'Using ' + toolLabel(p.name);
 }
 
 function toolArg(p) {
@@ -1556,6 +1585,7 @@ const TABS = [
   { k: 'models', label: 'Models', icon: 'cube', keys: 'default task fast model hide show', render: modelsTab },
   { k: 'images', label: 'Images', icon: 'image', keys: 'image generation dall-e gpt-image size quality vision picture', render: imagesTab },
   { k: 'search', label: 'Web Search', icon: 'globe', keys: 'internet websearch brave tavily searxng key', render: webSearchTab },
+  ...(BR_HAS ? [{ k: 'browser', label: 'Browser', icon: 'compass', keys: 'web pages tabs links search engine history cookies cache bookmarks passwords tracking assistant sign-ins delete data', render: browserTab }] : []),
   { k: 'personalization', label: 'Personalization', icon: 'brain', keys: 'memory remember forget personal preferences about me planner tasks events calendar schedule reminders notifications deadline', render: personalizationTab },
   { k: 'skills', label: 'Skills', icon: 'bolt', keys: 'skill slash command skill.md claude instructions', render: skillsTab },
   { k: 'mcp', label: 'MCP', icon: 'plug', keys: 'mcp model context protocol server tools connector integration npx', render: mcpTab },
@@ -2222,6 +2252,9 @@ function aboutTab(el) {
       kv('Projects', 'Ctrl+Shift+P'),
       kv('Toggle sidebar', 'Ctrl+Shift+S'),
       kv('Toggle side panel', 'Ctrl+Shift+E'),
+      kv('Terminal: open and close, one more', 'Ctrl+` · Ctrl+Shift+`'),
+      BR_HAS ? kv('Toggle the browser', 'Ctrl+Shift+B') : null,
+      BR_HAS ? kv('Browser: new tab, address', 'Ctrl+T · Ctrl+L') : null,
       kv('Sessions: go to one', 'Alt+1 … Alt+6'),
       kv('Sessions: maximize, minimize', 'Alt+↑ · Alt+↓'),
       kv('Sessions: new one', 'Alt+N'),
@@ -3102,7 +3135,7 @@ function route() {
   else if (S.chat || S.view !== 'chat' || S.draft.project) newChat();
   if (innerWidth <= 860 && !S.keepSidebar) document.body.classList.add('sb-closed');
   S.keepSidebar = false;
-  if (!PANEL_WIDE.matches) showPanel(false);
+  if (!panelFits()) showPanel(false);
 }
 
 // Desktop app (noesys app on Windows): the OS title bar is off, so the header
@@ -3166,7 +3199,7 @@ function bind() {
   $('#collapse').onclick = () => document.body.classList.add('sb-closed');
   $('#expand').onclick = () => document.body.classList.remove('sb-closed');
   $('#panel-btn').onclick = () => showPanel(!panelOpen());
-  PANEL_WIDE.addEventListener('change', () => showPanel(PANEL_WIDE.matches && localStorage.getItem('noesys.panel') !== '0', false));
+  PANEL_WIDE.addEventListener('change', fitPanel);
   $('#scrim').onclick = () => document.body.classList.add('sb-closed');
   $('#user-btn').onclick = (e) => userMenu(e.currentTarget);
   let searchTimer;
@@ -3344,11 +3377,15 @@ async function boot() {
   S.ui = { ...UI_DEFAULTS, theme: localStorage.getItem('noesys.theme') || 'dark' };
   setTheme(S.ui.theme);
   bind();
+  teMake();
+  brMake();
   initDesktopWindow();
   try { S.info = await api('/api/info'); } catch (e) { toast('Cannot reach Noesys: ' + e.message, true); return; }
   if (S.info.auth_required && !S.token) await askToken();
   try { S.ui = { ...S.ui, ...(await api('/api/ui-settings')) }; } catch { /* keep defaults */ }
   applyUi();
+  brStart();
+  teStart();
   refreshBudget();
   // A name set before profiles existed counts as a profile.
   if (!S.ui.profile_done && (!S.ui.name || S.ui.name === 'User')) await showWelcome();
@@ -3361,14 +3398,14 @@ async function boot() {
   renderHeader();
   // Open a linked chat or project right away instead of flashing the new-chat screen first.
   if (!/^#\/(c|p|w|projects|planner)/.test(location.hash)) renderThread();
-  if (PANEL_WIDE.matches) showPanel(localStorage.getItem('noesys.panel') !== '0', false);
+  if (panelFits()) fitPanel();
   const lists = Promise.all([loadChats(), refreshModels(), loadProjects()]);
   route();
   await lists;
   if (S.view === 'planner') drawPlanner(); // now with the names of the projects; not in the middle of a click
   if (S.view === 'workspace') { renderHeader(); return; }
   autoGrow();
-  $('#input').focus();
+  if (document.activeElement === document.body) $('#input').focus(); // or the user is somewhere already
 }
 
 boot();

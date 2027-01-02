@@ -22,7 +22,7 @@ struct CwdQuery {
 }
 
 fn cwd_of(st: &Shared, q: &CwdQuery) -> PathBuf {
-    q.cwd.as_deref().map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(|| st.cwd.clone())
+    q.cwd.as_deref().map(PathBuf::from).filter(|p| tools::aside(|| p.is_dir())).unwrap_or_else(|| st.cwd.clone())
 }
 
 async fn list(State(st): State<Shared>, Query(q): Query<CwdQuery>) -> Response {
@@ -122,9 +122,7 @@ async fn remove(UrlPath(name): UrlPath<String>) -> Response {
     if let Err(e) = std::fs::remove_dir_all(&dir) {
         return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
-    let mut s = SkillSettings::load();
-    s.disabled.retain(|n| n != &name);
-    let _ = s.save();
+    let _ = SkillSettings::update(|s| s.disabled.retain(|n| n != &name));
     Json(json!({"ok": true})).into_response()
 }
 
@@ -140,18 +138,19 @@ struct SettingsBody {
 }
 
 async fn put_settings(Json(b): Json<SettingsBody>) -> Response {
-    let mut s = SkillSettings::load();
-    if let Some(c) = b.include_claude {
-        s.include_claude = c;
-    }
-    if let (Some(n), Some(on)) = (b.name, b.enabled) {
-        s.disabled.retain(|x| x != &n);
-        if !on {
-            s.disabled.push(n);
+    let saved = SkillSettings::update(|s| {
+        if let Some(c) = b.include_claude {
+            s.include_claude = c;
         }
-    }
-    match s.save() {
-        Ok(()) => Json(json!({"ok": true, "include_claude": s.include_claude})).into_response(),
+        if let (Some(n), Some(on)) = (b.name, b.enabled) {
+            s.disabled.retain(|x| x != &n);
+            if !on {
+                s.disabled.push(n);
+            }
+        }
+    });
+    match saved {
+        Ok(s) => Json(json!({"ok": true, "include_claude": s.include_claude})).into_response(),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }

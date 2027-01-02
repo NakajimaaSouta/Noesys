@@ -317,13 +317,15 @@ pub async fn serve(config: Arc<Config>, router: Arc<Router>, cwd: PathBuf, expli
     let page = format!("http://{shown}/");
     crate::planner::reminders::on_click(move |to| crate::desktop::open_external(&format!("{page}{to}")));
     crate::planner::reminders::start();
-    axum::serve(listener, app).await?;
+    // At once, and not when the next one is there too: what is typed in a terminal comes back in small parts.
+    axum::serve(listener, app).tcp_nodelay(true).await?;
     Ok(())
 }
 
 /// The web UI and the /v1 gateway, ready to serve on any listener.
 pub fn build_app(config: Arc<Config>, router: Arc<Router>, cwd: PathBuf, explicit_config: Option<PathBuf>) -> axum::Router {
     if !cfg!(test) {
+        crate::terminal::offer();
         webui::recover(); // before anyone looks at the chats
         webui::adopt_chats();
         std::thread::spawn(|| {

@@ -23,6 +23,20 @@ async function emptyPlanner(api) {
 export const pageChecks = {
   // ---- What the model writes
 
+  async 'Claude leaves no empty box when it thinks without a word'({ page, api, mock }) {
+    await api.call('/api/connections/silent', 'PUT', { kind: 'anthropic', base_url: mock.url.replace(/\/v1$/, ''), models: ['claude-x'] });
+    const boxes = await page.run(async () => {
+      await T.open(await T.chat(null, { model: 'silent/claude-x' }));
+      send('#silent');
+      await T.until(() => $('#thread .msg.assistant .md')?.innerText.trim() === 'ok', 'the answer');
+      return document.querySelectorAll('#thread details.thinking').length;
+    });
+    mock.enough.add('silent');
+    await page.run(() => T.until(() => !S.busy, 'the end'));
+    await api.call('/api/connections/silent', 'DELETE');
+    equal(boxes, 0);
+  },
+
   async 'Model text cannot add scripts or attributes'({ page }) {
     const bad = await page.run(() => {
       const allowed = ['class', 'href', 'target', 'rel', 'alt', 'title', 'data-src', 'style', 'type', 'data-copy-code', 'start'];
@@ -586,6 +600,21 @@ export const pageChecks = {
   async 'Markdown: code blocks end where they should'({ page }) {
     const blocks = await page.run(() => ['```\n```js\nx\n```\nafter', '````md\n```\na\n```\n````\nz'].map((s) => T.html(s).querySelectorAll('.code').length));
     deepEqual(blocks, [1, 1]);
+  },
+
+  async 'Markdown: what belongs to a point of a list stays in it'({ page }) {
+    const r = await page.run(() => ['- a\n\tb', '1. a\n\t- b\n\t\t- c\n2. d', '1. a\n\n\t```sh\n\tnpm test\n\t```\n2. b', '1. a\n\n   ```py\n   import os\n\n\n   def f():\n       pass\n   ```\n\n2. b',
+      '- ```js\n  x\n  ```\n- b', '- a\n\n\n- b', 'a:\n\n  ```\n  b\n    c\n  ```']
+      .map((s) => md(s).replace(/<div class="code"><div.*?<\/div><pre><code>(.*?)<\/code><\/pre><\/div>/gs, (_, code) => `{${code.replace(/<[^>]*>/g, '')}}`)));
+    deepEqual(r, ['<ul><li>a<p>  b</p></li></ul>', '<ol><li>a<ul><li>b<ul><li>c</li></ul></li></ul></li><li>d</li></ol>', '<ol><li>a{npm test}</li><li>b</li></ol>',
+      '<ol><li>a{import os\n\n\ndef f():\n    pass}</li><li>b</li></ol>', '<ul><li>{x}</li><li>b</li></ul>', '<ul><li>a</li><li>b</li></ul>', '<p>a:</p>{b\n  c}']);
+  },
+
+  async 'Markdown: what a backslash escapes, and line breaks in a table'({ page }) {
+    const r = await page.run(() => ['\\*args and \\*\\*kw\\*\\*', 'node\\_modules \\`x\\` \\<b> 1\\. \\$5', 'my\\_own\\_var', '`\\*a\\*`', 'C:\\temp\\*.txt or D:\\*.js', '..\\*.js, %TEMP%\\_x\\_y, src\\*.rs, \\d+\\.\\d', 'https://h/a\\_b', '<br>']
+      .map((s) => T.html(s).firstChild.innerHTML.replace(/ target.*?>/, '>')));
+    deepEqual(r, ['*args and **kw**', 'node_modules `x` &lt;b&gt; 1. $5', 'my_own_var', '<code>\\*a\\*</code>', 'C:\\temp\\*.txt or D:\\*.js', '..\\*.js, %TEMP%\\_x\\_y, src\\*.rs, \\d+\\.\\d', '<a href="https://h/a_b">https://h/a_b</a>', '<br>']);
+    equal(await page.run(() => T.html('| a |\n|---|\n| x<br>y <br/> z |').querySelector('td').innerHTML), 'x<br>y <br>z');
   },
 
   async 'Markdown: asterisks that are not emphasis stay'({ page }) {

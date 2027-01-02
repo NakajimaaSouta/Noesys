@@ -3,8 +3,8 @@
 ; Produces dist\Noesys-<version>-Setup.exe (per-user install, no admin needed).
 
 #define AppName "Noesys"
-#define AppVersion "0.1.6"
-#define AppVerName "Noesys 0.1.6"
+#define AppVersion "0.1.7"
+#define AppVerName "Noesys 0.1.7"
 #define AppPublisher "Noesys"
 #define AppExe "noesys-desktop.exe"
 #define AppId "{{B15A4FCB-0019-4E7A-ABAF-C0F09B9CCE52}"

@@ -61,6 +61,22 @@ const WORKSPACE_JS: &[(&str, &str)] = &[
     ("notify.js", include_str!("webui/workspace/notify.js")),
     ("page.js", include_str!("webui/workspace/page.js")),
 ];
+const TERMINAL_CSS: &str = include_str!("webui/terminal/terminal.css");
+/// The scripts of the terminal by name, see index.html.
+const TERMINAL_JS: &[(&str, &str)] = &[
+    ("panel.js", include_str!("webui/terminal/panel.js")),
+    ("draw.js", include_str!("webui/terminal/draw.js")),
+    ("keys.js", include_str!("webui/terminal/keys.js")),
+];
+const BROWSER_CSS: &str = include_str!("webui/browser/browser.css");
+/// The scripts of the built-in browser by name, see index.html.
+const BROWSER_JS: &[(&str, &str)] = &[
+    ("pane.js", include_str!("webui/browser/pane.js")),
+    ("tabs.js", include_str!("webui/browser/tabs.js")),
+    ("bar.js", include_str!("webui/browser/bar.js")),
+    ("pages.js", include_str!("webui/browser/pages.js")),
+    ("settings.js", include_str!("webui/browser/settings.js")),
+];
 const ICON_PNG: &[u8] = include_bytes!("webui/icon.png");
 
 /// The answer to a request for one of the scripts in `list`.
@@ -87,6 +103,7 @@ macro_rules! tri {
 }
 
 mod agents;
+mod browser;
 mod projects;
 pub use projects::{adopt as adopt_chats, names as project_names};
 mod skills;
@@ -101,6 +118,7 @@ mod files;
 mod review;
 mod sessions;
 pub use sessions::{files_changed as session_changed_files, is_session, last_answer, leaves_note as session_leaves_note, sight as session_sight, writes as session_writes, was_told as session_was_told};
+mod terminal;
 mod unfinished;
 pub use unfinished::recover;
 
@@ -515,6 +533,10 @@ pub fn routes() -> axum::Router<Shared> {
         .route("/assets/planner/:script", get(|UrlPath(name): UrlPath<String>| async move { script(PLANNER_JS, &name) }))
         .route("/assets/workspace/workspace.css", get(|| async { asset("text/css; charset=utf-8", WORKSPACE_CSS) }))
         .route("/assets/workspace/:script", get(|UrlPath(name): UrlPath<String>| async move { script(WORKSPACE_JS, &name) }))
+        .route("/assets/terminal/terminal.css", get(|| async { asset("text/css; charset=utf-8", TERMINAL_CSS) }))
+        .route("/assets/terminal/:script", get(|UrlPath(name): UrlPath<String>| async move { script(TERMINAL_JS, &name) }))
+        .route("/assets/browser/browser.css", get(|| async { asset("text/css; charset=utf-8", BROWSER_CSS) }))
+        .route("/assets/browser/:script", get(|UrlPath(name): UrlPath<String>| async move { script(BROWSER_JS, &name) }))
         .route("/assets/icon.png", get(|| async { asset_png("image/png", ICON_PNG) }))
         .route("/api/info", get(info))
         .route("/api/quit", post(quit))
@@ -565,6 +587,8 @@ pub fn routes() -> axum::Router<Shared> {
         .merge(files::routes())
         .merge(review::routes())
         .merge(sessions::routes())
+        .merge(browser::routes())
+        .merge(terminal::routes())
 }
 
 // ---------------------------------------------------------------- UI settings
@@ -856,8 +880,9 @@ fn expand_home(p: &str) -> PathBuf {
 
 /// Canonical directory path, without Windows' \\?\ prefix.
 fn check_dir(p: &str) -> Result<String, Response> {
-    let path = std::fs::canonicalize(expand_home(p.trim())).map_err(|_| err(StatusCode::BAD_REQUEST, format!("folder not found: {p}")))?;
-    if !path.is_dir() {
+    let found = tools::aside(|| std::fs::canonicalize(expand_home(p.trim())).map(|path| (path.is_dir(), path)));
+    let (is_dir, path) = found.map_err(|_| err(StatusCode::BAD_REQUEST, format!("folder not found: {p}")))?;
+    if !is_dir {
         return Err(err(StatusCode::BAD_REQUEST, format!("not a folder: {p}")));
     }
     Ok(config::plain_path(&path).display().to_string())
@@ -1139,15 +1164,17 @@ async fn workspace_info(State(st): State<Shared>, Query(q): Query<WorkspaceQuery
         Ok(rest) => format!("~/{}", rest.to_string_lossy().replace('\\', "/")),
         Err(_) => cwd.to_string_lossy().replace('\\', "/"),
     };
-    let exists = cwd.is_dir();
-    let branch = if exists { git_branch(&cwd) } else { None };
+    let (exists, branch, instructions) = tools::aside(|| {
+        let exists = cwd.is_dir();
+        (exists, if exists { git_branch(&cwd) } else { None }, instruction_paths(&cwd))
+    });
     Json(json!({
         "path": cwd.display().to_string(),
         "name": name,
         "display": display,
         "exists": exists,
         "git_branch": branch,
-        "instructions": instruction_paths(&cwd),
+        "instructions": instructions,
     }))
     .into_response()
 }
@@ -1169,7 +1196,7 @@ async fn pick_folder(State(st): State<Shared>, headers: HeaderMap, Json(b): Json
         return err(StatusCode::CONFLICT, "the folder picker is already open");
     }
     let asked = st.cwd.join(expand_home(b.start.trim()));
-    let start = config::plain_path(if asked.is_dir() { &asked } else { &st.cwd });
+    let start = config::plain_path(if tools::aside(|| asked.is_dir()) { &asked } else { &st.cwd });
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         // A panic must not leave the picker marked as open.
@@ -1757,6 +1784,7 @@ async fn remove_chat(st: &Shared, id: &str) {
     }
     sessions::deleted(id, project.as_deref());
     drop(chats);
+    crate::browser::tool::forget(id);
     delete_unused_images(images);
 }
 
@@ -2077,7 +2105,7 @@ fn rewind(agent: &mut Agent, idx: usize) -> Vec<String> {
 fn start_recording(h: &ChatHandle, agent: &Agent, id: &str, replaces: &[String]) {
     let dir = changes::chat_dir(id);
     let mut r = changes::Recorder::new(&dir);
-    r.root = crate::permissions::real_path(&agent.ctx.cwd);
+    r.root = permissions::folder_path(&agent.ctx.cwd);
     if let Err(e) = r.take_over(&dir, replaces) {
         h.emit(json!({"type": "notice", "text": format!("the file changes of the replaced reply can't be reverted any more: {e:#}")}));
     }

@@ -10,22 +10,26 @@ use crate::types::ToolSpec;
 use serde_json::{json, Map, Number, Value};
 
 /// What other agents call these tools; models learn from their transcripts.
-const NAMES: [(&str, &[&str]); 11] = [
+const NAMES: [(&str, &[&str]); 14] = [
     ("Read", &["readfile", "openfile", "viewfile", "view", "cat"]),
     ("Write", &["writefile", "writetofile", "createfile"]),
     ("Edit", &["editfile", "strreplace", "replaceinfile", "replace", "searchreplace"]),
     ("Glob", &["findfiles", "filesearch", "globsearch"]),
     ("Grep", &["grepsearch", "searchfilecontent", "ripgrep", "searchfiles"]),
     ("LS", &["listdir", "listdirectory", "listfiles"]),
+    ("TerminalRead", &["readterminal", "terminaloutput", "getterminaloutput"]),
     ("Bash", &["shell", "powershell", "terminal", "exec", "runcommand", "execcommand", "executecommand", "runshellcommand", "runterminalcmd"]),
     ("BashOutput", &["shelloutput", "commandoutput", "taskoutput", "getterminaloutput", "commandstatus", "killshell", "killbash", "killterminal", "killcommand", "taskstop"]),
     ("TodoWrite", &["writetodos", "updatetodos", "todo"]),
     ("WebFetch", &["fetch", "fetchurl"]),
+    // Not "navigate" or "read_page": MCP servers for browsers have tools with these names.
+    ("BrowserOpen", &["openbrowser", "openurl", "openpage"]),
+    ("BrowserAct", &["browseraction", "browseractions", "browserinteract"]),
     ("AskUser", &["askuserquestion", "askquestion", "askfollowupquestion", "question", "ask"]),
 ];
 
 /// What they call the arguments: the tools, the argument, the other names.
-const ARGUMENTS: [(&[&str], &str, &[&str]); 16] = [
+const ARGUMENTS: [(&[&str], &str, &[&str]); 21] = [
     (&["Read", "Write", "Edit", "GenerateImage"], "file_path", &["path", "file", "filename", "absolutepath", "targetfile"]),
     (&["Write"], "content", &["contents", "text", "filetext", "code"]),
     (&["Edit"], "old_string", &["oldstr", "old", "oldtext", "search", "find"]),
@@ -38,8 +42,13 @@ const ARGUMENTS: [(&[&str], &str, &[&str]); 16] = [
     (&["Bash"], "background", &["runinbackground", "isbackground"]),
     (&["BashOutput"], "id", &["bashid", "shellid", "taskid", "commandid", "terminalid", "number"]),
     (&["BashOutput"], "wait_ms", &["timeout", "timeoutms", "wait"]),
-    (&["WebFetch", "WebAudit"], "url", &["uri", "link"]),
+    (&["WebFetch", "WebAudit", "BrowserOpen"], "url", &["uri", "link"]),
+    (&["BrowserOpen", "BrowserTab", "BrowserRead", "BrowserAct"], "picture", &["screenshot", "image"]),
+    (&["BrowserRead"], "find", &["query", "search"]),
+    (&["BrowserAct"], "steps", &["actions"]),
     (&["WebSearch"], "query", &["q", "searchquery", "search"]),
+    (&["TerminalRead"], "terminal", &["id", "terminalid", "number", "tab"]),
+    (&["TerminalRead"], "lines", &["count", "limit", "tail", "numlines"]),
     (&["AskUser"], "options", &["choices", "answers", "suggestions"]),
     (&["AskUser"], "multiple", &["multiselect", "allowmultiple"]),
 ];
@@ -117,7 +126,9 @@ fn meant<'a>(tools: &'a [ToolSpec], name: &str) -> Option<&'a str> {
     if written.is_empty() {
         return None;
     }
-    let ours = NAMES.iter().find(|(_, others)| others.contains(&written.as_str())).map(|(n, _)| plain(n));
+    // A name that two of them have elsewhere means the first one that is there.
+    let mut ours = NAMES.iter().filter(|(_, others)| others.contains(&written.as_str())).map(|(n, _)| plain(n));
+    let ours = ours.find(|n| tools.iter().any(|t| plain(&t.name) == *n));
     let mut found = tools.iter().filter(|t| Some(plain(&t.name)) == ours || plain(&t.name) == written);
     if let Some(tool) = found.next() {
         return found.next().is_none().then_some(&tool.name);
@@ -301,6 +312,17 @@ mod tests {
             ("", ""),
         ] {
             assert_eq!(repaired(written, json!({})).0, meant, "{written}");
+        }
+        // The output of a terminal is that of the user's, when there is one. A command never goes there.
+        let mut tools = super::super::specs(false, &Default::default());
+        tools.retain(|t| t.name != "TerminalRead");
+        for (written, without, with) in [("get_terminal_output", "BashOutput", "TerminalRead"), ("terminal", "Bash", "Bash"), ("read_terminal", "read_terminal", "TerminalRead")] {
+            let all: Vec<ToolSpec> = tools.iter().cloned().chain([crate::terminal::spec()]).collect();
+            for (tools, meant) in [(&tools, without), (&all, with)] {
+                let mut name = written.to_string();
+                repair(tools, &mut name, &mut json!({}));
+                assert_eq!(name, meant, "{written}");
+            }
         }
         // Only a tool that the model was given.
         let (mut name, mut input) = ("shell".to_string(), json!({"cmd": "ls"}));

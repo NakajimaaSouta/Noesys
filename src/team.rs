@@ -29,7 +29,7 @@ impl Access {
             // It has no commands to look after.
             (Access::Read, _) if tool == "BashOutput" => false,
             (Access::All, _) | (_, Class::ReadOnly) => true,
-            (Access::Read, _) => matches!(tool, "WebFetch" | "WebSearch"),
+            (Access::Read, _) => matches!(tool, "WebFetch" | "WebSearch" | "BrowserOpen" | "BrowserTab" | "TerminalRead"),
             // Nobody knows what an MCP tool changes, unless its server says that it doesn't.
             (Access::Run, class) => class == Class::Exec && !tool.starts_with("mcp__"),
         }

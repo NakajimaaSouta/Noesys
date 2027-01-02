@@ -283,7 +283,7 @@ fn read_all(store: &Store, project: &str, stamp: Option<Stamp>) -> anyhow::Resul
 
 /// The folder of a project, if it has one.
 fn folder(cwd: &str) -> Option<PathBuf> {
-    (!cwd.trim().is_empty()).then(|| permissions::real_path(std::path::Path::new(cwd)))
+    (!cwd.trim().is_empty()).then(|| permissions::folder_path(std::path::Path::new(cwd)))
 }
 
 fn who(kept: &Kept, meta: &ChatMeta) -> Who {
@@ -451,7 +451,7 @@ fn wants(tool: &str, summary: &str, cwd: &str) -> String {
         "Bash" => ("run", of),
         "Write" | "Edit" => ("change", inside.map(str::to_string).unwrap_or(of)),
         "GenerateImage" => ("make the picture", inside.map(str::to_string).unwrap_or(of)),
-        "WebFetch" => ("open", reqwest::Url::parse(&of).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default()),
+        "WebFetch" | "BrowserOpen" => ("open", reqwest::Url::parse(&of).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default()),
         "WebAudit" => ("test", reqwest::Url::parse(&of).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default()),
         "WebSearch" => ("search the web for", of),
         "Read" | "Glob" | "Grep" | "LS" => ("look at", of),
@@ -465,7 +465,10 @@ fn wants(tool: &str, summary: &str, cwd: &str) -> String {
         "Bash" => "run a command",
         "Write" | "Edit" => "change a file",
         "GenerateImage" => "make a picture",
-        "WebFetch" => "open a web page",
+        "WebFetch" | "BrowserOpen" => "open a web page",
+        "BrowserTab" => "see the page you have open",
+        "TerminalRead" => "read your terminal",
+        "BrowserAct" => "use a web page",
         "WebSearch" => "search the web",
         "PortScan" => "scan the ports of a computer",
         "WebAudit" => "test a website",
@@ -1500,6 +1503,8 @@ mod tests {
         assert_eq!(wants("Bash", "Bash(npm  test)", cwd), "Wants to run npm test");
         assert_eq!(wants("Write", file, cwd), "Wants to change a.js");
         assert_eq!(wants("WebFetch", "WebFetch(https://user:secret@example.com/a?b)", cwd), "Wants to open example.com");
+        assert_eq!(wants("BrowserOpen", "BrowserOpen(http://localhost:3000/cart)", cwd), "Wants to open localhost");
+        assert_eq!(wants("BrowserAct", "BrowserAct(click 3)", cwd), "Wants to use a web page");
         assert_eq!(wants("Bash", "", cwd), "Wants to run a command");
         assert_eq!(wants("mcp__x__add", "mcp__x__add(y)", cwd), "Wants to use add");
         let long = wants("Bash", &format!("Bash({})", "ä".repeat(100)), cwd);
@@ -2131,7 +2136,8 @@ mod tests {
             let pages = s.spawn(|| {
                 let mut pages = Vec::new();
                 for i in 0.. {
-                    if over.load(Ordering::SeqCst) {
+                    // On a busy computer only few get to come before it is over.
+                    if over.load(Ordering::SeqCst) && pages.len() > 10 {
                         break;
                     }
                     let page = connect(&p.id).unwrap();

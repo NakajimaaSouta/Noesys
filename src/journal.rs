@@ -37,7 +37,7 @@
 //! (`ToolCtx::changes`), a file (`hold`), the journal itself.
 
 use crate::checkpoint::{Checkpoint, Look};
-use crate::permissions::real_path;
+use crate::permissions::{asked_path, real_path};
 use crate::tools::ToolCtx;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -75,13 +75,10 @@ pub struct Touch {
     pub unseen: bool,
 }
 
-/// The newest change of `path` by each other chat, newest first.
+/// The newest change of `path` by each other chat, newest first. The user may not have been asked
+/// about it yet.
 pub fn by_others(ctx: &ToolCtx, path: &Path) -> Vec<Touch> {
-    if ctx.chat.is_empty() {
-        return Vec::new(); // the terminal
-    }
-    let seen = ctx.last_seen(path);
-    journal().by_others(&ctx.chat, &key(&real_path(path)), seen)
+    if ctx.chat.is_empty() { Vec::new() } else { by_others_at(ctx, &asked_path(path, &ctx.cwd)) }
 }
 
 /// The same for a path that is the real one already. It doesn't look at the disk when no other
@@ -89,7 +86,7 @@ pub fn by_others(ctx: &ToolCtx, path: &Path) -> Vec<Touch> {
 pub fn by_others_at(ctx: &ToolCtx, real: &Path) -> Vec<Touch> {
     let key = key(real);
     if ctx.chat.is_empty() || journal().by_others(&ctx.chat, &key, None).is_empty() {
-        return Vec::new();
+        return Vec::new(); // also in the terminal, which has one chat only
     }
     let seen = ctx.last_seen(real);
     journal().by_others(&ctx.chat, &key, seen)

@@ -129,8 +129,9 @@ fn running(f: impl FnOnce(&mut HashSet<u32>)) {
     f(RUNNING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new))
 }
 
-/// End every command and MCP server that is still running: the app is closing.
+/// End every command, MCP server and terminal that is still running: the app is closing.
 pub fn kill_all() {
+    crate::terminal::close_all();
     let mut pids = HashSet::new();
     running(|r| pids = std::mem::take(r));
     let kills: Vec<_> = pids.into_iter().map(|pid| std::thread::spawn(move || kill_tree(pid))).collect();

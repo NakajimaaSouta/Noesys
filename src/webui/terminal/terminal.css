@@ -1,0 +1,79 @@
+/* The user's terminals: a panel below the chat with tabs, and what the shown one has on its screen. */
+
+#column { position: relative; flex: 1; min-width: 0; display: flex; flex-direction: column; }
+#column > #main { min-height: 0; }
+
+:root { --te-row: 16px; }
+[data-theme] {
+  --te-bg: var(--code-bg); --te-fg: var(--text); --te-weight: 350; /* light on dark looks bolder than it is */
+  /* As the color of text, on the color of the panel. */
+  --t0: #55534d; --t1: #f0837e; --t2: #8fcb8b; --t3: #e5bf6a; --t4: #82b1f5; --t5: #d39be8; --t6: #6fc7c9; --t7: #d6d3c8;
+  --t8: #8a887f; --t9: #ff9f99; --t10: #a9e0a4; --t11: #f5d68a; --t12: #a5c9ff; --t13: #e6b9f5; --t14: #95e0e1; --t15: #fff;
+  /* As the color behind text: white can be read on them, and black too. */
+  --b0: #131211; --b1: #b04a43; --b2: #4f8f50; --b3: #a37a2c; --b4: #4472b8; --b5: #8f5aa8; --b6: #398587; --b7: #cbc8bc;
+  --b8: #55534d; --b9: #c85f57; --b10: #67a765; --b11: #c2963f; --b12: #5c8bd4; --b13: #a873c2; --b14: #4b9ea0; --b15: #f5f4ed;
+}
+[data-theme="light"] {
+  --te-weight: 400;
+  --t0: #2b2a27; --t1: #b3261e; --t2: #2b733a; --t3: #855600; --t4: #2459a8; --t5: #84399c; --t6: #176b74; --t7: #4a4944;
+  --t8: #716f67; --t9: #c4352b; --t10: #2f7f3f; --t11: #915f00; --t12: #2d69c4; --t13: #9546b0; --t14: #1a7a83; --t15: #1f1e1d;
+}
+/* On a color of their own, black and white are just that, in every theme. */
+.te-on { --t0: #131211; --t7: #efede4; --t15: #fff; --te-fg: var(--text); }
+
+/* ---------- the panel ---------- */
+#terminal-btn.on { background: var(--bg-3); color: var(--text); }
+#te-split { position: relative; flex: none; height: 6px; border-bottom: 1px solid var(--divider); background: var(--bg); cursor: row-resize; touch-action: none; outline: 0; }
+#te-split::after { content: ''; position: absolute; inset: auto 0 -1px; height: 2px; background: var(--accent); opacity: 0; transition: opacity .15s; }
+#te-split:is(:hover, :focus-visible)::after, .te-pulled #te-split::after { opacity: .8; }
+.te-pulled { cursor: row-resize; user-select: none; -webkit-user-select: none; }
+#terminal { flex: none; display: flex; flex-direction: column; min-height: 0; background: var(--te-bg); }
+.te-strip { flex: none; display: flex; align-items: center; gap: 2px; height: 36px; padding: 0 8px; background: var(--bg); }
+.te-strip > .icon-btn { width: 28px; height: 28px; border-radius: 8px; }
+.te-strip > .icon-btn svg { width: 16px; height: 16px; }
+.te-strip > .te-more { width: 18px; margin-left: -3px; }
+.te-strip > .te-more svg { width: 13px; height: 13px; }
+.te-tabs { flex: 0 1 auto; display: flex; gap: 2px; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.te-tabs::-webkit-scrollbar { display: none; }
+.te-tab { flex: 0 1 auto; min-width: 72px; max-width: 220px; height: 28px; display: flex; align-items: center; gap: 4px; padding: 0 4px 0 10px; border-radius: 8px; font-size: 12.5px; color: var(--text-2); cursor: pointer; user-select: none; -webkit-user-select: none; }
+.te-tab:hover { background: var(--bg-2); }
+.te-tab.on { background: var(--bg-3); color: var(--text); }
+.te-tab.over .te-name { text-decoration: line-through; color: var(--text-3); }
+.te-tab:focus-visible { outline-offset: -2px; }
+.te-name { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.te-x { display: inline-grid; place-items: center; flex: none; width: 20px; height: 20px; border-radius: 6px; color: var(--text-3); opacity: 0; }
+.te-x svg { width: 12px; height: 12px; }
+.te-tab:is(:hover, .on) .te-x { opacity: 1; }
+.te-x:hover { background: var(--bg-4); color: var(--text); }
+@media (hover: none) { .te-x { opacity: 1; } }
+
+/* ---------- what it shows ---------- */
+.te-body { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.te-view { flex: 1; min-height: 0; overflow: auto scroll; isolation: isolate; padding: 8px 4px 8px 14px; background: var(--te-bg); color: var(--te-fg); cursor: text; outline: 0; }
+.te-view::-webkit-scrollbar-corner { background: transparent; }
+.te-paper { position: relative; min-height: 100%; font: var(--te-weight) 13px/var(--te-row) var(--mono); font-variant-ligatures: none; letter-spacing: 0; white-space: pre; tab-size: 8; }
+.te-row { height: var(--te-row); content-visibility: auto; }
+.te-cell { display: inline-block; width: 1ch; height: var(--te-row); overflow: hidden; vertical-align: top; text-align: center; }
+.te-dim { opacity: .62; }
+.te-view.te-link { cursor: pointer; }
+.te-view.te-mouse { cursor: default; }
+::highlight(te-link) { text-decoration: underline; color: var(--accent); }
+.te-probe { position: absolute; top: 0; left: 0; width: 0; height: 0; overflow: hidden; visibility: hidden; }
+.te-probe > span { display: inline-block; height: var(--te-row); }
+.te-note { flex: none; margin: 0; padding: 8px 14px; border-top: 1px solid var(--divider); font-size: 13px; color: var(--text-2); }
+
+.te-cursor { position: absolute; width: 1ch; height: var(--te-row); pointer-events: none; animation: te-blink 1.1s step-end infinite; }
+.te-cursor.block { background: #f5f4ed; mix-blend-mode: difference; }
+.te-cursor.bar { width: 2px; background: var(--accent); }
+.te-cursor.under { border-bottom: 2px solid var(--accent); }
+.te-cursor.still, .te-view:not(.te-in) .te-cursor { animation: none; }
+/* The keyboard is somewhere else. */
+.te-view:not(.te-in) .te-cursor { opacity: .6; }
+.te-view:not(.te-in) .te-cursor.block { background: none; border: 1px solid #f5f4ed; }
+@keyframes te-blink { 50% { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .te-cursor { animation: none; } }
+
+.te-input { position: absolute; z-index: -1; width: 1ch; height: var(--te-row); margin: 0; padding: 0; border: 0; outline: 0; resize: none; overflow: hidden; opacity: 0; font: inherit; white-space: pre; }
+/* What an input method is still composing can be seen. */
+.te-input.te-composing { z-index: 2; width: 40ch; max-width: 100%; opacity: 1; background: var(--te-bg); color: var(--te-fg); text-decoration: underline; }
+.te-input.te-menu { z-index: 2; width: 24px; height: 24px; }

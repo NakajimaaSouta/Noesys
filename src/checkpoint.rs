@@ -82,9 +82,21 @@ pub fn look(m: &Metadata) -> Look {
     (m.len(), m.modified().ok())
 }
 
+/// Who may read, write and run a file. Windows doesn't keep that with the file.
+pub fn mode(m: &Metadata) -> Option<u32> {
+    #[cfg(unix)]
+    return Some(std::os::unix::fs::MetadataExt::mode(m) & 0o777);
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        None
+    }
+}
+
 #[derive(Clone)]
 struct Entry {
     look: Look,
+    mode: Option<u32>,
     /// None when no copy could be kept.
     blob: Option<Arc<Blob>>,
 }
@@ -104,7 +116,7 @@ pub struct Checkpoint {
 
 #[derive(Default)]
 struct Scan {
-    files: Vec<(PathBuf, Look)>,
+    files: Vec<(PathBuf, Look, Option<u32>)>,
     dirs: HashSet<PathBuf>,
 }
 
@@ -132,8 +144,8 @@ fn scan(root: &Path, cancel: Option<&AtomicBool>) -> Result<Scan> {
         if t.is_dir() {
             out.dirs.insert(e.into_path());
         } else if t.is_file() {
-            let look = e.metadata().map(|m| look(&m)).unwrap_or((0, None));
-            out.files.push((e.into_path(), look));
+            let (look, mode) = e.metadata().map(|m| (look(&m), mode(&m))).unwrap_or(((0, None), None));
+            out.files.push((e.into_path(), look, mode));
             if out.files.len() > MAX_FILES {
                 bail!("it has more than {MAX_FILES} files, not counting ignored ones");
             }
@@ -172,7 +184,7 @@ impl Store {
         let scan = scan(&self.root, Some(cancel))?;
         let mut files = HashMap::with_capacity(scan.files.len());
         let (mut todo, mut bytes) = (Vec::new(), 0);
-        for (path, look) in scan.files {
+        for (path, look, mode) in scan.files {
             let known = self.last.as_ref().and_then(|c| c.files.get(&path)).filter(|e| e.look == look && look.1.is_some());
             let blob = known.and_then(|e| e.blob.clone());
             let fits = look.0 <= MAX_FILE_BYTES && bytes + look.0 <= MAX_BYTES;
@@ -182,7 +194,7 @@ impl Store {
             if blob.is_none() && fits {
                 todo.push(path.clone());
             }
-            files.insert(path, Entry { look, blob });
+            files.insert(path, Entry { look, mode, blob });
         }
         let copy = |path: &PathBuf| {
             // One that is locked or just went away gets no copy.
@@ -282,6 +294,8 @@ pub struct Changed {
     pub path: PathBuf,
     /// The content at the checkpoint; None when the file didn't exist.
     pub before: Option<Vec<u8>>,
+    /// See `mode`, at the checkpoint too.
+    pub mode: Option<u32>,
     /// Folders on the way to it that didn't exist.
     pub dirs: Vec<PathBuf>,
 }
@@ -324,7 +338,7 @@ impl Checkpoint {
     /// One that saw these files at that time, without copies.
     #[cfg(test)]
     pub fn of(root: &Path, files: &[(&str, Option<Look>)], (since, ready): (u64, u64)) -> Arc<Checkpoint> {
-        let files = files.iter().filter_map(|(p, look)| Some((p.into(), Entry { look: (*look)?, blob: None }))).collect();
+        let files = files.iter().filter_map(|(p, look)| Some((p.into(), Entry { look: (*look)?, mode: None, blob: None }))).collect();
         Arc::new(Checkpoint { since, ready, root: root.into(), files, dirs: HashSet::new(), rules: Vec::new(), taken: SystemTime::now() })
     }
 
@@ -345,7 +359,7 @@ impl Checkpoint {
         let mut unseen: HashMap<&PathBuf, &Entry> = self.files.iter().collect();
         let mut same_rules = self.rules == rules(&self.root);
         let is_rule = |p: &Path| p.file_name().is_some_and(|n| n == ".gitignore" || n == ".ignore");
-        for (path, look) in now.files {
+        for (path, look, _) in now.files {
             let Some(e) = unseen.remove(&path) else {
                 same_rules &= !is_rule(&path);
                 created.push(path);
@@ -382,7 +396,7 @@ impl Checkpoint {
                 out.lost.push((path, NO_COPY));
             } else {
                 let dirs = path.ancestors().skip(1).take_while(|d| *d != self.root && !self.dirs.contains(*d)).map(Path::to_path_buf).collect();
-                out.changed.push(Changed { path, before: None, dirs });
+                out.changed.push(Changed { path, before: None, mode: None, dirs });
             }
         }
         out.changed.sort_by(|a, b| (a.before.is_none(), &a.path).cmp(&(b.before.is_none(), &b.path)));
@@ -403,7 +417,7 @@ impl Checkpoint {
         if now.as_ref().is_some_and(|m| m.len() > MAX_FILE_BYTES) {
             out.lost.push((path, NO_COPY));
         } else if now.is_none_or(|m| m.len() != before.len() as u64) || std::fs::read(&path).map_or(true, |b| b != before) {
-            out.changed.push(Changed { path, before: Some(before), dirs: Vec::new() });
+            out.changed.push(Changed { path, before: Some(before), mode: e.mode, dirs: Vec::new() });
         }
     }
 }

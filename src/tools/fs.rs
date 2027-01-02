@@ -949,6 +949,7 @@ mod tests {
         assert_eq!(others(&a, "f.txt"), of_b(Kind::Deleted, true));
         assert!(read(&a, &input).is_err());
         assert_eq!(others(&a, "f.txt"), of_b(Kind::Deleted, false));
+        assert!(!journal::by_others_at(&a, &crate::permissions::real_path(&f))[0].unseen, "whatever the path looks like");
         let _ = std::fs::remove_dir_all(dir);
     }
 

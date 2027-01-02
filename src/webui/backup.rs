@@ -52,7 +52,9 @@ async fn upload(State(st): State<Shared>, body: axum::body::Bytes) -> Response {
     let data = body.to_vec();
     let restore = move || {
         crate::activity::flush();
-        crate::backup::restore(&data)
+        let done = crate::backup::restore(&data);
+        crate::browser::store::read_again();
+        done
     };
     let result = tokio::task::spawn_blocking(restore).await;
     sessions::recheck();

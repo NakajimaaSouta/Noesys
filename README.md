@@ -44,7 +44,7 @@ Noesys shows its window with Microsoft's WebView2 Runtime. Windows 11 already ha
 
 On Linux, Noesys opens in your browser and keeps running when you close the tab. To end it, click your name at the bottom left and choose **Quit Noesys**.
 
-Three things exist only on Windows so far: a window of its own, the folder picker (on Linux you type the path) and the schedule's reminders.
+Four things exist only on Windows so far: a window of its own, the [browser](#browser) in it, the folder picker (on Linux you type the path) and the schedule's reminders.
 
 ### Updates
 
@@ -121,6 +121,67 @@ One project, up to six chats that work on it at the same time: one on the user i
 | Alt+N | new session |
 | Alt+Up, Alt+Down | maximize, minimize |
 | Ctrl+Shift+E | side panel |
+
+</details>
+
+### Browser
+
+The app for Windows has a browser beside the chat. The compass at the top right opens it, or Ctrl+Shift+B. It shows pages with WebView2, the engine of Microsoft Edge.
+
+- It has tabs, bookmarks, a history, downloads, zoom, search on the page and developer tools. The tabs of the last time are there again at the next start.
+- Links in chats open in it. With Shift, a link opens in your own browser.
+- The paper clip next to the address adds the text of the page, or a picture of what you see, to your message. A right click on a page does that too, also with only what you selected.
+- The agent can use it: it opens the page it is working on, clicks, types, and reads what changed and what the console says. You can watch it, and it asks you before it opens or does something.
+- It works in tabs of its own, where it isn't signed in as you. If you want help with the page you have open, say so. It then asks for that tab, and may use it only on that site until you take it back.
+- It can't open Noesys itself or files outside the folder, and it doesn't download anything. When a page asks for a file, you choose it.
+- What you type goes to the search engine only when you press Enter.
+
+**Settings → Browser** changes the search engine and where links open, deletes the history and cookies, and turns the browser off for the agent.
+
+<details>
+<summary>Keys</summary>
+
+| | |
+|---|---|
+| Ctrl+Shift+B | open or close the browser |
+| Ctrl+T | new tab |
+| Ctrl+L | address |
+
+These work in the browser:
+
+| | |
+|---|---|
+| Ctrl+W, Ctrl+Shift+T | close the tab, open it again |
+| Ctrl+Tab, Ctrl+1 to Ctrl+9 | go to another tab |
+| Alt+Left, Alt+Right, F5 | back, forward, reload |
+| Ctrl+F, Ctrl+P | search on the page, print |
+| Ctrl+D, Ctrl+H, Ctrl+J | bookmark, history, downloads |
+| Ctrl+Plus, Ctrl+Minus, Ctrl+0 | zoom |
+| F12 | developer tools |
+
+</details>
+
+### Terminal in the app
+
+The button with the prompt at the top right opens a terminal below the chat, in the folder you work in. So does Ctrl+`.
+
+- It is a real shell: PowerShell, Command Prompt or Git Bash on Windows, and your own shell on Linux. Programs that fill the screen work too, such as vim or less.
+- Every terminal has a tab. What runs in it goes on when you close the panel or reload the page. It ends when you close the tab or quit Noesys.
+- A click on a web address opens it. Ctrl+C copies what is selected. When nothing is selected, it stops the program.
+- The paper clip adds what you selected, or the last 200 lines, to your message.
+- The agent can read it, for example when you ask why your server stopped. It asks you first, because it sees everything that is shown there. It can't type there: its own commands run apart from your terminals.
+
+<details>
+<summary>Keys</summary>
+
+| | |
+|---|---|
+| Ctrl+` | go to the terminal, or close it when you are in it |
+| Ctrl+Shift+` | one more terminal |
+| Ctrl+Shift+C, Ctrl+V | copy, paste |
+| Shift+Page Up, Shift+Page Down | scroll |
+
+In the terminal, Ctrl with a letter belongs to the shell, and Ctrl+Shift with a letter to Noesys.
 
 </details>
 
@@ -358,6 +419,10 @@ Requests are marked for prompt caching, so long chats pay the lower cache price 
 | Bash | runs a command: PowerShell on Windows, bash or sh on Linux; also in the background, where it goes on when it takes long | yes |
 | BashOutput | reads what a command in the background prints, or stops it | no |
 | WebFetch, WebSearch | read a web page; search the web, when that is set up | yes |
+| BrowserOpen, BrowserAct | open a page in the [browser](#browser); click and type on it | yes |
+| BrowserTab | uses the tab you have open | yes |
+| TerminalRead | reads your terminal in the app | yes |
+| BrowserRead | reads the page in its tab, also as a picture, and the console | no |
 | PortScan, WebAudit | look for open ports and simple security problems; only for systems you may test | yes |
 | MCP tools | whatever the server offers | yes, unless marked read-only |
 | Agent | hands a piece of the work to an agent | no, but its tools do |
@@ -370,7 +435,8 @@ Rules in the settings file change that. `allow` skips the question; `deny` alway
 - `"Edit"` is a whole tool, `"Bash(cargo *)"` a pattern.
 - For a chain such as `cd web && cargo test 2>&1 | tail -20`, each command needs an `allow` rule of its own. `cargo test; del x` asks, although `Bash(cargo *)` is allowed, and so do `>`, `&`, `$(…)` and anything hard to read. No rule is needed for `cd`, `ls` and `pwd` inside the folder, for `echo` between other commands, and for what only shortens their output (`tail`, `Select-Object -Last 20`, `grep` after a `|`). `deny` rules look at every command in a chain.
 - Rules with a path, such as `Edit(src/*)`, fit the path inside the folder or the whole path, with `/` or `\`.
-- **Always allow** in a question counts for that chat until Noesys restarts.
+- **Always allow** in a question counts for that chat until Noesys restarts. In the browser it counts for one site.
+- For the browser's tools a rule can name addresses: `"BrowserOpen(http://localhost:*)"`.
 - For files outside the folder and for Noesys's own settings the agent asks also with *Auto-accept edits*, unless a rule names them. A command can reach any file, though, so `Bash` can't be kept inside the folder.
 
 ## Your data and safety
@@ -384,6 +450,8 @@ Everything is in `~/.noesys`. The environment variable `NOESYS_HOME` moves it so
 | `webui/` | chats, images, projects and the app's settings |
 | `sessions/` | conversations in the terminal |
 | `planner/`, `memory.json`, `skills/`, `mcp.json` | schedule, memories, skills and MCP servers |
+| `browser/` | bookmarks and history of the browser |
+| `desktop/` | the app's window, and the browser's tabs, cookies and cache |
 | `usage/` | what each model call cost, without any text from your chats |
 | `changes/`, `checkpoints/` | copies of files for Review and Revert |
 | `backups/` | your data as it was before you restored a backup |
@@ -462,6 +530,10 @@ src/
   webui/                      the page: plain JavaScript and CSS, no build step
   webui/workspace/            its windows, dock and side panel for several sessions
   desktop.rs                  the app's window
+  browser.rs, browser/        the browser in it, and the agent's tools for it
+  webui/browser/              what the page shows around a web page: tabs, address, history
+  terminal.rs, terminal/      your terminals in the app: the shells, and what is on their screens
+  webui/terminal/             the panel that draws them, and its keys
 installer/                    the setup for Windows
 linux/                        puts the .deb and the AppImage together
 tests/ui/                     tests of the web UI

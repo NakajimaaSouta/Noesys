@@ -10,10 +10,11 @@
 use crate::agent::{AgentEvent, Sink};
 use crate::config::{plain_path, PermissionMode, PermissionsConfig};
 use crate::team::Access;
+use crate::tools::aside;
 use crate::ui;
 use regex::Regex;
 use std::collections::HashMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -32,7 +33,7 @@ pub const ONLY_A_PLAN: &str = "the user wants to see a plan first, so nothing ca
 pub fn class_of(tool: &str) -> Class {
     match tool {
         "Write" | "Edit" | "GenerateImage" => Class::Edit,
-        "Bash" | "WebFetch" | "WebSearch" | "PortScan" | "WebAudit" => Class::Exec,
+        "Bash" | "WebFetch" | "WebSearch" | "PortScan" | "WebAudit" | "BrowserOpen" | "BrowserTab" | "BrowserAct" | "TerminalRead" => Class::Exec,
         // MCP tools can do anything, unless the server marks them read-only.
         t if t.starts_with("mcp__") => {
             if crate::mcp::is_read_only(t) {
@@ -154,6 +155,8 @@ pub struct Action<'a> {
     /// The file or folder a file tool touches, resolved against `cwd`.
     pub path: Option<&'a Path>,
     pub cwd: &'a Path,
+    /// In the browser: where. "Always" is for this site only.
+    pub site: Option<&'a str>,
     /// What else the user should know before they decide.
     pub note: Option<&'a str>,
 }
@@ -161,7 +164,7 @@ pub struct Action<'a> {
 /// Something the user allowed with "always", for this chat only.
 #[derive(Clone, PartialEq, Eq)]
 enum Grant {
-    /// A tool, inside the workspace.
+    /// A tool, inside the workspace, or in the browser "BrowserAct on example.com".
     Tool(String),
     /// A tool in one folder outside the workspace.
     Folder { tool: String, dir: PathBuf },
@@ -299,7 +302,7 @@ fn only_looks(op: &str, command: &str, dir: &mut PathBuf, cwd: &Path) -> bool {
     let (name, rest) = command.split_once(char::is_whitespace).unwrap_or((command, ""));
     // No variables, no other drives (`env:` is one), no network.
     let plain = |s: &str| !s.contains(|c: char| is_shell_control(c) || matches!(c, '$' | '~' | '*' | '?' | '[' | '@' | '%' | '#' | ','));
-    let inside = |p: &Path| real_path(p).starts_with(real_path(cwd));
+    let inside = |p: &Path| asked_path(p, cwd).starts_with(real_path(cwd));
     match name.to_lowercase().as_str() {
         "pwd" | "get-location" => rest.is_empty(),
         "echo" | "write-output" => plain(rest),
@@ -338,7 +341,7 @@ struct Target {
 }
 
 fn target(path: &Path, cwd: &Path) -> Target {
-    let (real, root) = (real_path(path), real_path(cwd));
+    let (real, root) = (asked_path(path, cwd), real_path(cwd));
     let rel = real.strip_prefix(&root).ok().map(slashes);
     let mut abs = vec![slashes(&real)];
     // Also as the workspace is written, when it is reached through a link.
@@ -401,6 +404,8 @@ fn deny_hits(rule: &str, a: &Action) -> bool {
 /// Where `p` really points: `..` removed, links followed, and the part that
 /// doesn't exist yet kept as written.
 pub fn real_path(p: &Path) -> PathBuf {
+    #[cfg(test)]
+    tests::LOOKED.with_borrow_mut(|l| l.push(p.to_path_buf()));
     fn walk(p: &Path, depth: u8) -> PathBuf {
         // On Windows this is what the OS does with the path before opening it.
         let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
@@ -429,6 +434,59 @@ pub fn real_path(p: &Path) -> PathBuf {
     walk(p, 8)
 }
 
+/// The server and the share of a path like `\\server\share\file`; None for one on a disk.
+fn share(p: &Path) -> Option<String> {
+    let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let Some(Component::Prefix(at)) = abs.components().next() else { return None };
+    match at.kind() {
+        Prefix::Disk(_) | Prefix::VerbatimDisk(_) => None,
+        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => Some(Path::new(server).join(share).to_string_lossy().to_lowercase()),
+        // `\\.\UNC\server\share` and `\\?\GLOBALROOT\Device\Mup\server\share` lead there as well.
+        _ => Some(abs.to_string_lossy().to_lowercase()).filter(|s| [r"\unc\", r"\mup\", "redirector"].iter().any(|n| s.contains(n))),
+    }
+}
+
+pub fn on_network(p: &Path) -> bool {
+    share(p).is_some()
+}
+
+/// Is `p` on another computer, and not where the user's workspace or their own data is? Only to
+/// look whether there is such a file, Windows signs in there, and the name can come from a page
+/// that the assistant has read. So that has to wait until the user said yes. It can also take
+/// half a minute.
+pub fn is_far(p: &Path, cwd: &Path) -> bool {
+    let of = |own: &Path| share(own).or_else(|| share(&real_path(own)));
+    share(p).is_some_and(|at| ![of(cwd), of(&crate::config::home_dir())].contains(&Some(at)))
+}
+
+/// `real_path`, for as long as the user wasn't asked: what is far only has the name that was given.
+pub fn asked_path(p: &Path, cwd: &Path) -> PathBuf {
+    if is_far(p, cwd) { named(p) } else { real_path(p) }
+}
+
+/// Where a folder is that the user chose to work in: it was written down by its real path then.
+/// To look again takes 20 seconds when it is on a computer that is switched off, so there the
+/// name has to do. Not for what is allowed: see `guarded`.
+pub fn folder_path(p: &Path) -> PathBuf {
+    if on_network(p) { named(p) } else { real_path(p) }
+}
+
+/// A path as `real_path` writes it, without a look at what is there.
+fn named(p: &Path) -> PathBuf {
+    let mut named = PathBuf::new();
+    for c in std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()).components() {
+        match c {
+            Component::ParentDir => drop(named.pop()),
+            Component::CurDir => {}
+            _ => named.push(c),
+        }
+    }
+    match named.to_string_lossy().strip_prefix(r"\\").filter(|rest| !rest.starts_with(['?', '.'])) {
+        Some(rest) => format!(r"\\?\UNC\{rest}").into(),
+        None => named,
+    }
+}
+
 /// Why a path needs approval of its own, if it does.
 #[derive(Debug, PartialEq, Eq)]
 enum Guarded {
@@ -439,7 +497,7 @@ enum Guarded {
 }
 
 fn guarded(path: &Path, cwd: &Path, edit: bool) -> Option<Guarded> {
-    let (real, root) = (real_path(path), real_path(cwd));
+    let (real, root) = (asked_path(path, cwd), real_path(cwd));
     let home = real_path(&crate::config::home_dir());
     let inside = real.starts_with(&root) && (!real.starts_with(&home) || root.starts_with(&home));
     if !inside {
@@ -611,10 +669,20 @@ impl Permissions {
     }
 
     pub async fn check(&self, a: &Action<'_>, sink: &Sink, cancel: &AtomicBool) -> Decision {
-        let tool = a.tool;
-        if self.deny.iter().any(|r| deny_hits(r, a)) {
-            return Decision::Deny(format!("{tool} is denied by a permissions.deny rule"));
+        let denied = |a: &Action<'_>| self.deny.iter().any(|r| deny_hits(r, a)).then(|| Decision::Deny(format!("{} is denied by a permissions.deny rule", a.tool)));
+        if let Some(no) = aside(|| denied(a)) {
+            return no;
         }
+        let said = self.judge(a, sink, cancel).await;
+        // Only now may another computer be asked where the path really leads.
+        match a.path.filter(|p| matches!(said, Decision::Allow) && !self.deny.is_empty() && is_far(p, a.cwd)) {
+            Some(path) => aside(|| denied(&Action { path: Some(&real_path(path)), ..*a })).unwrap_or(said),
+            None => said,
+        }
+    }
+
+    async fn judge(&self, a: &Action<'_>, sink: &Sink, cancel: &AtomicBool) -> Decision {
+        let tool = a.tool;
         let class = class_of(tool);
         let mode = self.mode.lock().unwrap().clone();
         if mode == PermissionMode::Plan && !Access::Read.allows(tool) {
@@ -623,7 +691,7 @@ impl Permissions {
         if mode == PermissionMode::Bypass {
             return Decision::Allow;
         }
-        let guard = a.path.filter(|_| is_path_tool(tool)).and_then(|p| guarded(p, a.cwd, class == Class::Edit));
+        let guard = a.path.filter(|_| is_path_tool(tool)).and_then(|p| aside(|| guarded(p, a.cwd, class == Class::Edit)));
         if guard.is_none() && (class == Class::ReadOnly || (mode == PermissionMode::AcceptEdits && class == Class::Edit)) {
             return Decision::Allow;
         }
@@ -632,7 +700,10 @@ impl Permissions {
             Some(Guarded::Outside(_)) => self.allow.iter().any(|r| allow_hits_outside(r, a)),
             Some(Guarded::Settings) => false,
         };
-        if by_rule || self.granted(tool, &guard) {
+        let whole = a.site.map_or_else(|| tool.to_string(), |site| format!("{tool} on {site}"));
+        // Who may use a site may open it.
+        let more = a.site.filter(|_| tool == "BrowserOpen").map(|site| format!("BrowserAct on {site}"));
+        if by_rule || self.granted(&whole, &guard) || more.is_some_and(|m| self.granted(&m, &guard)) {
             return Decision::Allow;
         }
         let note = match &guard {
@@ -645,7 +716,7 @@ impl Permissions {
             (n, more) => n.or(more.map(str::to_string)),
         };
         let scope = match &guard {
-            None => Some(tool.to_string()),
+            None => Some(whole.clone()),
             Some(Guarded::Outside(real)) => Some(format!("{tool} in {}", plain_path(&grant_folder(tool, real)).display())),
             Some(Guarded::Settings) => None,
         };
@@ -672,7 +743,7 @@ impl Permissions {
                         Some(s) => break Answer::parse(&s, None),
                     }
                 };
-                self.apply(tool, &guard, answer)
+                self.apply(&whole, &guard, answer)
             }
             Approver::Web(pending) => {
                 let id = crate::providers::new_id("perm");
@@ -698,7 +769,7 @@ impl Permissions {
                         }
                     }
                 };
-                let decision = self.apply(tool, &guard, answer);
+                let decision = self.apply(&whole, &guard, answer);
                 request.allowed = matches!(decision, Decision::Allow);
                 decision
             }
@@ -710,8 +781,19 @@ impl Permissions {
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// Where `real_path` has looked.
+        pub(super) static LOOKED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// What was looked for on other computers since the last time.
+    #[cfg(windows)]
+    fn looked_far() -> Vec<PathBuf> {
+        LOOKED.take().into_iter().filter(|p| on_network(p)).collect()
+    }
+
     fn act<'a>(tool: &'a str, subject: &'a str, path: Option<&'a Path>, cwd: &'a Path) -> Action<'a> {
-        Action { tool, subject, summary: subject, detail: subject, path, cwd, note: None }
+        Action { tool, subject, summary: subject, detail: subject, path, cwd, site: None, note: None }
     }
 
     fn bash(rule: &str, cmd: &str) -> bool {
@@ -796,6 +878,25 @@ mod tests {
         assert!(decide(&some, "WebSearch", "rust axum", here));
         assert!(!decide(&some, "WebSearch", "go gin", here));
         assert!(!decide(&some, "WebSearch", "rust Password", here) || !FOLD_CASE);
+    }
+
+    #[test]
+    fn in_the_browser_always_means_one_site() {
+        let p = perms(PermissionMode::Ask, &["BrowserOpen(http://localhost*)"], &[]);
+        let sink: Sink = Arc::new(|_| {});
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let may = |tool: &str, url: &str| {
+            let site = crate::browser::address::site(url);
+            let a = Action { site: site.as_deref(), ..act(tool, url, None, Path::new(".")) };
+            matches!(rt.block_on(p.check(&a, &sink, &AtomicBool::new(false))), Decision::Allow)
+        };
+        assert!(may("BrowserOpen", "http://localhost:3000/") && !may("BrowserOpen", "https://example.com/"));
+        assert!(may("BrowserRead", "https://example.com/"), "its own tab, which was opened with approval");
+        p.apply("BrowserAct on example.com", &None, Answer::Always);
+        assert!(may("BrowserAct", "https://www.example.com/a") && may("BrowserOpen", "https://example.com/b"));
+        assert!(!may("BrowserAct", "https://example.com:8443/") && !may("BrowserAct", "https://evil.example/") && !may("BrowserTab", "https://example.com/"));
+        p.apply("BrowserOpen on docs.rs", &None, Answer::Always);
+        assert!(may("BrowserOpen", "https://docs.rs/tokio") && !may("BrowserAct", "https://docs.rs/tokio"));
     }
 
     #[test]
@@ -942,6 +1043,51 @@ mod tests {
         assert!(!decide(&edits, "Read", "link/x.txt", &ws));
         // Remove the link itself first, not what it points at.
         let _ = std::fs::remove_dir(&link).or_else(|_| std::fs::remove_file(&link));
+        let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+    }
+
+    /// "noesys.invalid" is a name that no computer can have.
+    #[cfg(windows)]
+    #[test]
+    fn another_computer_is_not_asked_before_the_user() {
+        let (ws, _) = dirs("far");
+        let real = PathBuf::from(r"\\?\UNC\noesys.invalid\docs\a\x.txt");
+        looked_far();
+        for path in [r"\\noesys.invalid\docs\a\x.txt", "//noesys.invalid/docs/b/../a/./x.txt", r"\\?\UNC\noesys.invalid\docs\b\..\a\x.txt", "//?/UNC/noesys.invalid/docs/a/x.txt"] {
+            assert_eq!(guarded(Path::new(path), &ws, false), Some(Guarded::Outside(real.clone())), "{path}");
+        }
+        for path in [r"\\.\UNC\noesys.invalid\docs\x.txt", r"\\?\GLOBALROOT\Device\Mup\noesys.invalid\docs\x.txt"] {
+            assert_eq!(guarded(Path::new(path), &ws, true), Some(Guarded::Outside(path.into())), "{path}");
+        }
+        let ask = perms(PermissionMode::Ask, &["Bash(npm test*)", "Read(//noesys.invalid/docs/*)"], &[]);
+        assert!(!decide(&ask, "Bash", "cd //noesys.invalid/docs && npm test", &ws));
+        assert!(!decide(&ask, "Write", r"\\noesys.invalid\docs\x.txt", &ws));
+        assert!(!decide(&ask, "Read", r"\\noesys.invalid\other\x.txt", &ws));
+        assert!(decide(&ask, "Read", r"\\noesys.invalid\docs\x.txt", &ws));
+        let bypass = perms(PermissionMode::Bypass, &[], &["Read(//noesys.invalid/docs/*)"]);
+        assert!(!decide(&bypass, "Read", r"\\NOESYS.invalid\docs\a\..\x.txt", &ws));
+        assert!(matches!(ask.apply("LS", &Some(Guarded::Outside(r"\\?\UNC\noesys.invalid\docs\a".into())), Answer::Always), Decision::Allow));
+        assert!(decide(&ask, "LS", r"\\noesys.invalid\docs\a\b", &ws));
+        assert!(!decide(&ask, "LS", r"\\noesys.invalid\docs\a\..\b", &ws));
+        assert_eq!(looked_far(), Vec::<PathBuf>::new());
+        // The server with the workspace is known already.
+        let own = Path::new(r"\\nas\work\app");
+        for (path, far) in [(r"\\nas\work\app\x", false), (r"\\NAS\Work\other", false), (r"\\?\UNC\nas\work\x", false), (r"\\nas\home\x", true), (r"\\other\work\x", true), (r"C:\x", false), (r"\\?\C:\x", false), (r"\\.\C:\x", false)] {
+            assert_eq!(is_far(Path::new(path), own), far, "{path}");
+        }
+        let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_on_another_computer_goes_by_its_name() {
+        looked_far();
+        for path in [r"\\noesys.invalid\Docs\App", "//noesys.invalid/Docs/x/../App/", r"\\?\UNC\noesys.invalid\Docs\App"] {
+            assert_eq!(folder_path(Path::new(path)), Path::new(r"\\?\UNC\noesys.invalid\Docs\App"), "{path}");
+        }
+        assert_eq!(looked_far(), Vec::<PathBuf>::new());
+        let (ws, _) = dirs("near");
+        assert_eq!(folder_path(&ws.join("src").join("..")), real_path(&ws));
         let _ = std::fs::remove_dir_all(ws.parent().unwrap());
     }
 

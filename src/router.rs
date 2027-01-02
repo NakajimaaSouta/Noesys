@@ -420,7 +420,8 @@ impl Router {
             // Books itself when it is dropped, however the attempt ends.
             let call = spending::Call::new(self, spec, target);
             let mut tap = |e: Event<'_>| {
-                *dirty |= matches!(e, Event::Text(_) | Event::Thinking(_));
+                // Claude's newest models send empty pieces while they think.
+                *dirty |= matches!(e, Event::Text(t) | Event::Thinking(t) if !t.is_empty());
                 call.begin();
                 on(e)
             };
@@ -613,6 +614,22 @@ mod tests {
             .await;
         assert!(res.is_ok(), "{:?}", res.err());
         assert_eq!(shown, "whole");
+    }
+
+    #[tokio::test]
+    async fn thinking_without_a_word_was_not_shown() {
+        // Claude's newest models send empty pieces until they have thought.
+        let think = r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#;
+        let silent = r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}}"#;
+        let end = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#;
+        let (url, _) = crate::providers::testing::serve(vec![stream(&[think, silent]), stream(&[think, silent, end])]).await;
+        let cfg = format!("model = \"a/m\"\nretries = 1\n[providers.a]\nkind = \"anthropic\"\nbase_url = \"{url}\"\n");
+        let r = Router::from_config(&toml::from_str(&cfg).unwrap()).unwrap();
+        let msgs = [crate::types::Message::user_text("hi")];
+        let req = Request { system: "", messages: &msgs, tools: &[], max_tokens: 16, params: None, cache: false };
+        let mut voided = false;
+        r.complete("a/m", &req, &mut |e| voided |= matches!(e, Event::Restart), &AtomicBool::new(false)).await.unwrap();
+        assert!(!voided, "the gateway ends a reply there, as its client can't take anything back");
     }
 
     #[tokio::test]

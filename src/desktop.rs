@@ -96,7 +96,7 @@ async fn a_stranger_on_the_port_is_not_shown() {
 }
 
 pub async fn run(config: Arc<Config>, router: Arc<Router>, cwd: PathBuf, explicit_config: Option<PathBuf>) -> Result<()> {
-    let (listener, port, _lock) = listen(&data_dir(), APP_PORT).await?;
+    let (listener, port, lock) = listen(&data_dir(), APP_PORT).await?;
     let url = format!("http://127.0.0.1:{port}/");
     if !cfg!(windows) && listener.is_none() {
         println!("Noesys is open already, at {url}");
@@ -108,12 +108,12 @@ pub async fn run(config: Arc<Config>, router: Arc<Router>, cwd: PathBuf, explici
         let app = crate::server::build_app(config.clone(), router, cwd, explicit_config);
         crate::planner::reminders::start();
         tokio::spawn(async move {
-            if let Err(e) = axum::serve(listener, app).await {
+            if let Err(e) = axum::serve(listener, app).tcp_nodelay(true).await {
                 eprintln!("server stopped: {e}");
             }
         });
     }
-    window::open(&url, config.serve.api_key.clone())
+    window::open(&url, config.serve.api_key.clone(), lock.is_some())
 }
 
 /// Is `url` a page of `origin` (scheme, host and port)? A plain prefix test would
@@ -141,13 +141,14 @@ mod window {
     use tao::event_loop::{ControlFlow, EventLoopBuilder};
     use tao::platform::windows::{IconExtWindows, WindowBuilderExtWindows};
     use tao::window::{Icon, Window, WindowBuilder};
+    use crate::browser::{self, view};
+    use std::rc::Rc;
     use wry::http::Request;
     use wry::{WebContext, WebViewBuilder, WebViewBuilderExtWindows};
 
     /// Commands sent from the page's custom title bar through
     /// `window.ipc.postMessage(...)`; applied on the event loop, where the
     /// window handle lives.
-    #[derive(Debug, Clone)]
     enum Chrome {
         Minimize,
         ToggleMaximize,
@@ -155,6 +156,9 @@ mod window {
         Drag,
         /// A reminder was clicked: come to the front and show this page ("#/planner").
         Show(String),
+        /// Something for the built-in browser, and something from one of its tabs.
+        Browser(browser::Ask),
+        Tab(view::Told),
     }
 
     #[derive(Serialize, Deserialize)]
@@ -219,7 +223,9 @@ mod window {
         }
     }
 
-    pub fn open(url: &str, token: Option<String>) -> Result<()> {
+    /// `first`: this window belongs to the Noesys that has the server. A second one has a
+    /// browser too, but the assistant doesn't get to it, and its tabs are not kept.
+    pub fn open(url: &str, token: Option<String>, first: bool) -> Result<()> {
         std::fs::create_dir_all(data_dir())?;
         let event_loop = EventLoopBuilder::<Chrome>::with_user_event().build();
         let proxy = event_loop.create_proxy();
@@ -255,7 +261,7 @@ mod window {
         let mut web_context = WebContext::new(Some(data_dir().join("webview")));
         let origin = url.trim_end_matches('/').to_string();
         let nav_origin = origin.clone();
-        let mut init = format!("window.__NOESYS_DESKTOP__ = true; window.__NOESYS_WINDOW_MAXIMIZED__ = {start_maximized};");
+        let mut init = format!("window.__NOESYS_DESKTOP__ = window.__NOESYS_BROWSER__ = true; window.__NOESYS_WINDOW_MAXIMIZED__ = {start_maximized};");
         if let Some(t) = token {
             // The server needs serve.api_key: hand it to the page.
             init.push_str(&format!("try{{localStorage.setItem('noesys.token', {});}}catch(e){{}}", serde_json::to_string(&t)?));
@@ -271,7 +277,10 @@ mod window {
                     "toggle-maximize" => Chrome::ToggleMaximize,
                     "close" => Chrome::Close,
                     "drag" => Chrome::Drag,
-                    _ => return,
+                    other => match serde_json::from_str(other) {
+                        Ok(wish) => Chrome::Browser(browser::Ask::Page(wish)),
+                        Err(_) => return,
+                    },
                 };
                 let _ = proxy.send_event(cmd);
             })
@@ -290,17 +299,34 @@ mod window {
             .build(&window)
             .context("could not start WebView2 (install the Microsoft Edge WebView2 Runtime)")?;
 
+        let (window, webview) = (Rc::new(window), Rc::new(webview));
+        let port = url.trim_end_matches('/').rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(APP_PORT);
+        let told = event_loop.create_proxy();
+        let mut tabs = view::Browser::new(window.clone(), webview.clone(), port, first, Rc::new(move |t| drop(told.send_event(Chrome::Tab(t)))));
+        let asked = event_loop.create_proxy();
+        browser::open_door(move |ask| drop(asked.send_event(Chrome::Browser(ask))));
+        tokio::spawn(async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                let _ = browser::ask(browser::Ask::Tick);
+            }
+        });
+
         let mut maximized = start_maximized;
         event_loop.run(move |event, _, control_flow| {
             *control_flow = ControlFlow::Wait;
-            let _keep = &webview;
             match event {
+                Event::UserEvent(Chrome::Browser(ask)) => tabs.ask(ask),
+                Event::UserEvent(Chrome::Tab(told)) => tabs.told(told),
+                Event::WindowEvent { event: WindowEvent::Moved(_), .. } => tabs.moved(),
                 Event::UserEvent(Chrome::Minimize) => window.set_minimized(true),
                 Event::UserEvent(Chrome::ToggleMaximize) => window.set_maximized(!window.is_maximized()),
                 Event::UserEvent(Chrome::Drag) => {
                     let _ = window.drag_window();
                 }
                 Event::UserEvent(Chrome::Show(to)) => {
+                    // It is in the app's page, whatever had the keyboard before.
+                    tabs.focus_page();
                     window.set_minimized(false);
                     window.set_focus();
                     let _ = webview.evaluate_script(&format!("location.hash = {};", serde_json::Value::from(to)));
@@ -308,6 +334,7 @@ mod window {
                 Event::UserEvent(Chrome::Close)
                 | Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
                     save_placement(&window);
+                    tabs.end();
                     // Exiting doesn't run destructors: end the commands and MCP servers by hand.
                     crate::tools::kill_all();
                     *control_flow = ControlFlow::Exit;
@@ -315,6 +342,7 @@ mod window {
                 // Maximizing can also come from the OS (snap, Win+Up, taskbar
                 // button): keep the page's Maximize/Restore icon in sync.
                 Event::WindowEvent { event: WindowEvent::Resized(_), .. } => {
+                    tabs.resized();
                     let now = window.is_maximized();
                     if now != maximized {
                         maximized = now;
@@ -346,7 +374,7 @@ mod window {
         }
     }
 
-    pub fn open(url: &str, _token: Option<String>) -> Result<()> {
+    pub fn open(url: &str, _token: Option<String>, _first: bool) -> Result<()> {
         println!("Noesys is open at {url} (Ctrl+C here quits it)");
         open_external(url);
         loop {

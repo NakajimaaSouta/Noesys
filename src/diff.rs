@@ -127,6 +127,7 @@ pub fn splice(text: &str, at: Range<usize>, from: &str, with: Range<usize>) -> S
         _ => None, // mixed
     };
     let (lines, put): (Vec<&str>, Vec<&str>) = (text.split_inclusive('\n').collect(), from.split_inclusive('\n').collect());
+    let at_the_end = at.end == lines.len() && with.end == put.len();
     let mut out = String::with_capacity(text.len());
     let mut add = |line: &str, own: bool| {
         // The last line of a file may end without one; now something follows it.
@@ -144,6 +145,11 @@ pub fn splice(text: &str, at: Range<usize>, from: &str, with: Range<usize>) -> S
     lines[..at.start].iter().for_each(|l| add(l, true));
     put[with].iter().for_each(|l| add(l, false));
     lines[at.end..].iter().for_each(|l| add(l, true));
+    // The last line of `from` may have no ending, and then neither has the one that is last now.
+    if at_the_end && !from.ends_with('\n') {
+        let own = out.strip_suffix('\n').map_or(out.len(), |l| l.strip_suffix('\r').unwrap_or(l).len());
+        out.truncate(own);
+    }
     out
 }
 
@@ -197,6 +203,7 @@ mod tests {
         // Windows' line ends stay, and lines don't run into each other.
         assert_eq!(splice("a\r\nb\r\n", 1..2, "x\ny\n", 0..2), "a\r\nx\r\ny\r\n");
         assert_eq!(splice("a\nb", 2..2, "c", 0..1), "a\nb\nc");
+        assert_eq!((splice("A\nb\nc", 2..3, "a\nb", 2..2), splice("A\r\nb\r\nc\r\n", 2..3, "a\r\nb", 2..2)), ("A\nb".into(), "A\r\nb".into()));
         assert_eq!((splice("", 0..0, "c\r\n", 0..1), splice("a", 0..1, "", 0..0)), ("c\r\n".into(), String::new()));
     }
 

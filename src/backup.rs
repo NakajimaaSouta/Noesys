@@ -1,6 +1,6 @@
 //! Backup and restore of everything that is the user's in ~/.noesys: chats (with
 //! their images), generated images, projects, settings and profile, memory, the planner,
-//! skills, MCP servers, connections, terminal sessions and spending, as one .zip file.
+//! skills, the browser's bookmarks, MCP servers, connections, terminal sessions and spending, as one .zip file.
 //!
 //! API keys and tokens are replaced by a placeholder unless the user asks to
 //! include them; restoring such a backup keeps the keys this computer already has.
@@ -19,7 +19,7 @@ const MAX_UNPACKED: u64 = 8 * 1024 * 1024 * 1024;
 
 /// What a backup holds, relative to ~/.noesys. Files that hold secrets are
 /// handled by `redact` / `unredact`.
-const FILES: &[&str] = &["config.toml", "webui.toml", "NOESYS.md", "LUMEN.md", "ORION.md", "memory.json", "mcp.json", "skills.json"];
+const FILES: &[&str] = &["config.toml", "webui.toml", "NOESYS.md", "LUMEN.md", "ORION.md", "memory.json", "mcp.json", "skills.json", "browser/bookmarks.json"];
 const DIRS: &[&str] = &["webui", "skills", "sessions", "usage", "planner"];
 
 fn home() -> PathBuf {
@@ -294,7 +294,8 @@ fn pack(files: &[(String, PathBuf)], include_secrets: bool) -> Result<(Vec<u8>, 
         bytes += data.len() as u64;
         let ext = rel.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
         let opts = if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "zip") { stored } else { deflate };
-        zip.start_file(rel.as_str(), opts)?;
+        let mode = std::fs::metadata(path).ok().and_then(|m| crate::checkpoint::mode(&m));
+        zip.start_file(rel.as_str(), mode.map_or(opts, |m| opts.unix_permissions(m)))?;
         zip.write_all(&data)?;
     }
     let (chats, images) = count(&names);
@@ -312,6 +313,14 @@ fn pack(files: &[(String, PathBuf)], include_secrets: bool) -> Result<(Vec<u8>, 
     zip.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
     let out = zip.finish()?.into_inner();
     Ok((out, Summary { chats, images, files: names.len(), bytes }))
+}
+
+/// Let a skill's script be run as a program. Windows goes by its name alone.
+fn let_run(file: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::set_permissions(file, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+    let _ = file;
+    Ok(())
 }
 
 /// Unpack a backup into ~/.noesys. Files in the backup replace those with the
@@ -379,8 +388,10 @@ fn restore_in(base: &Path, data: &[u8]) -> Result<(Summary, PathBuf)> {
     let names: Vec<String> = entries.iter().map(|(_, r)| r.clone()).collect();
     for (done, (i, rel)) in entries.iter().enumerate() {
         let mut one = || -> Result<u64> {
-            let mut buf = Vec::new();
-            zip.by_index(*i)?.read_to_end(&mut buf)?;
+            let (mut buf, mut packed) = (Vec::new(), zip.by_index(*i)?);
+            packed.read_to_end(&mut buf)?;
+            let runs = rel.starts_with("skills/") && packed.unix_mode().is_some_and(|m| m & 0o100 != 0);
+            drop(packed);
             let dest = base.join(rel);
             if rel.starts_with("usage/") && rel.ends_with(".jsonl") {
                 crate::spending::restore(&dest, &buf)?;
@@ -410,6 +421,9 @@ fn restore_in(base: &Path, data: &[u8]) -> Result<(Summary, PathBuf)> {
             }
             let tmp = dest.with_extension("restore.tmp");
             std::fs::write(&tmp, &buf)?;
+            if runs {
+                let_run(&tmp)?;
+            }
             std::fs::rename(&tmp, &dest).inspect_err(|_| {
                 let _ = std::fs::remove_file(&tmp);
             })?;
@@ -532,6 +546,20 @@ mod tests {
         assert_eq!((sum.files, text(&here, "LUMEN.md"), text(&here, "webui/chats/a.json")), (2, "my notes".into(), "{}".into()));
         assert!(!here.join("lumen-backup.json").exists());
         let _ = std::fs::remove_dir_all(here);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_scripts_of_a_skill_can_be_run_after_a_restore() {
+        use std::os::unix::fs::PermissionsExt;
+        let (from, to) = (folder("runs", &[("skills/s/run.sh", "x"), ("skills/s/SKILL.md", "y")]), folder("runs-there", &[]));
+        std::fs::set_permissions(from.join("skills/s/run.sh"), PermissionsExt::from_mode(0o755)).unwrap();
+        restore_in(&to, &create_in(&from, true).unwrap().0).unwrap();
+        let runs = |f: &str| std::fs::metadata(to.join(f)).unwrap().permissions().mode() & 0o100 != 0;
+        assert!(runs("skills/s/run.sh") && !runs("skills/s/SKILL.md"));
+        for dir in [from, to] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]

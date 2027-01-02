@@ -82,6 +82,8 @@ struct State {
     found: bool,
     accepted: Content,
     disk: Content,
+    /// See `FileChange`.
+    mode: Option<u32>,
     /// The replies that changed it.
     turns: Vec<String>,
     /// Folders that the chat made for it.
@@ -150,6 +152,7 @@ fn states(chat_dir: &Path, turns: &[TurnMark], repo: Option<&Repo>, only: Option
             dirty,
             accepted,
             disk,
+            mode: all.iter().rev().find_map(|(_, _, f)| f.mode),
             dirs: all.iter().flat_map(|(_, _, f)| f.dirs.clone()).collect(),
             shared: all.iter().any(|(_, _, f)| f.shared) || journal::last_by_other(&chat, &path),
             turns: all.into_iter().map(|(_, t, _)| t).collect(),
@@ -354,7 +357,7 @@ fn decide_one(chat_dir: &Path, chat: &str, book: &mut Book, s: &State, part: Opt
         if read(&file.path)? != s.disk {
             bail!("{} was changed meanwhile. Look at it again", name(&s.path));
         }
-        put(&file.path, &disk).with_context(|| format!("could not write {}", name(&s.path)))?;
+        put(&file.path, &disk, s.mode).with_context(|| format!("could not write {}", name(&s.path)))?;
         kind = journal::wrote(chat, &file, fingerprint(&s.disk), fingerprint(&disk)).1;
         if disk.is_none() {
             remove_empty(s.dirs.clone());
@@ -439,7 +442,7 @@ mod tests {
             for (name, content) in files {
                 let path = self.ws.join(name);
                 r.touch(&path).unwrap();
-                put(&path, &content.map(|c| c.as_bytes().to_vec())).unwrap();
+                put(&path, &content.map(|c| c.as_bytes().to_vec()), None).unwrap();
             }
             self.turns.push(TurnMark { id: r.finish("").0.unwrap(), start: 0, end: 1 });
         }
@@ -547,6 +550,22 @@ mod tests {
         c.decide("ends.txt", None, Step::Undo);
         c.decide("empty", None, Step::Undo);
         assert_eq!((c.text("gone.txt"), c.text("ends.txt"), c.text("empty")), ("here\r\n".into(), "a\r\nb\r\n".into(), "(none)".into()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_script_that_was_deleted_can_be_run_again_when_it_is_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut c = Chat::new("mode");
+        c.write("run.sh", "x");
+        std::fs::set_permissions(c.ws.join("run.sh"), PermissionsExt::from_mode(0o750)).unwrap();
+        c.reply(&[("run.sh", None)]);
+        for _ in 0..2 {
+            c.decide("run.sh", None, Step::Undo);
+            assert_eq!(std::fs::metadata(c.ws.join("run.sh")).unwrap().permissions().mode() & 0o777, 0o750);
+            c.decide("run.sh", None, Step::Back);
+            assert_eq!(c.text("run.sh"), "(none)");
+        }
     }
 
     #[test]

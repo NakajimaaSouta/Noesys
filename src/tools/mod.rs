@@ -23,7 +23,7 @@ use crate::changes::{self, Recorder};
 use crate::checkpoint::Look;
 use crate::config::Config;
 use crate::journal::{self, Held, Kind, Run};
-use crate::permissions::{Action, Decision, Permissions, Question};
+use crate::permissions::{real_path, Action, Decision, Permissions, Question};
 use crate::router::Router;
 use crate::types::{Image, ToolSpec};
 use anyhow::Context;
@@ -161,7 +161,7 @@ impl ToolCtx {
     fn see(&self, p: &Path, read: bool, then: (u64, Option<Look>)) {
         let (tick, look) = then;
         let mut files = self.read_files.lock().unwrap();
-        let seen = files.entry(normalize(p)).or_default();
+        let seen = files.entry(real_path(p)).or_default();
         (seen.look, seen.tick) = (look, tick);
         if read {
             seen.read = Some(look);
@@ -169,17 +169,17 @@ impl ToolCtx {
     }
     /// When the model last saw the file, and what it looked like then.
     pub fn last_seen(&self, p: &Path) -> Option<(u64, Option<Look>)> {
-        self.read_files.lock().unwrap().get(&normalize(p)).map(|s| (s.tick, s.look))
+        self.read_files.lock().unwrap().get(&real_path(p)).map(|s| (s.tick, s.look))
     }
     pub fn forget_read(&self, p: &Path) {
-        self.read_files.lock().unwrap().remove(&normalize(p));
+        self.read_files.lock().unwrap().remove(&real_path(p));
     }
     pub fn was_read(&self, p: &Path) -> bool {
-        self.read_files.lock().unwrap().get(&normalize(p)).is_some_and(|s| s.read.is_some())
+        self.read_files.lock().unwrap().get(&real_path(p)).is_some_and(|s| s.read.is_some())
     }
     /// Read, and nobody has written to it since.
     pub fn is_as_read(&self, p: &Path) -> bool {
-        self.read_files.lock().unwrap().get(&normalize(p)).is_some_and(|s| s.read == Some(journal::look(p)))
+        self.read_files.lock().unwrap().get(&real_path(p)).is_some_and(|s| s.read == Some(journal::look(p)))
     }
 }
 
@@ -232,10 +232,6 @@ impl Changing<'_> {
         drop((self.changes, self.file));
         changes::tell(chat, news.into_iter().collect());
     }
-}
-
-fn normalize(p: &Path) -> PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
 pub struct ToolOutput {
@@ -382,7 +378,14 @@ pub fn specs(sub_agent: bool, search: &search::SearchConfig) -> Vec<ToolSpec> {
             "Search the web. Returns the title, URL and a short snippet of the best results. Use it for current information, documentation, error messages, or anything you are unsure about; read a promising page with WebFetch. The query goes to an outside service: leave out secrets and private data.",
             json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false})));
     }
+    // Only in the app's window, which has the browser.
+    if crate::browser::for_agents() {
+        v.extend(crate::browser::tool::specs());
+    }
     if !sub_agent {
+        if crate::terminal::for_agents() {
+            v.push(crate::terminal::spec());
+        }
         v.push(spec("TodoWrite",
             "Maintain a task list for multi-step work. Send the whole list each time; exactly one item should be in_progress while you work.",
             json!({"type":"object","properties":{"todos":{"type":"array","items":{"type":"object","properties":{
@@ -452,6 +455,8 @@ pub fn summarize(name: &str, input: &Value) -> String {
         "WebSearch" => s("query"),
         "PortScan" => format!("{} ports {}", s("host"), input["ports"].as_str().unwrap_or("(default)")),
         "WebAudit" => s("url"),
+        "BrowserOpen" | "BrowserRead" | "BrowserAct" => crate::browser::tool::summary(name, input),
+        "TerminalRead" => input["terminal"].as_u64().map(|n| n.to_string()).unwrap_or_default(),
         "Agent" => match input["agent"].as_str().map(str::trim).filter(|a| !a.is_empty()) {
             Some(agent) => format!("{agent}: {}", s("description")),
             None => s("description"),
@@ -506,6 +511,17 @@ fn approval_detail(name: &str, input: &Value) -> String {
     }
 }
 
+/// Do something that can take long without an `await`: search a large folder, or look for one on a
+/// computer that doesn't answer, which takes 20 seconds. Whatever else this thread has to do goes
+/// on in another one meanwhile; otherwise a few of these at once stop the whole app.
+pub fn aside<T>(work: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == RuntimeFlavor::MultiThread => tokio::task::block_in_place(work),
+        _ => work(), // most unit tests have one thread only
+    }
+}
+
 pub async fn execute(ctx: &Arc<ToolCtx>, name: &str, input: &Value, sink: &Sink) -> ToolOutput {
     if let Some(raw) = input.get("__invalid_json") {
         return ToolOutput::err(format!(
@@ -517,8 +533,17 @@ pub async fn execute(ctx: &Arc<ToolCtx>, name: &str, input: &Value, sink: &Sink)
         // Don't ask the user about a tool that can't run anyway.
         return ToolOutput::err(format!("the MCP tool `{name}` is not available: its server is disconnected or turned off, or the tool is turned off in Settings → MCP"));
     }
-    let (summary, detail) = (summarize(name, input), approval_detail(name, input));
-    let subject = subject(name, input);
+    let about = match name {
+        "TerminalRead" => Some(crate::terminal::about(input)),
+        n if crate::browser::tool::is_tool(n) => Some(crate::browser::tool::about(&ctx.chat, &ctx.cwd, n, input)),
+        _ => None,
+    };
+    let about = match about.transpose() {
+        Ok(about) => about,
+        Err(e) => return ToolOutput::err(format!("{e:#}")),
+    };
+    let (summary, detail) = (summarize(name, input), about.as_ref().map_or_else(|| approval_detail(name, input), |a| a.detail.clone()));
+    let subject = about.as_ref().map_or_else(|| subject(name, input), |a| &a.subject);
     let path = match name {
         "Read" | "Write" | "Edit" | "GenerateImage" => Some(ctx.resolve(subject)),
         "Glob" | "Grep" | "LS" if !subject.is_empty() => Some(ctx.resolve(subject)),
@@ -527,25 +552,28 @@ pub async fn execute(ctx: &Arc<ToolCtx>, name: &str, input: &Value, sink: &Sink)
     // Before the user is asked about it: another session may have changed the file.
     let mut warning = None;
     if let Some(path) = path.as_deref().filter(|_| matches!(name, "Write" | "Edit" | "GenerateImage")) {
-        match activity::before_write(&ctx.chat, path, &journal::by_others(ctx, path)) {
+        match aside(|| activity::before_write(&ctx.chat, path, &journal::by_others(ctx, path))) {
             Before::Go => {}
             Before::Warn(w) => warning = Some(w),
             Before::Stop(why) => return ToolOutput::err(why),
         }
     }
-    let action = Action { tool: name, subject, summary: &summary, detail: &detail, path: path.as_deref(), cwd: &ctx.cwd, note: warning.as_deref() };
+    let note = warning.as_deref().or(about.as_ref().and_then(|a| a.note.as_deref()));
+    let site = about.as_ref().and_then(|a| a.site.as_deref());
+    let action = Action { tool: name, subject, summary: &summary, detail: &detail, path: path.as_deref(), cwd: &ctx.cwd, site, note };
     if let Decision::Deny(reason) = ctx.perms.check(&action, sink, &ctx.cancel).await {
         return ToolOutput::err(reason);
     }
-    let written = path.as_deref().filter(|_| matches!(name, "Write" | "Edit")).and_then(syntax::Checked::new);
+    let files = |run: fn(&ToolCtx, &Value) -> anyhow::Result<ToolOutput>| aside(|| run(ctx, input));
+    let written = path.as_deref().filter(|_| matches!(name, "Write" | "Edit")).and_then(|p| aside(|| syntax::Checked::new(p)));
     let result = match name {
-        "Read" if path.as_deref().is_some_and(crate::documents::is_document) => fs::read_document(ctx, input).await,
-        "Read" => fs::read(ctx, input),
-        "Write" => fs::write(ctx, input),
-        "Edit" => fs::edit(ctx, input),
-        "Glob" => fs::glob(ctx, input),
-        "Grep" => fs::grep(ctx, input),
-        "LS" => fs::ls(ctx, input),
+        "Read" if path.as_deref().is_some_and(|p| aside(|| crate::documents::is_document(p))) => fs::read_document(ctx, input).await,
+        "Read" => files(fs::read),
+        "Write" => files(fs::write),
+        "Edit" => files(fs::edit),
+        "Glob" => files(fs::glob),
+        "Grep" => files(fs::grep),
+        "LS" => files(fs::ls),
         "Bash" if input["background"].as_bool() == Some(true) => background::start(ctx, input).await,
         "Bash" => shell::bash(ctx, input).await,
         "BashOutput" => background::output(ctx, input).await,
@@ -553,6 +581,9 @@ pub async fn execute(ctx: &Arc<ToolCtx>, name: &str, input: &Value, sink: &Sink)
         "WebSearch" => search::run(ctx, input).await,
         "PortScan" => net::scan(ctx, input).await,
         "WebAudit" => webaudit::audit(ctx, input).await,
+        // With what was approved: by now the user may have another tab or terminal in front.
+        n if crate::browser::tool::is_tool(n) => crate::browser::tool::run(ctx, n, input, about.as_ref()).await,
+        "TerminalRead" => crate::terminal::read(input, about.as_ref()),
         "TodoWrite" => todo_write(ctx, input),
         "GenerateImage" => generate_image(ctx, input).await,
         "Skill" => crate::skills::run_tool(ctx, input),
@@ -684,4 +715,30 @@ fn ceil_char(s: &str, mut i: usize) -> usize {
         i += 1;
     }
     i
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    #[test]
+    fn long_work_leaves_the_other_tasks_their_turn() {
+        // One thread for everything, as on a computer with one core.
+        let busy = tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap();
+        let ((begun, has_begun), (other, other_came)) = (channel(), channel());
+        let work = busy.spawn(async move {
+            aside(|| {
+                begun.send(()).unwrap();
+                other_came.recv_timeout(Duration::from_secs(20)).is_ok()
+            })
+        });
+        has_begun.recv().unwrap();
+        busy.spawn(async move { other.send(()) });
+        assert!(busy.block_on(work).unwrap(), "nothing else went on meanwhile");
+        // Where there is nobody to go on, it is simply done.
+        let alone = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        assert_eq!((alone.block_on(async { aside(|| 1) }), aside(|| 2)), (1, 2));
+    }
 }

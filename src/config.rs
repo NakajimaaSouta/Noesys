@@ -95,7 +95,7 @@ pub enum PermissionMode {
 pub struct PermissionsConfig {
     #[serde(default)]
     pub mode: PermissionMode,
-    /// Rules like "Bash(git status*)", "Edit", "WebFetch(https://docs.rs/*)".
+    /// Rules like "Bash(git status*)", "Edit", "WebFetch(https://docs.rs/*)", "BrowserAct(http://localhost:*)".
     #[serde(default)]
     pub allow: Vec<String>,
     #[serde(default)]

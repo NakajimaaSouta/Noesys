@@ -749,6 +749,11 @@ export const workspaceChecks = {
     const end = await now();
     deepEqual([end.names, end.sizing, end.dragging], [['Main'], false, false]);
     ok(await page.run(() => { const r = win('Main').$('#input').getBoundingClientRect(); return !!document.elementFromPoint(r.left + 20, r.top + r.height / 2).closest('.wk-win'); }), 'the window can be clicked');
+    // And the one that is dragged itself: it takes nobody's place any more.
+    await page.run(async () => { await ended('Main'); await moved(() => wkActivate(chat('Backend'))); });
+    const [title, onto] = await page.run(() => ['Main', 'Backend'].map((n) => { const r = win(n).bar.getBoundingClientRect(); return [r.left + 160, r.top + r.height / 2]; }));
+    await drag(page, title, onto, { before: () => page.run(async () => { await wkApi('sessions/' + chat('Main'), 'DELETE'); await T.until(() => WK.sessions.length === 1, 'one less'); await still(); }) });
+    deepEqual(await page.run(() => [names(), WK.places.map((c) => wkSession(c)?.name), document.querySelectorAll('.wk-ghost, .target').length]), [['Backend'], ['Backend'], 0]);
   },
 
   async 'Sessions: a chosen arrangement waits while there is no room for it'({ page }) {

@@ -7,6 +7,7 @@
 
 use super::needs::plain_id;
 use super::{check, cut_off, merge_extra, parse_tool_input, refusal, sse, usable, Provider, ProviderError};
+use crate::climb::undated;
 use crate::types::{Block, Completion, Event, Message, OnEvent, Request, Role, StopReason, Usage};
 use serde_json::{json, Value};
 use std::sync::atomic::AtomicBool;
@@ -19,12 +20,25 @@ fn supports_server_fallback(model: &str) -> bool {
         model,
         "claude-fable-5-2"
             | "claude-fable-5-1"
+            | "claude-fable-5"
             | "claude-mythos-5-2"
             | "claude-mythos-5-1"
+            | "claude-opus-5-6"
             | "claude-opus-5-5"
             | "claude-opus-5"
+            | "claude-sonnet-5-6"
             | "claude-sonnet-5-5"
     )
+}
+
+/// Does a model take adaptive thinking, and an effort? Both are set for a whole connection,
+/// and the models from before Claude 4.6 refuse every request that has what they don't know.
+fn takes(model: &str) -> (bool, bool) {
+    match undated(model) {
+        "claude-haiku-4-5" | "claude-sonnet-4-5" => (false, false),
+        "claude-opus-4-5" => (false, true),
+        _ => (true, true),
+    }
 }
 
 fn image(media_type: &str, data: &str) -> Value {
@@ -101,7 +115,21 @@ enum Partial {
     Thinking { thinking: String, signature: String },
     Redacted(Value),
     ToolUse { id: String, name: String, json: String },
+    /// Here one model declined and another one went on.
+    Switch(Value),
     Other,
+}
+
+fn is_switch(block: &Value) -> bool {
+    block["type"] == "fallback"
+}
+
+/// The tokens that went in, those from and for the cache among them.
+fn count_input(usage: &mut Usage, told: &Value) {
+    let n = |key: &str| told[key].as_u64().unwrap_or(0);
+    usage.cache_read_tokens = n("cache_read_input_tokens");
+    usage.cache_write_tokens = n("cache_creation_input_tokens");
+    usage.input_tokens = n("input_tokens") + usage.cache_write_tokens + usage.cache_read_tokens;
 }
 
 fn auth(p: &Provider, rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -145,10 +173,12 @@ pub async fn complete(
                 .collect(),
         );
     }
-    if let Some(th) = &p.cfg.thinking {
+    let (adaptive, graded) = takes(model);
+    if let Some(th) = p.cfg.thinking.as_ref().filter(|th| adaptive || th["type"] != "adaptive") {
         body["thinking"] = th.clone();
     }
-    if let Some(effort) = params.reasoning_effort.as_ref().filter(|e| !e.is_empty()).or(p.cfg.effort.as_ref()) {
+    let effort = params.reasoning_effort.as_ref().filter(|e| !e.is_empty()).or(p.cfg.effort.as_ref());
+    if let Some(effort) = effort.filter(|_| graded) {
         body["output_config"] = json!({"effort": effort});
     }
     if !params.stop.is_empty() {
@@ -162,7 +192,9 @@ pub async fn complete(
 
     let url = format!("{}/v1/messages", p.cfg.base_url.trim_end_matches('/'));
     let mut rb = auth(p, p.http.post(&url)).json(&body);
-    if use_fallback {
+    // Without the header a conversation that holds such a switch is refused as well.
+    let switched = |b: &Block| matches!(b, Block::Opaque { provider, value } if *provider == p.name && is_switch(value));
+    if use_fallback || req.messages.iter().flat_map(|m| &m.content).any(switched) {
         rb = rb.header("anthropic-beta", FALLBACK_BETA);
     }
     let resp = check(p.apply_headers(rb).send().await?).await?;
@@ -186,11 +218,7 @@ pub async fn complete(
                 if let Some(id) = m["model"].as_str() {
                     served_model = id.to_string();
                 }
-                usage.input_tokens = m["usage"]["input_tokens"].as_u64().unwrap_or(0)
-                    + m["usage"]["cache_creation_input_tokens"].as_u64().unwrap_or(0)
-                    + m["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
-                usage.cache_read_tokens = m["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
-                usage.cache_write_tokens = m["usage"]["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+                count_input(&mut usage, &m["usage"]);
             }
             "content_block_start" => {
                 let idx = v["index"].as_u64().unwrap_or(parts.len() as u64) as usize;
@@ -209,6 +237,12 @@ pub async fn complete(
                         let name = cb["name"].as_str().unwrap_or("").to_string();
                         on(Event::ToolStart(&name));
                         Partial::ToolUse { id: cb["id"].as_str().unwrap_or("").to_string(), name, json: String::new() }
+                    }
+                    _ if is_switch(cb) => {
+                        if let Some(id) = cb["to"]["model"].as_str() {
+                            served_model = id.to_string();
+                        }
+                        Partial::Switch(cb.clone())
                     }
                     _ => Partial::Other,
                 };
@@ -256,6 +290,10 @@ pub async fn complete(
                 if let Some(o) = v["usage"]["output_tokens"].as_u64() {
                     usage.output_tokens = o;
                 }
+                // At the start it was what the model read that then declined.
+                if v["usage"]["input_tokens"].is_u64() && parts.iter().any(|p| matches!(p, Partial::Switch(_))) {
+                    count_input(&mut usage, &v["usage"]);
+                }
             }
             "message_stop" => {
                 ended = true;
@@ -286,6 +324,15 @@ pub async fn complete(
         return Err(cut_off());
     }
 
+    // Whoever went on knows only the text from before the switch. The calls there were not
+    // its own, and Claude refuses a conversation that holds any thinking from there.
+    if let Some(n) = parts.iter().rposition(|p| matches!(p, Partial::Switch(_))) {
+        for part in &mut parts[..n] {
+            if !matches!(part, Partial::Text(_) | Partial::Switch(_)) {
+                *part = Partial::Other;
+            }
+        }
+    }
     let mut blocks = Vec::new();
     for part in parts {
         match part {
@@ -294,7 +341,7 @@ pub async fn complete(
                 provider: p.name.clone(),
                 value: json!({"type": "thinking", "thinking": thinking, "signature": signature}),
             }),
-            Partial::Redacted(v) => blocks.push(Block::Opaque { provider: p.name.clone(), value: v }),
+            Partial::Redacted(v) | Partial::Switch(v) => blocks.push(Block::Opaque { provider: p.name.clone(), value: v }),
             Partial::ToolUse { id, name, json } => {
                 // With eager input streaming the API does not validate the JSON.
                 blocks.push(Block::ToolUse { id, name, input: parse_tool_input(&json) });
@@ -305,7 +352,7 @@ pub async fn complete(
     let stop = match stop_reason.as_deref() {
         Some("tool_use") => StopReason::ToolUse,
         Some("end_turn") | Some("stop_sequence") | None => StopReason::EndTurn,
-        Some("max_tokens") => StopReason::MaxTokens,
+        Some("max_tokens" | "model_context_window_exceeded") => StopReason::MaxTokens,
         Some("refusal") => StopReason::Refusal(refusal_category),
         Some(other) => StopReason::Other(other.to_string()),
     };
@@ -335,6 +382,70 @@ pub async fn list_models(p: &Provider) -> Result<Vec<String>, ProviderError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::testing::{ask, provider, serve, stream};
+
+    #[tokio::test]
+    async fn what_a_model_that_declined_left_behind_is_not_sent_back() {
+        let text = |t: &str| json!({"type": "text", "text": t});
+        let thinking = |signature: &str| json!({"type": "thinking", "thinking": "", "signature": signature});
+        let call = |id: &str| json!({"type": "tool_use", "id": id, "name": "Read", "input": {}});
+        let switch = json!({"type": "fallback", "from": {"model": "claude-opus-5-6"}, "to": {"model": "claude-opus-5"}, "trigger": {"type": "refusal"}});
+        let content = [thinking("first"), text("Start with"), call("t1"), switch.clone(), thinking("second"), text(" the bounds."), call("t2")];
+        let tokens = |new: u64, cached: u64, output: u64| json!({"input_tokens": new, "cache_read_input_tokens": cached, "output_tokens": output});
+        let end = json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": tokens(700, 0, 30)}).to_string();
+        let mut events = vec![json!({"type": "message_start", "message": {"model": "claude-opus-5-6", "usage": tokens(5, 900, 1)}}).to_string()];
+        events.extend(content.into_iter().enumerate().map(|(i, b)| json!({"type": "content_block_start", "index": i, "content_block": b}).to_string()));
+        events.push(end.clone());
+        let end = || stream(&[&end]);
+        let (url, asked) = serve(vec![end(), stream(&[&events.join("\n\ndata: ")]), end(), end()]).await;
+        let p = provider("anthropic", &url, "");
+
+        let mut chat = vec![Message::user_text("hi")];
+        ask(&p, "claude-haiku-5-5", &chat).await.unwrap();
+        let c = ask(&p, "claude-opus-5-6", &chat).await.unwrap();
+        assert_eq!(c.served_by, "p/claude-opus-5");
+        assert_eq!((c.usage.input_tokens, c.usage.cache_read_tokens, c.usage.output_tokens), (700, 0, 30), "the tokens of the one that answered");
+        let reply = Message { role: Role::Assistant, content: c.blocks };
+        assert_eq!(reply.tool_uses().iter().map(|(id, _, _)| id.as_str()).collect::<Vec<_>>(), ["t2"], "a call of the other one would be run");
+        let result = Block::ToolResult { tool_use_id: "t2".into(), content: "x".into(), is_error: false, images: Vec::new() };
+        chat.extend([reply, Message { role: Role::User, content: vec![result] }]);
+        for model in ["claude-opus-5-6", "claude-haiku-5-5"] {
+            ask(&p, model, &chat).await.unwrap();
+        }
+
+        let asked = asked.lock().unwrap();
+        let asked: Vec<_> = asked.iter().map(|r| r.split_once("\r\n\r\n").unwrap()).collect();
+        // Haiku has nobody to take over. But the mark of the switch is only accepted with the header.
+        assert_eq!(asked.iter().map(|(_, body)| body.contains("\"fallbacks\":\"default\"")).collect::<Vec<_>>(), [false, true, true, false]);
+        assert_eq!(asked.iter().map(|(head, _)| head.contains(FALLBACK_BETA)).collect::<Vec<_>>(), [false, true, true, true]);
+        for (_, body) in &asked[2..] {
+            let body: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(body["messages"][1]["content"], json!([text("Start with"), switch, thinking("second"), text(" the bounds."), call("t2")]));
+        }
+    }
+
+    #[tokio::test]
+    async fn older_models_are_not_asked_for_what_they_refuse() {
+        let end = || stream(&[r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#]);
+        let (url, asked) = serve(vec![end(), end(), end()]).await;
+        // As in the settings that Noesys comes with, for all models of the connection.
+        let p = provider("anthropic", &url, "effort = \"high\"\nthinking = { type = \"adaptive\", display = \"summarized\" }");
+        for model in ["claude-haiku-4-5-20251001", "claude-opus-4-5", "claude-haiku-5-5"] {
+            ask(&p, model, &[Message::user_text("hi")]).await.unwrap();
+        }
+        let asked: Vec<_> = asked.lock().unwrap().iter().map(|r| ["\"thinking\":", "\"effort\":"].map(|k| r.contains(k))).collect();
+        assert_eq!(asked, [[false, false], [false, true], [true, true]]);
+    }
+
+    #[tokio::test]
+    async fn a_full_context_cuts_a_reply_off_too() {
+        for reason in ["max_tokens", "model_context_window_exceeded"] {
+            let end = json!({"type": "message_delta", "delta": {"stop_reason": reason}, "usage": {"output_tokens": 1}}).to_string();
+            let (url, _) = serve(vec![stream(&[&end])]).await;
+            let c = ask(&provider("anthropic", &url, ""), "claude-haiku-4-5", &[Message::user_text("hi")]).await.unwrap();
+            assert_eq!(c.stop, StopReason::MaxTokens, "{reason}");
+        }
+    }
 
     fn markers(v: &Value) -> usize {
         v.to_string().matches("cache_control").count()

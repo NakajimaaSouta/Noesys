@@ -20,6 +20,8 @@ export const LIMIT = { status: 429, headers: { 'retry-after': '1200' }, message:
 /// Start it on a free port. `cancelled` holds the prompts whose client left early,
 /// `systems` the system prompt that came with each prompt, `limits` its max_tokens,
 /// `anthropic` every request made to it as an Anthropic server, `searches` every search.
+/// As that one it thinks without a word before it answers #silent, and ends that answer
+/// once "silent" is in `enough`.
 /// Models in `refusing` only give the answer that is set for them there, some of them
 /// `after` so many good ones. `asked` lists the model and the prompt of every request.
 export async function startMock() {
@@ -53,20 +55,30 @@ export async function startMock() {
     }
     if (req.url.endsWith('/messages')) {
       const body = JSON.parse(raw);
-      anthropic.push(body);
       const last = body.messages.at(-1).content.at(-1);
+      const silent = last.text?.includes('#silent') ? 1 : 0;
+      if (!silent) anthropic.push(body);
       const call = last.type === 'text' && /#tool (\w+) (\{[\s\S]*\})/.exec(last.text);
       const block = call ? { type: 'tool_use', id: 'toolu_' + anthropic.length, name: call[1], input: {} } : { type: 'text', text: '' };
       const delta = call ? { type: 'input_json_delta', partial_json: call[2] } : { type: 'text_delta', text: 'ok' };
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       for (const e of [
         { type: 'message_start', message: { model: body.model, usage: { input_tokens: 1, cache_read_input_tokens: 7 } } },
-        { type: 'content_block_start', index: 0, content_block: block },
-        { type: 'content_block_delta', index: 0, delta },
-        { type: 'content_block_stop', index: 0 },
+        ...silent ? [
+          { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '', signature: '' } },
+          { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: '' } },
+          { type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 's' } },
+          { type: 'content_block_stop', index: 0 },
+        ] : [],
+        { type: 'content_block_start', index: silent, content_block: block },
+        { type: 'content_block_delta', index: silent, delta },
+        { type: 'content_block_stop', index: silent },
         { type: 'message_delta', delta: { stop_reason: call ? 'tool_use' : 'end_turn' }, usage: { output_tokens: 1 } },
         { type: 'message_stop' },
-      ]) res.write(`event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`);
+      ]) {
+        if (silent && e.type === 'message_delta') while (!enough.has('silent') && !res.destroyed) await sleep(20);
+        res.write(`event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`);
+      }
       return res.end();
     }
     const { pathname, searchParams } = new URL(req.url, 'http://mock');

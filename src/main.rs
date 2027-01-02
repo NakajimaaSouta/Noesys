@@ -3,6 +3,8 @@
 mod activity;
 mod agent;
 mod backup;
+#[cfg_attr(not(windows), allow(dead_code))] // only the app for Windows has it
+mod browser;
 mod changes;
 mod checkpoint;
 mod climb;
@@ -31,6 +33,7 @@ mod session;
 mod skills;
 mod spending;
 mod team;
+mod terminal;
 mod tools;
 mod types;
 mod ui;

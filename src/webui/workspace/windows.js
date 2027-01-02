@@ -532,7 +532,8 @@ function wkDragWindow(w) {
         aim(null);
         ghost.remove();
         w.el.classList.remove('moved');
-        if (ok && to && wkNow.on.includes(to)) wkSwap(w.chat, to);
+        // Either of them can be closed by now, in another tab.
+        if (ok && to && [w.chat, to].every((c) => wkNow.on.includes(c))) wkSwap(w.chat, to);
       },
     });
   });
